@@ -23,7 +23,7 @@ fn usage() {
         "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
 \n\
 USAGE:\n\
-  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
+  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--no-robots]\n\
   rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
   rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page]\n\
   rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text]\n\
@@ -32,9 +32,10 @@ USAGE:\n\
   rustcrawl bench\n\
 \n\
 ENV:\n\
-  RUSTCRAWL_TOKEN   Optional Bearer token for HTTP endpoints\n\
-  RUSTXNG_URL       Optional RustXNG base URL for /search and search_and_read\n\
-  RUSTXNG_TOKEN     Optional Bearer token sent to RUSTXNG_URL\n",
+  RUSTCRAWL_TOKEN         Optional Bearer token for HTTP endpoints\n\
+  RUSTCRAWL_RENDERER_CMD  Optional executable invoked on SPA pages (URL passed as argv[1])\n\
+  RUSTXNG_URL             Optional RustXNG base URL for /search and search_and_read\n\
+  RUSTXNG_TOKEN           Optional Bearer token sent to RUSTXNG_URL\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -104,6 +105,8 @@ async fn cmd_serve(args: &[String]) {
         .expect("invalid --bind address");
     let watch_file = flag(args, "--watch-file").map(PathBuf::from);
     let rustxng_url = flag(args, "--rustxng-url").or_else(|| std::env::var("RUSTXNG_URL").ok());
+    let renderer_cmd =
+        flag(args, "--renderer-cmd").or_else(|| std::env::var("RUSTCRAWL_RENDERER_CMD").ok());
     let token = std::env::var("RUSTCRAWL_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
@@ -120,6 +123,7 @@ async fn cmd_serve(args: &[String]) {
         );
     }
     let state = AppState::new(client, WatchStore::new(watch_file), token, rustxng_url)
+        .with_renderer_cmd(renderer_cmd)
         .with_bind_host(bind_host);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -178,6 +182,14 @@ async fn cmd_fetch(args: &[String]) {
         .expect("parse failed"),
         Payload::Text { body, content_type } => {
             render_text_document(&resp.url, &content_type, &body, 2 * 1024 * 1024)
+        }
+        Payload::Binary {
+            content_type,
+            bytes,
+        } if rc_engine::is_pdf(&content_type, &bytes) => {
+            rc_engine::extract_pdf_document(&resp.url, &bytes, 2 * 1024 * 1024, chunks)
+                .await
+                .expect("pdf extract failed")
         }
         _ => {
             eprintln!("unsupported binary response");
@@ -386,5 +398,127 @@ mod tests {
             serde_json::from_slice(&fc.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["success"], false);
         assert_eq!(body["code"], "blocked_address");
+    }
+
+    #[tokio::test]
+    async fn mcp_http_endpoint_handles_jsonrpc_auth_and_ssrf() {
+        let client = FetchClient::new(FetchConfig::default()).unwrap();
+        let state = AppState::new(
+            client,
+            WatchStore::default(),
+            None,
+            Some("http://127.0.0.1:29483".into()),
+        )
+        .with_bind_host("127.0.0.1".into());
+        let app = api::router(state);
+
+        let rebind = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "evil.example:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(get_resp.headers().get("allow").unwrap(), "POST");
+
+        let init = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init.status(), StatusCode::OK);
+        let init_json: serde_json::Value =
+            serde_json::from_slice(&init.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "rustcrawl");
+
+        let notif = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif.status(), StatusCode::ACCEPTED);
+
+        let batch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"jsonrpc":"2.0","id":2,"method":"tools/list"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch_page","arguments":{"url":"http://127.0.0.1/"}}}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.status(), StatusCode::OK);
+        let batch_json: serde_json::Value =
+            serde_json::from_slice(&batch.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let arr = batch_json.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(arr[1]["result"]["isError"], true);
+
+        let bad_json = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        let bad_val: serde_json::Value =
+            serde_json::from_slice(&bad_json.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bad_val["error"]["code"], -32700);
     }
 }

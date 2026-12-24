@@ -1,9 +1,14 @@
-//! Minimal zero-dependency stdio MCP server (JSON-RPC 2.0) for AI agents.
+//! Minimal zero-dependency MCP server (JSON-RPC 2.0 over stdio and Streamable HTTP).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
@@ -14,9 +19,107 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+use crate::api::auth_guard;
+use crate::state::AppState;
 
-const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const MAX_HTTP_BATCH: usize = 64;
+
+pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+pub async fn http_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = auth_guard(&state, &headers) {
+        return r;
+    }
+    if body.len() > MAX_MCP_LINE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "request exceeds 4 MiB limit" }
+            })),
+        )
+            .into_response();
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "parse error" }
+            })),
+        )
+            .into_response();
+    };
+    match msg {
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_HTTP_BATCH {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "invalid batch size" }
+                    })),
+                )
+                    .into_response();
+            }
+            let mut responses = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(resp) = dispatch_message(
+                    &state.client,
+                    &state.search_client,
+                    &state.watches,
+                    state.rustxng_url.as_deref(),
+                    &item,
+                )
+                .await
+                {
+                    responses.push(resp);
+                }
+            }
+            if responses.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                (StatusCode::OK, Json(Value::Array(responses))).into_response()
+            }
+        }
+        Value::Object(_) => match dispatch_message(
+            &state.client,
+            &state.search_client,
+            &state.watches,
+            state.rustxng_url.as_deref(),
+            &msg,
+        )
+        .await
+        {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        },
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request" }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn http_method_not_allowed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(r) = auth_guard(&state, &headers) {
+        return r;
+    }
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+}
 
 pub async fn run_stdio(
     client: FetchClient,
@@ -88,43 +191,16 @@ pub async fn run_stdio(
             stdout.flush().await?;
             continue;
         };
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-
-        let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "rustcrawl",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            })),
-            "notifications/initialized" | "initialized" => continue,
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(tool_list(rustxng_url.is_some())),
-            "tools/call" => {
-                call_tool(
-                    &client,
-                    &search_client,
-                    &watches,
-                    rustxng_url.as_deref(),
-                    &params,
-                )
-                .await
-            }
-            _ => Err((-32601, format!("method not found: {method}"))),
-        };
-
-        let Some(id) = id else {
+        let Some(resp) = dispatch_message(
+            &client,
+            &search_client,
+            &watches,
+            rustxng_url.as_deref(),
+            &msg,
+        )
+        .await
+        else {
             continue;
-        };
-        let resp = match result {
-            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-            Err((code, message)) => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-            }
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_default();
         out.push('\n');
@@ -132,6 +208,56 @@ pub async fn run_stdio(
         stdout.flush().await?;
     }
     Ok(())
+}
+
+async fn dispatch_message(
+    client: &FetchClient,
+    search_client: &SearchClient,
+    watches: &WatchStore,
+    rustxng_url: Option<&str>,
+    msg: &Value,
+) -> Option<Value> {
+    if !msg.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "invalid request" }
+        }));
+    }
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+    let result = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(Value::as_str);
+            let version = requested
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSION);
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "rustcrawl",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }))
+        }
+        "notifications/initialized" | "initialized" => return None,
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(tool_list(rustxng_url.is_some())),
+        "tools/call" => call_tool(client, search_client, watches, rustxng_url, &params).await,
+        "" => Err((-32600, "missing method".to_string())),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    };
+
+    let id = id?;
+    Some(match result {
+        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+        Err((code, message)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+        }
+    })
 }
 
 fn tool_list(has_search: bool) -> Value {
@@ -467,6 +593,14 @@ async fn fetch_one_doc(
         })
         .await
         .map_err(|_| "text renderer task panicked".to_string()),
+        Payload::Binary {
+            content_type,
+            bytes,
+        } if rc_engine::is_pdf(&content_type, &bytes) => {
+            rc_engine::extract_pdf_document(&resp.url, &bytes, max_bytes, chunks)
+                .await
+                .map_err(|e| e.to_string())
+        }
         _ => Err("unsupported binary content type".into()),
     }
 }

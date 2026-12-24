@@ -23,6 +23,10 @@ struct StoredSnapshot {
     xxh64: String,
     sha256: String,
     simhash64: u64,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
     recorded_at: String,
     text: String,
 }
@@ -94,6 +98,17 @@ impl WatchStore {
             .collect()
     }
 
+    /// Returns stored `(etag, last_modified)` validators for conditional revalidation.
+    pub fn validators(&self, url: &str, only_main: bool) -> (Option<String>, Option<String>) {
+        let key = format!("{}|{url}", u8::from(only_main));
+        self.inner
+            .read()
+            .expect("watch lock poisoned")
+            .get(&key)
+            .map(|s| (s.etag.clone(), s.last_modified.clone()))
+            .unwrap_or((None, None))
+    }
+
     /// Compares `content` against the prior snapshot for `(url, only_main)` and updates it.
     pub fn record(
         &self,
@@ -102,6 +117,21 @@ impl WatchStore {
         xxh64: &str,
         sha256: &str,
         content: &str,
+    ) -> DiffEntry {
+        self.record_with_validators(url, only_main, xxh64, sha256, content, None, None)
+    }
+
+    /// Records a snapshot while storing optional HTTP `ETag` / `Last-Modified` validators.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_validators(
+        &self,
+        url: &str,
+        only_main: bool,
+        xxh64: &str,
+        sha256: &str,
+        content: &str,
+        etag: Option<String>,
+        last_modified: Option<String>,
     ) -> DiffEntry {
         let key = format!("{}|{url}", u8::from(only_main));
         let simhash = rc_native::simhash64(content.as_bytes());
@@ -167,6 +197,8 @@ impl WatchStore {
                 xxh64: xxh64.to_string(),
                 sha256: sha256.to_string(),
                 simhash64: simhash,
+                etag,
+                last_modified,
                 recorded_at: now,
                 text: preview,
             },

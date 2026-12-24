@@ -1,6 +1,6 @@
 //! Document model backed by `rc-native`'s zero-DOM C11+ASM engine plus non-HTML renderers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,23 +198,41 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
         served.clone()
     };
 
-    let mut seen_all = BTreeSet::new();
-    let mut seen_follow = BTreeSet::new();
-    let mut links = Vec::new();
-    let mut follow_links = Vec::new();
-    for (nf, raw_href) in parsed.links {
-        let resolved = base
-            .as_ref()
-            .and_then(|b| resolve_href(b, &raw_href))
-            .unwrap_or_default();
+    let mut seen_raw: HashSet<&str> = HashSet::with_capacity(parsed.links.len().min(512));
+    let mut seen_resolved: HashMap<String, bool> = HashMap::new();
+    let mut links = Vec::with_capacity(parsed.links.len().min(512));
+    let mut follow_links = Vec::with_capacity(parsed.links.len().min(512));
+    for (nf, raw_href) in &parsed.links {
+        if links.len() >= 2_000 && (*nf || follow_links.len() >= 2_000) {
+            break;
+        }
+        // Skip duplicate raw hrefs before calling `Url::join` (major speedup on repetitive pages).
+        if !seen_raw.insert(raw_href.as_str()) {
+            continue;
+        }
+        let Some(resolved) = base.as_ref().and_then(|b| resolve_href(b, raw_href)) else {
+            continue;
+        };
         if resolved.is_empty() {
             continue;
         }
-        if links.len() < 2_000 && seen_all.insert(resolved.clone()) {
-            links.push(resolved.clone());
-        }
-        if !nf && follow_links.len() < 2_000 && seen_follow.insert(resolved.clone()) {
-            follow_links.push(resolved);
+        match seen_resolved.get_mut(&resolved) {
+            None => {
+                if links.len() < 2_000 {
+                    links.push(resolved.clone());
+                }
+                if !*nf && follow_links.len() < 2_000 {
+                    follow_links.push(resolved.clone());
+                }
+                seen_resolved.insert(resolved, !*nf);
+            }
+            Some(already_follow) if !*nf && !*already_follow => {
+                *already_follow = true;
+                if follow_links.len() < 2_000 {
+                    follow_links.push(resolved);
+                }
+            }
+            Some(_) => {}
         }
     }
 
@@ -508,11 +526,42 @@ pub fn estimate_tokens(text: &str) -> usize {
 pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usize) -> Vec<Chunk> {
     let target = target_tokens.max(32);
     let overlap = overlap_tokens.min(target / 2);
-    let mut heading_stack: Vec<(usize, String)> = Vec::new();
-    let mut blocks: Vec<(Vec<String>, ChunkKind, String, usize)> = Vec::new();
-    let mut lines = markdown.lines().peekable();
 
-    while let Some(line) = lines.next() {
+    // Intern heading paths by snapshot index to avoid cloning `Vec<String>` per block.
+    let mut heading_stack: Vec<(usize, &str)> = Vec::new();
+    let mut heading_paths: Vec<Vec<String>> = vec![Vec::new()];
+    let mut cur_path_id = 0usize;
+
+    struct Block<'a> {
+        path_id: usize,
+        kind: ChunkKind,
+        text: &'a str,
+        tokens: usize,
+    }
+    let mut blocks: Vec<Block<'_>> = Vec::new();
+
+    let bytes = markdown.as_bytes();
+    let mut pos = 0usize;
+    let next_line = |p: &mut usize| -> Option<&str> {
+        if *p >= bytes.len() {
+            return None;
+        }
+        let start = *p;
+        let rel = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - start);
+        let end = start + rel;
+        *p = (end + 1).min(bytes.len());
+        let line = &markdown[start..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    };
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        let Some(line) = next_line(&mut pos) else {
+            break;
+        };
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -523,37 +572,42 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
                 .get(hashes)
                 .is_some_and(|b| b.is_ascii_whitespace())
         {
-            let title = t[hashes..].trim().to_string();
+            let title = t[hashes..].trim();
             while heading_stack.last().is_some_and(|(l, _)| *l >= hashes) {
                 heading_stack.pop();
             }
             heading_stack.push((hashes, title));
-            let text = line.to_string();
-            blocks.push((
-                heading_stack.iter().map(|(_, s)| s.clone()).collect(),
-                ChunkKind::Prose,
-                text.clone(),
-                estimate_tokens(&text),
-            ));
+            cur_path_id = heading_paths.len();
+            heading_paths.push(
+                heading_stack
+                    .iter()
+                    .map(|(_, s)| (*s).to_string())
+                    .collect(),
+            );
+            blocks.push(Block {
+                path_id: cur_path_id,
+                kind: ChunkKind::Prose,
+                text: line,
+                tokens: estimate_tokens(line),
+            });
             continue;
         }
         if t.starts_with("```") || t.starts_with("~~~") {
             let fence = &t[..3];
-            let mut text = String::from(line);
-            for next in lines.by_ref() {
-                text.push('\n');
-                text.push_str(next);
+            let mut end = pos;
+            while let Some(next) = next_line(&mut pos) {
+                end = pos;
                 if next.trim_start().starts_with(fence) {
                     break;
                 }
             }
-            let tok = estimate_tokens(&text);
-            blocks.push((
-                heading_stack.iter().map(|(_, s)| s.clone()).collect(),
-                ChunkKind::Code,
+            let text = markdown[line_start..end].trim_end_matches(['\n', '\r']);
+            blocks.push(Block {
+                path_id: cur_path_id,
+                kind: ChunkKind::Code,
                 text,
-                tok,
-            ));
+                tokens: estimate_tokens(text),
+            });
             continue;
         }
         let kind = if t.starts_with('|') {
@@ -563,73 +617,81 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
         } else {
             ChunkKind::Prose
         };
-        let mut text = String::from(line);
-        while let Some(&next) = lines.peek() {
+        let mut end = pos;
+        while pos < bytes.len() {
+            let save = pos;
+            let Some(next) = next_line(&mut pos) else {
+                break;
+            };
             let nt = next.trim();
             if nt.is_empty() || nt.starts_with("```") || nt.starts_with('#') {
+                pos = save;
                 break;
             }
-            text.push('\n');
-            text.push_str(lines.next().unwrap());
+            end = pos;
         }
-        let tok = estimate_tokens(&text);
-        blocks.push((
-            heading_stack.iter().map(|(_, s)| s.clone()).collect(),
+        let text = markdown[line_start..end].trim_end_matches(['\n', '\r']);
+        blocks.push(Block {
+            path_id: cur_path_id,
             kind,
             text,
-            tok,
-        ));
+            tokens: estimate_tokens(text),
+        });
     }
 
     let mut chunks = Vec::new();
     let mut i = 0;
     while i < blocks.len() {
-        let heading = &blocks[i].0;
+        let path_id = blocks[i].path_id;
         let mut j = i;
-        let mut tokens = 0;
+        let mut tokens = 0usize;
+        let mut cap = 0usize;
         while j < blocks.len() {
-            if j > i && &blocks[j].0 != heading {
+            if j > i && blocks[j].path_id != path_id {
                 break;
             }
-            if j > i && tokens + blocks[j].3 > target {
+            if j > i && tokens + blocks[j].tokens > target {
                 break;
             }
-            tokens += blocks[j].3;
+            tokens += blocks[j].tokens;
+            cap += blocks[j].text.len() + 2;
             j += 1;
         }
-        let mut kind = blocks[i].1;
+        let mut kind = blocks[i].kind;
         for b in &blocks[i + 1..j] {
-            if b.1 != kind {
+            if b.kind != kind {
                 kind = ChunkKind::Mixed;
                 break;
             }
         }
-        let text = blocks[i..j]
-            .iter()
-            .map(|b| b.2.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut text = String::with_capacity(cap);
+        for (k, b) in blocks[i..j].iter().enumerate() {
+            if k > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(b.text);
+        }
         let id = format!("c_{:016x}", rc_native::xxh64(text.as_bytes(), i as u64));
         chunks.push(Chunk {
             id,
             index: chunks.len(),
-            headings: heading.clone(),
+            headings: heading_paths[path_id].clone(),
             kind,
-            tokens_est: estimate_tokens(&text),
+            tokens_est: tokens,
             text,
         });
         if j >= blocks.len() {
             break;
         }
         let mut next = j;
-        if overlap > 0 && &blocks[j].0 == heading {
+        if overlap > 0 && blocks[j].path_id == path_id {
             let mut carried = 0;
             while next > i + 1 {
                 let prev = next - 1;
-                if carried + blocks[prev].3 > overlap {
+                if carried + blocks[prev].tokens > overlap {
                     break;
                 }
-                carried += blocks[prev].3;
+                carried += blocks[prev].tokens;
                 next = prev;
             }
         }

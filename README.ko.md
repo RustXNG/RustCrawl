@@ -115,6 +115,7 @@ curl -sN http://127.0.0.1:8080/search \
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | 우선순위 탐색, `Crawl-delay`, SimHash64 중복 제거 |
 | `POST /v1/map` | `/discover` | `robots.txt`, gzip XML 사이트맵, 시드 링크 |
 | `POST /v1/search` | `/search` | RustXNG (`RUSTXNG_URL`) 기반, `tbs` 및 `scrapeOptions` 지원 |
+| `POST /v1/extract` | `/fetch` | JSON-LD / 메타데이터 결정적 추출 (`prompt` 지정 시 `501`) |
 
 `actions`, `waitFor`, `screenshot`은 헤드리스 브라우저가 없어 조용히 무시하지 않고 `warning`을 반환합니다. SPA 페이지에서는 `metadata.spaHint = true`를 설정합니다.
 
@@ -178,6 +179,9 @@ CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `ben
 - `RUSTCRAWL_TOKEN`: 선택적 Bearer 토큰 (SHA-256 상수 시간 비교). 미설정 시 DNS 리바인딩 방지를 위해 루프백 또는 바인드 주소 `Host` 헤더만 허용합니다.
 - `RUSTXNG_URL`: `/search`, `/v1/search`, MCP `search_and_read`용 주소 (전용 클라이언트로 내부 호스트명을 해석하고 결과 URL 수집은 SSRF 고정 클라이언트 사용).
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL`에 전달할 선택적 Bearer 토큰.
+- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` 페이지를 재렌더링할 선택적 실행 파일 (셸 미사용, `argv[1]`로 URL 전달).
+- PDF 응답(`application/pdf`, `%PDF-`)은 `pdftotext` 설치 시 자동 추출 (15초, 4 MiB 상한).
+- `/watch` 및 `changeTracking` `/v1/scrape`는 `ETag` / `Last-Modified`를 저장해 `304` 조건부 재검증을 수행합니다.
 - DNS 고정 SSRF 보호로 비 HTTP(S), 자격 증명 URL, `localhost`, 루프백, RFC 1918, CGNAT, 링크 로컬, ULA, 문서용, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4 호환/매핑 범위를 차단합니다.
 - 리다이렉트는 최대 5회 홉별 재검증. 사용자/조건부 헤더는 홉 0에만 전송하며 hop-by-hop 헤더를 제거합니다.
 - `robots.txt`는 검증된 리다이렉트를 최대 5회 추적하고 규칙/패턴/스텝을 제한하며, 5xx 및 도달 불가 시 fail-closed로 동작합니다.
@@ -218,7 +222,7 @@ RustCrawl `/health` 기동 시간은 **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 ms
 HTTP 기반 양방향 연동:
 
 - **RustCrawl → RustXNG**: `RUSTXNG_URL` 설정 시 `/search`, `/v1/search`, MCP `search_and_read` 활성 (`full=1`, `max_results`, `mode`, `strategy`, `explain`, `include_evidence` 전달 및 `relevance_score`, `suggestions`, `corrections`, `answers`, `infoboxes`, `timings`, `query_understanding` 반환).
-- **RustXNG → RustCrawl**: `[fetch]`에 `provider = "rustcrawl"` 설정 ([RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)).
+- **RustXNG → RustCrawl**: `[fetch]`에 `provider = "rustcrawl"` 설정 ([RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222) 머지 완료).
 
 ## 라이선스
 

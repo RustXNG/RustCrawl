@@ -371,14 +371,17 @@ impl FetchClient {
             }
 
             if (status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                || status == reqwest::StatusCode::BAD_GATEWAY
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                || status == reqwest::StatusCode::GATEWAY_TIMEOUT)
                 && !retried
-                && let Some(wait) = retry_after(&hdrs)
-                && wait <= MAX_RETRY_AFTER
             {
-                retried = true;
-                tokio::time::sleep(wait).await;
-                continue;
+                let wait = retry_after(&hdrs).unwrap_or(Duration::from_millis(250));
+                if wait <= MAX_RETRY_AFTER {
+                    retried = true;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
             }
 
             let etag = hdr_val(&hdrs, header::ETAG);

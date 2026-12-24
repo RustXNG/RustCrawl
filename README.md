@@ -115,6 +115,7 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | Priority frontier, `Crawl-delay`, SimHash64 dedup |
 | `POST /v1/map` | `/discover` | `robots.txt` sitemaps, gzip XML, seed links |
 | `POST /v1/search` | `/search` | Backed by RustXNG (`RUSTXNG_URL`), supports `tbs` and `scrapeOptions` |
+| `POST /v1/extract` | `/fetch` | Deterministic JSON-LD / metadata extraction (`501` if `prompt` requires an LLM) |
 
 `actions`, `waitFor`, and `screenshot` require a headless browser and return explicit `warning` fields instead of failing silently. Pages with SPA markers set `metadata.spaHint = true`.
 
@@ -178,6 +179,9 @@ CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`.
 - `RUSTCRAWL_TOKEN`: optional Bearer token (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
 - `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
+- `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) to re-render pages flagged `spa_hint = true` before zero-DOM extraction.
+- PDF responses (`application/pdf` or `%PDF-`) are extracted via `pdftotext` when installed (15 s timeout, 4 MiB cap).
+- `/watch` and `/v1/scrape` with `changeTracking` store `ETag` / `Last-Modified` validators for conditional `304` revalidation.
 - SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.
 - Redirects are re-validated per hop (max 5). Custom and conditional headers apply on hop 0 only; hop-by-hop headers are stripped.
 - `robots.txt` follows up to 5 validated redirects, caps rule count/pattern/steps, and fails closed on 5xx/unreachable responses.
@@ -218,7 +222,7 @@ RustCrawl cold-starts to `/health` in **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 m
 Bidirectional integration over HTTP:
 
 - **RustCrawl → RustXNG**: set `RUSTXNG_URL` for `/search`, `/v1/search`, and MCP `search_and_read` (forwards `full=1`, `max_results`, `mode`, `strategy`, `explain`, `include_evidence`, and returns `relevance_score`, `suggestions`, `corrections`, `answers`, `infoboxes`, `timings`, and `query_understanding`).
-- **RustXNG → RustCrawl**: set `[fetch] provider = "rustcrawl"` ([RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)).
+- **RustXNG → RustCrawl**: set `[fetch] provider = "rustcrawl"` (merged in [RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)).
 
 ## License
 

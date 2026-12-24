@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
 use crate::firecrawl;
+use crate::mcp;
 use crate::state::AppState;
 
 const MAX_BODY: usize = 1024 * 1024;
@@ -49,6 +50,13 @@ pub fn router(state: AppState) -> Router {
         .route("/runs", get(runs_list))
         .route("/runs/{id}", get(run_get).delete(run_cancel))
         .route("/runs/{id}/stream", get(run_stream))
+        .route(
+            "/mcp",
+            post(mcp::http_post)
+                .get(mcp::http_method_not_allowed)
+                .delete(mcp::http_method_not_allowed)
+                .layer(DefaultBodyLimit::max(mcp::MAX_MCP_LINE_BYTES)),
+        )
         .merge(firecrawl::router())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
@@ -269,6 +277,30 @@ pub(crate) async fn fetch_doc(
             })
             .await
             .map_err(|_| Error::ParseLimit("parser task panicked".into()))??;
+            if doc.spa_hint
+                && let Some(cmd) = state.renderer_cmd.as_deref()
+                && let Ok(rendered_html) = rc_engine::render_spa_html(cmd, &resp.url).await
+            {
+                let url2 = resp.url.clone();
+                if let Ok(Ok(rendered_doc)) = tokio::task::spawn_blocking(move || {
+                    parse_html_document(
+                        &url2,
+                        &rendered_html,
+                        ParseOpts {
+                            mode,
+                            only_main,
+                            max_bytes,
+                            include_chunks: chunks,
+                            x_robots_tag: None,
+                            link_header: None,
+                        },
+                    )
+                })
+                .await
+                {
+                    doc = rendered_doc;
+                }
+            }
             doc.meta.status = Some(resp.status);
             doc.meta.content_type = Some(content_type);
             doc.meta.etag = resp.etag;
@@ -294,10 +326,26 @@ pub(crate) async fn fetch_doc(
         Payload::Binary {
             content_type,
             bytes,
-        } => Err(Error::BodyLimit(format!(
-            "unsupported binary content type {content_type} ({} bytes)",
-            bytes.len()
-        ))),
+        } => {
+            if rc_engine::is_pdf(&content_type, &bytes) {
+                state
+                    .counters
+                    .bytes_in
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                let mut doc =
+                    rc_engine::extract_pdf_document(&resp.url, &bytes, max_bytes, req.chunks)
+                        .await?;
+                doc.meta.status = Some(resp.status);
+                doc.meta.etag = resp.etag;
+                doc.meta.last_modified = resp.last_modified;
+                Ok((doc, elapsed_ms, false))
+            } else {
+                Err(Error::BodyLimit(format!(
+                    "unsupported binary content type {content_type} ({} bytes)",
+                    bytes.len()
+                )))
+            }
+        }
     }
 }
 
@@ -799,20 +847,39 @@ async fn discover_get(
 async fn watch_post(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<FetchReq>,
+    Json(mut req): Json<FetchReq>,
 ) -> Response {
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
     state.counters.watch_total.fetch_add(1, Ordering::Relaxed);
+    if req.if_none_match.is_none() && req.if_modified_since.is_none() {
+        let (etag, lm) = state.watches.validators(&req.url, req.only_main);
+        req.if_none_match = etag;
+        req.if_modified_since = lm;
+    }
     match fetch_doc(&state, &req).await {
-        Ok((doc, elapsed_ms, _)) => {
-            let diff = state.watches.record(
+        Ok((doc, elapsed_ms, true)) => Json(json!({
+            "elapsed_ms": elapsed_ms,
+            "not_modified": true,
+            "diff": {
+                "url": doc.url,
+                "status": "unchanged",
+                "recorded_at": chrono::Utc::now().to_rfc3339(),
+                "hamming_distance": 0,
+            },
+            "doc": doc,
+        }))
+        .into_response(),
+        Ok((doc, elapsed_ms, false)) => {
+            let diff = state.watches.record_with_validators(
                 &doc.url,
                 req.only_main,
                 &doc.xxh64,
                 &doc.sha256,
                 &doc.content,
+                doc.meta.etag.clone(),
+                doc.meta.last_modified.clone(),
             );
             Json(json!({ "elapsed_ms": elapsed_ms, "diff": diff, "doc": doc })).into_response()
         }

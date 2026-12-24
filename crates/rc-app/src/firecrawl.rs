@@ -38,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/crawl/{id}", get(crawl_status).delete(job_cancel))
         .route("/v1/map", post(map_site))
         .route("/v1/search", post(search))
+        .route("/v1/extract", post(extract))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -160,7 +161,7 @@ async fn scrape(
     }
     state.counters.fetch_total.fetch_add(1, Ordering::Relaxed);
     let warnings = unsupported_warnings(&req.opts);
-    let fr = FetchReq {
+    let mut fr = FetchReq {
         url: req.url,
         mode: mode_for_formats(&req.opts.formats),
         only_main: req.opts.only_main_content,
@@ -172,16 +173,34 @@ async fn scrape(
         if_none_match: None,
         if_modified_since: None,
     };
+    let track = req.opts.formats.iter().any(|f| f == "changeTracking");
+    if track {
+        let (etag, lm) = state.watches.validators(&fr.url, fr.only_main);
+        fr.if_none_match = etag;
+        fr.if_modified_since = lm;
+    }
     match fetch_doc(&state, &fr).await {
-        Ok((doc, _, _)) => {
+        Ok((doc, _, true)) => {
             let mut data = doc_to_firecrawl(&doc, &req.opts.formats, &warnings);
-            if req.opts.formats.iter().any(|f| f == "changeTracking") {
-                let diff = state.watches.record(
+            if track {
+                data["changeTracking"] = json!({
+                    "changeStatus": "same",
+                    "notModified": true,
+                });
+            }
+            Json(json!({ "success": true, "data": data })).into_response()
+        }
+        Ok((doc, _, false)) => {
+            let mut data = doc_to_firecrawl(&doc, &req.opts.formats, &warnings);
+            if track {
+                let diff = state.watches.record_with_validators(
                     &doc.url,
                     req.opts.only_main_content,
                     &doc.xxh64,
                     &doc.sha256,
                     &doc.content,
+                    doc.meta.etag.clone(),
+                    doc.meta.last_modified.clone(),
                 );
                 let change_status = match diff.status {
                     rc_engine::DiffStatus::FirstSeen => "new",
@@ -713,4 +732,80 @@ async fn search(
         }
     }
     Json(json!({ "success": true, "data": data })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractReq {
+    #[serde(default)]
+    urls: Vec<String>,
+    prompt: Option<String>,
+    schema: Option<Value>,
+}
+
+/// Deterministic structured extraction backed by JSON-LD + HTML metadata.
+/// Returns 501 if a free-form LLM prompt is supplied (no model is called).
+async fn extract(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ExtractReq>,
+) -> Response {
+    if let Some(r) = auth_guard(&state, &headers) {
+        return r;
+    }
+    if req.prompt.is_some() {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "success": false,
+                "code": "unsupported",
+                "error": "LLM prompt extraction is not built in; omit prompt to extract structured JSON-LD and metadata deterministically."
+            })),
+        )
+            .into_response();
+    }
+    if req.urls.is_empty() || req.urls.len() > 16 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "urls must contain 1..=16 items" })),
+        )
+            .into_response();
+    }
+    let mut extracted = Vec::new();
+    for url in &req.urls {
+        let fr = FetchReq {
+            url: url.clone(),
+            mode: ExtractMode::Markdown,
+            only_main: true,
+            chunks: false,
+            max_bytes: None,
+            timeout_ms: None,
+            ignore_robots: None,
+            headers: HashMap::new(),
+            if_none_match: None,
+            if_modified_since: None,
+        };
+        if let Ok((doc, _, _)) = fetch_doc(&state, &fr).await {
+            let mut obj = json!({
+                "url": doc.url,
+                "meta": doc.meta,
+                "jsonLd": doc.json_ld,
+            });
+            if let Some(props) = req
+                .schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            {
+                let mut matched = serde_json::Map::new();
+                for key in props.keys() {
+                    if let Some(v) = doc.json_ld.iter().find_map(|ld| ld.get(key)).cloned() {
+                        matched.insert(key.clone(), v);
+                    }
+                }
+                obj["matched"] = Value::Object(matched);
+            }
+            extracted.push(obj);
+        }
+    }
+    Json(json!({ "success": true, "data": extracted })).into_response()
 }

@@ -115,6 +115,7 @@ curl -sN http://127.0.0.1:8080/search \
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | 優先度付き探索・`Crawl-delay`・SimHash64 重複除去 |
 | `POST /v1/map` | `/discover` | `robots.txt`・gzip XML サイトマップ・シードリンク |
 | `POST /v1/search` | `/search` | RustXNG（`RUSTXNG_URL`）連携、`tbs` / `scrapeOptions` 対応 |
+| `POST /v1/extract` | `/fetch` | JSON-LD・メタデータの決定的抽出（`prompt` 指定時は `501`） |
 
 `actions`・`waitFor`・`screenshot` はヘッドレスブラウザ未内蔵のため黙って無視せず `warning` を返します。SPA 判定時は `metadata.spaHint = true` を設定します。
 
@@ -178,6 +179,9 @@ CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `
 - `RUSTCRAWL_TOKEN`: 任意 Bearer トークン（SHA-256 定数時間比較）。未設定時は DNS リバインディング対策としてループバック / バインド先の `Host` ヘッダーのみ許可します。
 - `RUSTXNG_URL`: `/search`・`/v1/search`・MCP `search_and_read` 用の接続先（専用クライアントで内部ホスト名を解決し、各結果 URL の取得は SSRF 固定クライアント経由）。
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL` に送る任意 Bearer トークン。
+- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` のページを再描画する任意コマンド（シェル不使用、`argv[1]` に URL を渡す）。
+- PDF 応答（`application/pdf` / `%PDF-`）は `pdftotext` があれば自動抽出（15 秒・4 MiB 上限）。
+- `/watch` と `changeTracking` 付き `/v1/scrape` は `ETag` / `Last-Modified` を保存し `304` 再検証を行います。
 - DNS ピン留め SSRF 防御により非 HTTP(S)・認証情報付き URL・`localhost`・ループバック・RFC 1918・CGNAT・リンクローカル・ULA・文書用・NAT64（`64:ff9b::/96`, `64:ff9b:1::/48`）・SIIT・6to4・ORCHIDv2・`3fff::/20`・`5f00::/16`・IPv4 互換/射影を拒否します。
 - リダイレクトは最大 5 回・各ホップ再検証。カスタム/条件ヘッダーはホップ 0 のみ、hop-by-hop ヘッダーは除去します。
 - `robots.txt` は最大 5 回の検証付きリダイレクトに追従し、ルール数/パターン長/ステップ数を制限、5xx・到達不能時は fail-closed にします。
@@ -218,7 +222,7 @@ RustCrawl の `/health` 起動時間は **6.6 ms**（`p50 = 0.19 ms`, `p99 = 0.3
 HTTP 経由の双方向連携:
 
 - **RustCrawl → RustXNG**: `RUSTXNG_URL` 設定で `/search`・`/v1/search`・MCP `search_and_read` を有効化（`full=1`・`max_results`・`mode`・`strategy`・`explain`・`include_evidence` を送信し、`relevance_score`・`suggestions`・`corrections`・`answers`・`infoboxes`・`timings`・`query_understanding` を返却）。
-- **RustXNG → RustCrawl**: `[fetch]` に `provider = "rustcrawl"` を設定（[RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)）。
+- **RustXNG → RustCrawl**: `[fetch]` に `provider = "rustcrawl"` を設定（[RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222) でマージ済み）。
 
 ## ライセンス
 

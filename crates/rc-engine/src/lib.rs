@@ -4,6 +4,8 @@ pub mod crawl;
 pub mod doc;
 pub mod error;
 pub mod net;
+pub mod pdf;
+pub mod render;
 pub mod robots;
 pub mod runs;
 pub mod search;
@@ -18,6 +20,8 @@ pub use doc::{
 };
 pub use error::{Error, ErrorCode, Result};
 pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response, validate_public_url};
+pub use pdf::{extract_pdf_document, is_pdf};
+pub use render::render_spa_html;
 pub use robots::Robots;
 pub use runs::{RunEvent, RunKind, RunSnapshot, RunState, RunStore, WebhookTarget};
 pub use search::{SearchHit, SearchQuery, query_rustxng};

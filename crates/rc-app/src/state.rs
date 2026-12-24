@@ -76,6 +76,7 @@ pub struct AppState {
     pub counters: Arc<Counters>,
     pub token: Option<Arc<str>>,
     pub rustxng_url: Option<Arc<str>>,
+    pub renderer_cmd: Option<Arc<str>>,
     pub bind_host: Option<Arc<str>>,
 }
 
@@ -95,12 +96,18 @@ impl AppState {
             counters: Arc::new(Counters::default()),
             token: token.map(Arc::from),
             rustxng_url: rustxng_url.map(Arc::from),
+            renderer_cmd: None,
             bind_host: None,
         }
     }
 
     pub fn with_bind_host(mut self, host: String) -> Self {
         self.bind_host = Some(Arc::from(host));
+        self
+    }
+
+    pub fn with_renderer_cmd(mut self, cmd: Option<String>) -> Self {
+        self.renderer_cmd = cmd.filter(|s| !s.trim().is_empty()).map(Arc::from);
         self
     }
 }
