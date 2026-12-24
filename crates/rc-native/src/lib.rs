@@ -399,7 +399,7 @@ pub fn simhash64(buf: &[u8]) -> u64 {
         // SAFETY: `buf` is valid for `buf.len()` bytes.
         return unsafe { ffi::rc_c_simhash64(buf.as_ptr(), buf.len()) };
     }
-    scalar_xxh64(buf, 0x51A7_A540)
+    scalar_simhash64(buf)
 }
 
 #[inline]
@@ -449,6 +449,51 @@ pub mod scalar {
     pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
     }
+}
+
+/// Computes the same fingerprint as `rc_c_simhash64`, so hashes stay portable.
+fn scalar_simhash64(buf: &[u8]) -> u64 {
+    const SEED: u64 = 0x51A7_A540;
+    const MAX_TOKEN: usize = 64;
+    let is_sep = |b: u8| b <= 0x20 || b",.;:!?()[]{}\"'/\\|<>=+*".contains(&b);
+    let mut acc = [0i64; 64];
+    let mut features = 0usize;
+    let mut add = |feature: &[u8]| {
+        let h = scalar_xxh64(feature, SEED);
+        for (bit, slot) in acc.iter_mut().enumerate() {
+            *slot += if (h >> bit) & 1 == 1 { 1 } else { -1 };
+        }
+        features += 1;
+    };
+    let mut i = 0;
+    while i < buf.len() {
+        let start = i;
+        if buf[i] >= 0x80 {
+            while i < buf.len() && buf[i] >= 0x80 {
+                i += 1;
+            }
+            let run = &buf[start..i];
+            // Longer CJK runs advance one 3-byte character at a time.
+            let step = if run.len() > 6 { 3 } else { 1 };
+            run.windows(3).step_by(step).for_each(&mut add);
+        } else if is_sep(buf[i]) {
+            i += 1;
+        } else {
+            while i < buf.len() && buf[i] < 0x80 && !is_sep(buf[i]) {
+                i += 1;
+            }
+            let token = buf[start..i.min(start + MAX_TOKEN)].to_ascii_lowercase();
+            if token.len() >= 2 {
+                add(&token);
+            }
+        }
+    }
+    if features == 0 {
+        return scalar_xxh64(buf, 0);
+    }
+    acc.iter()
+        .enumerate()
+        .fold(0, |out, (bit, &v)| out | (u64::from(v > 0) << bit))
 }
 
 fn scalar_xxh64(buf: &[u8], seed: u64) -> u64 {
@@ -719,6 +764,39 @@ mod tests {
             assert_eq!(text, "abcde");
             assert!(trunc);
         }
+    }
+
+    #[test]
+    fn scalar_simhash_matches_dispatched_kernel() {
+        let long = "x".repeat(100);
+        let mixed = "Rust C11 — 日本語のテキスト, https://example.com/a?b=c 高速".repeat(9);
+        for text in [
+            "",
+            "a",
+            " .,",
+            "Hello, World!",
+            "日本",
+            "日本語",
+            "é",
+            &long,
+            &mixed,
+        ] {
+            for end in (0..=text.len()).rev().take(80) {
+                let buf = &text.as_bytes()[..end];
+                assert_eq!(scalar_simhash64(buf), simhash64(buf), "{text:?} [..{end}]");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_simhash_keeps_near_duplicates_close() {
+        let base = "single pass crawler that extracts markdown from static pages ".repeat(20);
+        let edited = format!("{base} updated");
+        let dist = hamming64(
+            scalar_simhash64(base.as_bytes()),
+            scalar_simhash64(edited.as_bytes()),
+        );
+        assert!(dist <= 4, "distance {dist}");
     }
 
     #[test]
