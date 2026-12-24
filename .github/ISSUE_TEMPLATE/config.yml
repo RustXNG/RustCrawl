@@ -3,3 +3,6 @@ contact_links:
   - name: Security report
     url: https://github.com/RustXNG/RustCrawl/security/advisories/new
     about: Report vulnerabilities privately via GitHub security advisories, not public Issues.
+  - name: Questions and ideas
+    url: https://github.com/RustXNG/RustCrawl/discussions
+    about: Use Discussions for usage questions and design discussions instead of bug reports.
