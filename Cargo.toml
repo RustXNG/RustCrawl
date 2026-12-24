@@ -12,6 +12,9 @@ edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/RustXNG/RustCrawl"
+homepage = "https://github.com/RustXNG/RustCrawl"
+keywords = ["crawler", "markdown", "scraping", "simd", "mcp"]
+categories = ["web-programming", "command-line-utilities", "parser-implementations"]
 
 [workspace.dependencies]
 axum = "0.8"
@@ -22,8 +25,8 @@ futures = "0.3"
 getrandom = "0.4"
 http-body-util = "0.1"
 quick-xml = "0.42"
-rc-engine = { path = "crates/rc-engine" }
-rc-native = { path = "crates/rc-native" }
+rc-engine = { package = "rustcrawl-engine", version = "2026.12.24", path = "crates/rc-engine" }
+rc-native = { package = "rustcrawl-native", version = "2026.12.24", path = "crates/rc-native" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "http2", "json", "gzip", "brotli", "deflate"] }
 serde = { version = "1", features = ["derive"] }

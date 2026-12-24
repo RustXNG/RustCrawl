@@ -1048,55 +1048,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rc-app"
-version = "2026.12.24"
-dependencies = [
- "axum",
- "chrono",
- "futures",
- "getrandom 0.4.4",
- "http-body-util",
- "rc-engine",
- "rc-native",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-stream",
- "tower",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rc-engine"
-version = "2026.12.24"
-dependencies = [
- "axum",
- "chrono",
- "encoding_rs",
- "flate2",
- "futures",
- "getrandom 0.4.4",
- "quick-xml",
- "rc-native",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "rc-native"
-version = "2026.12.24"
-
-[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1184,6 +1135,55 @@ name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
+
+[[package]]
+name = "rustcrawl"
+version = "2026.12.24"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "regex",
+ "rustcrawl-engine",
+ "rustcrawl-native",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rustcrawl-engine"
+version = "2026.12.24"
+dependencies = [
+ "axum",
+ "chrono",
+ "encoding_rs",
+ "flate2",
+ "futures",
+ "getrandom 0.4.4",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "rustcrawl-native",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "rustcrawl-native"
+version = "2026.12.24"
 
 [[package]]
 name = "rustls"

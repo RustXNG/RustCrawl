@@ -1,11 +1,20 @@
 [package]
-name = "rc-engine"
+name = "rustcrawl-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Original Rust crawling, SSRF-safe fetching, discovery, diffing, and streaming run engine for RustCrawl"
+homepage.workspace = true
+documentation = "https://docs.rs/rustcrawl-engine"
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+description = "Zero-DOM crawling, SSRF-safe fetching, discovery, diffing, PDF extraction, and streaming run engine for RustCrawl"
+
+[lib]
+name = "rc_engine"
+path = "src/lib.rs"
 
 [dependencies]
 chrono.workspace = true

@@ -14,8 +14,8 @@
 </p>
 
 ```bash
-cargo build --release --locked
-./target/release/rustcrawl serve
+cargo install rustcrawl --locked
+rustcrawl serve
 ```
 
 No Redis, Node.js, or headless browser required for static pages. Binds to `http://127.0.0.1:8080` by default.
@@ -142,19 +142,24 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 
 ## Install
 
-- **Source** (Rust 1.89+; `clang` on Linux x86_64, safe Rust fallback elsewhere):
+- **crates.io** (Rust 1.89+; `clang` on Linux x86_64, safe Rust fallback elsewhere):
+
+  ```bash
+  cargo install rustcrawl --locked
+  ```
+
+- **Docker (GHCR)**:
+
+  ```bash
+  docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rustxng/rustcrawl:latest
+  ```
+
+- **Source**:
 
   ```bash
   git clone https://github.com/RustXNG/RustCrawl.git
   cd RustCrawl
   cargo build --release --locked
-  ```
-
-- **Docker**:
-
-  ```bash
-  docker build -t rustcrawl .
-  docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
 CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.

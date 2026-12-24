@@ -30,7 +30,7 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
       - name: Test safe Rust fallback
-        run: cargo test --locked -p rc-native --no-default-features
+        run: cargo test --locked -p rustcrawl-native --no-default-features
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Release build

@@ -1,11 +1,16 @@
 [package]
-name = "rc-app"
+name = "rustcrawl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Original streaming HTTP/SSE/NDJSON API server, CLI, and benchmark suite for RustCrawl"
+homepage.workspace = true
+documentation = "https://docs.rs/rustcrawl"
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+description = "Zero-DOM streaming web crawler, Markdown extractor, HTTP/SSE/NDJSON API, Firecrawl /v1 adapter, and MCP server"
 
 [[bin]]
 name = "rustcrawl"

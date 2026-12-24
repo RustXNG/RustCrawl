@@ -12,7 +12,7 @@ Run before opening a pull request:
 ```bash
 cargo fmt --all -- --check
 cargo test --locked --workspace
-cargo test --locked -p rc-native --no-default-features
+cargo test --locked -p rustcrawl-native --no-default-features
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 

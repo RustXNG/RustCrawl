@@ -14,8 +14,8 @@
 </p>
 
 ```bash
-cargo build --release --locked
-./target/release/rustcrawl serve
+cargo install rustcrawl --locked
+rustcrawl serve
 ```
 
 정적 페이지라면 Redis, Node.js, 헤드리스 브라우저가 필요하지 않습니다. 기본 바인드 주소는 `http://127.0.0.1:8080`입니다.
@@ -142,19 +142,24 @@ curl -sN http://127.0.0.1:8080/search \
 
 ## 설치
 
-- **소스** (Rust 1.89+, Linux x86_64는 `clang`; 그 외 환경은 안전 Rust 폴백):
+- **crates.io** (Rust 1.89+, Linux x86_64는 `clang`; 그 외 환경은 안전 Rust 폴백):
+
+  ```bash
+  cargo install rustcrawl --locked
+  ```
+
+- **Docker (GHCR)**:
+
+  ```bash
+  docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rustxng/rustcrawl:latest
+  ```
+
+- **소스**:
 
   ```bash
   git clone https://github.com/RustXNG/RustCrawl.git
   cd RustCrawl
   cargo build --release --locked
-  ```
-
-- **Docker**:
-
-  ```bash
-  docker build -t rustcrawl .
-  docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
 CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
