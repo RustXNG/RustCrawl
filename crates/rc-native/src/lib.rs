@@ -91,7 +91,9 @@ pub fn caps() -> KernelCaps {
 #[inline]
 pub fn native_active() -> bool {
     let c = caps();
-    c.compiled_native && c.avx2_fma && c.popcnt && c.bmi1 && c.bmi2
+    // Only the x86_64 build contains instructions that need runtime detection.
+    c.compiled_native
+        && (cfg!(target_arch = "aarch64") || (c.avx2_fma && c.popcnt && c.bmi1 && c.bmi2))
 }
 
 #[cfg(rc_has_native_kernels)]

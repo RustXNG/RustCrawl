@@ -180,11 +180,13 @@ jobs:
               return 0;
           }
           EOF
-          clang -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -I. -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
-            "$tmp_dir/rc_san.c" crates/rc-native/native/c/md_engine.c crates/rc-native/native/asm/scan_avx2.S \
-            -o "$tmp_dir/rc_san"
-          "$tmp_dir/rc_san"
+          for scan in asm/scan_avx2.S c/scan_portable.c; do
+            clang -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I. -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
+              "$tmp_dir/rc_san.c" crates/rc-native/native/c/md_engine.c "crates/rc-native/native/$scan" \
+              -o "$tmp_dir/rc_san"
+            "$tmp_dir/rc_san"
+          done
 
   docker:
     runs-on: ubuntu-latest

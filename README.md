@@ -142,7 +142,7 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 
 ## Install
 
-- **crates.io** (Rust 1.89+; `clang` on Linux x86_64, safe Rust fallback elsewhere):
+- **crates.io** (Rust 1.89+; `clang` on Linux x86_64/aarch64 and Apple silicon; other targets fall back to plain-text extraction):
 
   ```bash
   cargo install rustcrawl --locked
@@ -196,7 +196,7 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 - Redirects are re-validated per hop (max 5). Custom and conditional headers apply on hop 0 only; hop-by-hop headers are stripped.
 - `robots.txt` follows up to 5 validated redirects, caps rule count/pattern/steps, and fails closed on 5xx/unreachable responses.
 - CSV rendering (128 cols), JSON pretty-printing (64 KiB threshold), gzip sitemaps (16 MiB), MCP input lines (4 MiB), runs (16 MiB/run, 128 MiB total), watches (1,024 entries), attributes (256), and parser stack depth (512) are bounded.
-- All `unsafe` FFI is confined to `crates/rc-native` behind runtime CPU checks (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). See [SECURITY.md](SECURITY.md).
+- All `unsafe` FFI is confined to `crates/rc-native` behind runtime CPU checks on x86_64 (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). See [SECURITY.md](SECURITY.md).
 
 </details>
 

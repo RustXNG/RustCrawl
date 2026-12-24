@@ -11,7 +11,7 @@ Include the commit SHA or release, configuration, minimal reproduction, and expe
 - Redirects are re-validated per hop (max 5). Caller headers and conditional validators are sent on hop 0 only.
 - Webhook requests validate destination addresses and strip `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, and signature headers.
 - Response bodies, gzip sitemaps (16 MiB), async run storage (64 MiB), tag attributes (256), and parser stack depth (512) are bounded.
-- All `unsafe` FFI is isolated in `crates/rc-native` behind runtime CPU feature checks (`AVX2 + FMA + POPCNT + BMI1 + BMI2`) with a safe Rust fallback.
+- All `unsafe` FFI is isolated in `crates/rc-native` behind runtime CPU feature checks on x86_64 (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). aarch64 builds run the same C11 engine with portable scan kernels; other targets use a safe Rust fallback.
 - Bind local instances to `127.0.0.1` and configure `RUSTCRAWL_TOKEN` before exposing the HTTP server beyond loopback. Application-level checks do not replace OS or network egress restrictions.
 
 ## Dependency checks

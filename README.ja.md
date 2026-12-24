@@ -142,7 +142,7 @@ curl -sN http://127.0.0.1:8080/search \
 
 ## インストール
 
-- **crates.io**（Rust 1.89+、Linux x86_64 は `clang`。他環境は安全 Rust フォールバック）:
+- **crates.io**（Rust 1.89+、Linux x86_64/aarch64 と Apple silicon は `clang` が必要。他環境はプレーンテキスト抽出のみ）:
 
   ```bash
   cargo install rustcrawl --locked
@@ -196,7 +196,7 @@ CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `
 - リダイレクトは最大 5 回・各ホップ再検証。カスタム/条件ヘッダーはホップ 0 のみ、hop-by-hop ヘッダーは除去します。
 - `robots.txt` は最大 5 回の検証付きリダイレクトに追従し、ルール数/パターン長/ステップ数を制限、5xx・到達不能時は fail-closed にします。
 - CSV（128 列）、JSON 整形（64 KiB 閾値）、gzip サイトマップ（16 MiB）、MCP 行長（4 MiB）、ジョブ（16 MiB/件・全体 128 MiB）、watch（1,024 件）、属性数（256）、パーサー深度（512）に上限があります。
-- `unsafe` FFI は `crates/rc-native` に隔離し、実行時 CPU 判定（`AVX2 + FMA + POPCNT + BMI1 + BMI2`）で保護しています。詳細は [SECURITY.md](SECURITY.md)。
+- `unsafe` FFI は `crates/rc-native` に隔離し、x86_64 では実行時 CPU 判定（`AVX2 + FMA + POPCNT + BMI1 + BMI2`）で保護しています。詳細は [SECURITY.md](SECURITY.md)。
 
 </details>
 
