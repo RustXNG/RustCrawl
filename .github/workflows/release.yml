@@ -4,43 +4,176 @@ on:
   push:
     tags:
       - 'v20[0-9][0-9].*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag matching Cargo.toml (defaults to Cargo.toml version for dry runs)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Build and verify binaries without publishing a GitHub Release'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'publish' || 'dry' }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Verify tag matches workspace versions
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          crate_version="$(python3 -c '
+          import json, subprocess
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
+          versions = {p["name"]: p["version"] for p in meta["packages"]}
+          assert len(set(versions.values())) == 1, f"mismatched crate versions: {versions}"
+          print(next(iter(versions.values())))
+          ')"
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$DRY_RUN" = "true" ]; then
+            tag="v${crate_version}"
+          else
+            echo "tag input is required when dry_run is false" >&2
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v20[0-9]{2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid CalVer tag: $tag" >&2
+            exit 1
+          fi
+          expected="v${crate_version}"
+          if [ "$tag" != "$expected" ]; then
+            echo "tag $tag != Cargo.toml $expected" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ] || [ "$DRY_RUN" != "true" ]; then
+            tag_commit="$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}")" || {
+              echo "tag $tag does not exist" >&2
+              exit 1
+            }
+            test "$tag_commit" = "$GITHUB_SHA" || {
+              echo "tag $tag points at $tag_commit, not $GITHUB_SHA" >&2
+              exit 1
+            }
+            git merge-base --is-ancestor HEAD origin/main || {
+              echo "release commit is not reachable from origin/main" >&2
+              exit 1
+            }
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${crate_version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: rustcrawl-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: rustcrawl-linux-aarch64
+          - os: macos-latest
+            asset: rustcrawl-macos-aarch64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install clang
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Verify tag matches Cargo.toml CalVer
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          EXPECTED="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          test "$TAG" = "$EXPECTED" || { echo "tag $TAG != Cargo.toml $EXPECTED" >&2; exit 1; }
       - name: Build release binary
         run: cargo build --locked --release
-      - name: Package asset and checksum
+      - name: Smoke-test and package binary
+        env:
+          ASSET: ${{ matrix.asset }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          set -euo pipefail
+          help_out="$(./target/release/rustcrawl --help 2>&1)"
+          grep -Fq "rustcrawl ${VERSION}" <<<"$help_out" || {
+            echo "unexpected --help output: $help_out" >&2
+            exit 1
+          }
           mkdir -p dist
-          cp target/release/rustcrawl dist/rustcrawl-linux-x86_64
-          chmod 755 dist/rustcrawl-linux-x86_64
-          (cd dist && sha256sum rustcrawl-linux-x86_64 > SHA256SUMS)
+          cp target/release/rustcrawl "dist/${ASSET}"
+          chmod 755 "dist/${ASSET}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [verify, build]
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum rustcrawl-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/rustcrawl-*
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          gh release create "$TAG" dist/rustcrawl-linux-x86_64 dist/SHA256SUMS \
-            --title "$TAG" \
-            --generate-notes
+          set -euo pipefail
+          assets=(dist/rustcrawl-* dist/SHA256SUMS)
+          # Published binaries are immutable; clients may already have verified them.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to replace its assets" >&2
+            exit 1
+          fi
+          flags=(--verify-tag --title "$TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" "${assets[@]}" "${flags[@]}"
