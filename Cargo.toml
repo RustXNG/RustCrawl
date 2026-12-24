@@ -12,7 +12,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/RustXNG/RustCrawl"
-homepage = "https://github.com/RustXNG/RustCrawl"
 keywords = ["crawler", "markdown", "scraping", "simd", "mcp"]
 categories = ["web-programming", "command-line-utilities", "parser-implementations"]
 
