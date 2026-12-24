@@ -110,14 +110,14 @@ curl -sN http://127.0.0.1:8080/search \
 
 | Firecrawl エンドポイント | RustCrawl バックエンド | 備考 |
 | --- | --- | --- |
-| `POST /v1/scrape` | `/fetch` | `markdown` / `html` / `rawHtml` / `links` / `changeTracking`（LCS 差分）対応 |
+| `POST /v1/scrape` | `/fetch` | `markdown` / `html` / `rawHtml` / `links` / `includeTags` / `excludeTags` / `changeTracking`（LCS 差分）対応 |
 | `POST /v1/batch/scrape`, `GET`/`DELETE /{id}` | `/batch`, `/runs/{id}` | ページング・キャンセル対応の非同期実行 |
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | 優先度付き探索・`Crawl-delay`・SimHash64 重複除去 |
 | `POST /v1/map` | `/discover` | `robots.txt`・gzip XML サイトマップ・シードリンク |
 | `POST /v1/search` | `/search` | RustXNG（`RUSTXNG_URL`）連携、`tbs` / `scrapeOptions` 対応 |
-| `POST /v1/extract` | `/fetch` | JSON-LD・メタデータの決定的抽出（`prompt` 指定時は `501`） |
+| `POST /v1/extract` | `/fetch` | 既定は JSON-LD / メタデータ抽出、`RUSTCRAWL_LLM_URL` 設定時は OpenAI 互換 LLM 抽出（未設定 `prompt` は `501`） |
 
-`actions`・`waitFor`・`screenshot` はヘッドレスブラウザ未内蔵のため黙って無視せず `warning` を返します。SPA 判定時は `metadata.spaHint = true` を設定します。
+`actions`・`waitFor`・`screenshot` はヘッドレスブラウザ未内蔵のため `warning` を返します。SPA 判定時は `metadata.spaHint = true` を設定します（`RUSTCRAWL_RENDERER_CMD="node tools/renderer.mjs"` で再描画可）。
 
 ## MCP
 
@@ -157,7 +157,9 @@ curl -sN http://127.0.0.1:8080/search \
   docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
-CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`。
+CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`。
+
+アップデートは `rustcrawl update`（GitHub Release + `SHA256SUMS` 検証必須）または `rustcrawl update --from <repo-dir>`。
 
 ## HTTP API
 
@@ -176,10 +178,13 @@ CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `
 <details>
 <summary>環境変数とセキュリティ制限</summary>
 
-- `RUSTCRAWL_TOKEN`: 任意 Bearer トークン（SHA-256 定数時間比較）。未設定時は DNS リバインディング対策としてループバック / バインド先の `Host` ヘッダーのみ許可します。
+- `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: 任意 Bearer API キー（単一またはカンマ区切り、SHA-256 定数時間比較）。未設定時は DNS リバインディング対策としてループバック / バインド先の `Host` ヘッダーのみ許可します。
+- `RUSTCRAWL_RATE_LIMIT`: 任意レート制限（キー / IP あたり req/分、超過時 `429` + `Retry-After`）。
+- `RUSTCRAWL_RUNS_FILE`: 完了済み非同期ジョブを原子保存する任意パス（`0600`）。
+- `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: `/v1/extract` 用の任意 OpenAI 互換エンドポイント。
 - `RUSTXNG_URL`: `/search`・`/v1/search`・MCP `search_and_read` 用の接続先（専用クライアントで内部ホスト名を解決し、各結果 URL の取得は SSRF 固定クライアント経由）。
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL` に送る任意 Bearer トークン。
-- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` のページを再描画する任意コマンド（シェル不使用、`argv[1]` に URL を渡す）。
+- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` のページを再描画する任意コマンド（シェル不使用、`argv[1]` に URL を渡す。同梱スクリプト: `tools/renderer.mjs`）。
 - PDF 応答（`application/pdf` / `%PDF-`）は `pdftotext` があれば自動抽出（15 秒・4 MiB 上限）。
 - `/watch` と `changeTracking` 付き `/v1/scrape` は `ETag` / `Last-Modified` を保存し `304` 再検証を行います。
 - DNS ピン留め SSRF 防御により非 HTTP(S)・認証情報付き URL・`localhost`・ループバック・RFC 1918・CGNAT・リンクローカル・ULA・文書用・NAT64（`64:ff9b::/96`, `64:ff9b:1::/48`）・SIIT・6to4・ORCHIDv2・`3fff::/20`・`5f00::/16`・IPv4 互換/射影を拒否します。

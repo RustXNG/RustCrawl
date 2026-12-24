@@ -3,6 +3,8 @@
 pub mod crawl;
 pub mod doc;
 pub mod error;
+pub mod filter;
+pub mod llm;
 pub mod net;
 pub mod pdf;
 pub mod render;
@@ -19,6 +21,8 @@ pub use doc::{
     render_text_document,
 };
 pub use error::{Error, ErrorCode, Result};
+pub use filter::filter_html_tags;
+pub use llm::{LlmConfig, extract_with_llm};
 pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response, validate_public_url};
 pub use pdf::{extract_pdf_document, is_pdf};
 pub use render::render_spa_html;

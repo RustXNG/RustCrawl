@@ -50,6 +50,10 @@ struct ScrapeOptions {
     only_main_content: bool,
     #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(default)]
+    include_tags: Vec<String>,
+    #[serde(default)]
+    exclude_tags: Vec<String>,
     timeout: Option<u64>,
     wait_for: Option<u64>,
     #[serde(default)]
@@ -170,6 +174,8 @@ async fn scrape(
         timeout_ms: req.opts.timeout,
         ignore_robots: None,
         headers: req.opts.headers,
+        include_tags: req.opts.include_tags,
+        exclude_tags: req.opts.exclude_tags,
         if_none_match: None,
         if_modified_since: None,
     };
@@ -299,6 +305,8 @@ async fn batch_scrape(
                     timeout_ms,
                     ignore_robots: None,
                     headers: hdrs,
+                    include_tags: Vec::new(),
+                    exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
                 };
@@ -711,6 +719,8 @@ async fn search(
                     timeout_ms,
                     ignore_robots: None,
                     headers: HashMap::new(),
+                    include_tags: Vec::new(),
+                    exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
                 };
@@ -752,13 +762,13 @@ async fn extract(
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
-    if req.prompt.is_some() {
+    if req.prompt.is_some() && state.llm.is_none() {
         return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
                 "success": false,
                 "code": "unsupported",
-                "error": "LLM prompt extraction is not built in; omit prompt to extract structured JSON-LD and metadata deterministically."
+                "error": "set RUSTCRAWL_LLM_URL to enable LLM prompt extraction, or omit prompt for deterministic JSON-LD and metadata extraction."
             })),
         )
             .into_response();
@@ -781,10 +791,34 @@ async fn extract(
             timeout_ms: None,
             ignore_robots: None,
             headers: HashMap::new(),
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
             if_none_match: None,
             if_modified_since: None,
         };
         if let Ok((doc, _, _)) = fetch_doc(&state, &fr).await {
+            if let Some(llm_cfg) = state.llm.as_deref()
+                && (req.prompt.is_some() || req.schema.is_some())
+            {
+                match rc_engine::extract_with_llm(
+                    &state.search_client,
+                    llm_cfg,
+                    &doc.content,
+                    req.prompt.as_deref(),
+                    req.schema.as_ref(),
+                )
+                .await
+                {
+                    Ok(val) => {
+                        extracted.push(json!({ "url": doc.url, "data": val, "meta": doc.meta }));
+                        continue;
+                    }
+                    Err(e) => {
+                        extracted.push(json!({ "url": doc.url, "error": e.to_string(), "jsonLd": doc.json_ld, "meta": doc.meta }));
+                        continue;
+                    }
+                }
+            }
             let mut obj = json!({
                 "url": doc.url,
                 "meta": doc.meta,

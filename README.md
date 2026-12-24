@@ -110,14 +110,14 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 
 | Firecrawl endpoint | RustCrawl backend | Notes |
 | --- | --- | --- |
-| `POST /v1/scrape` | `/fetch` | Supports `markdown`, `html`, `rawHtml`, `links`, `changeTracking` (LCS diff) |
+| `POST /v1/scrape` | `/fetch` | Supports `markdown`, `html`, `rawHtml`, `links`, `includeTags`, `excludeTags`, `changeTracking` (LCS diff) |
 | `POST /v1/batch/scrape`, `GET`/`DELETE /{id}` | `/batch`, `/runs/{id}` | Async run store with pagination and cancel |
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | Priority frontier, `Crawl-delay`, SimHash64 dedup |
 | `POST /v1/map` | `/discover` | `robots.txt` sitemaps, gzip XML, seed links |
 | `POST /v1/search` | `/search` | Backed by RustXNG (`RUSTXNG_URL`), supports `tbs` and `scrapeOptions` |
-| `POST /v1/extract` | `/fetch` | Deterministic JSON-LD / metadata extraction (`501` if `prompt` requires an LLM) |
+| `POST /v1/extract` | `/fetch` | JSON-LD / metadata by default, or OpenAI-compatible LLM when `RUSTCRAWL_LLM_URL` is set (`501` otherwise) |
 
-`actions`, `waitFor`, and `screenshot` require a headless browser and return explicit `warning` fields instead of failing silently. Pages with SPA markers set `metadata.spaHint = true`.
+`actions`, `waitFor`, and `screenshot` require a headless browser and return explicit `warning` fields. Pages with SPA markers set `metadata.spaHint = true` (re-render with `RUSTCRAWL_RENDERER_CMD="node tools/renderer.mjs"`).
 
 ## MCP
 
@@ -157,7 +157,9 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
   docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
-CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`.
+CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
+
+Update an existing installation with `rustcrawl update` (GitHub Release with mandatory `SHA256SUMS` verification) or `rustcrawl update --from <repo-dir>`.
 
 ## HTTP API
 
@@ -176,10 +178,13 @@ CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`.
 <details>
 <summary>Environment variables and security limits</summary>
 
-- `RUSTCRAWL_TOKEN`: optional Bearer token (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
+- `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: optional single or comma-separated Bearer API keys (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
+- `RUSTCRAWL_RATE_LIMIT`: optional per-key / per-IP limit (requests per minute; returns `429` + `Retry-After`).
+- `RUSTCRAWL_RUNS_FILE`: optional path for atomic `0600` persistence of completed async runs.
+- `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: optional OpenAI-compatible endpoint for `/v1/extract` prompt/schema mode.
 - `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
-- `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) to re-render pages flagged `spa_hint = true` before zero-DOM extraction.
+- `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) to re-render pages flagged `spa_hint = true` before zero-DOM extraction (bundled script: `tools/renderer.mjs`).
 - PDF responses (`application/pdf` or `%PDF-`) are extracted via `pdftotext` when installed (15 s timeout, 4 MiB cap).
 - `/watch` and `/v1/scrape` with `changeTracking` store `ETag` / `Last-Modified` validators for conditional `304` revalidation.
 - SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.

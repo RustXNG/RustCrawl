@@ -2,7 +2,9 @@ mod api;
 mod bench;
 mod firecrawl;
 mod mcp;
+mod ratelimit;
 mod state;
+mod update;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,17 +25,24 @@ fn usage() {
         "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
 \n\
 USAGE:\n\
-  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--no-robots]\n\
+  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--no-robots]\n\
   rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
   rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page]\n\
   rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text]\n\
   rustcrawl discover <url> [--limit N] [--filter KEYWORD]\n\
   rustcrawl watch <url> [--watch-file FILE]\n\
+  rustcrawl update [--check] [--from REPO_DIR]\n\
   rustcrawl bench\n\
 \n\
 ENV:\n\
   RUSTCRAWL_TOKEN         Optional Bearer token for HTTP endpoints\n\
+  RUSTCRAWL_KEYS          Optional comma-separated Bearer API keys\n\
+  RUSTCRAWL_RATE_LIMIT    Optional requests/minute per API key or IP\n\
+  RUSTCRAWL_RUNS_FILE     Optional path for persistent async run history\n\
   RUSTCRAWL_RENDERER_CMD  Optional executable invoked on SPA pages (URL passed as argv[1])\n\
+  RUSTCRAWL_LLM_URL       Optional OpenAI-compatible base URL for /v1/extract\n\
+  RUSTCRAWL_LLM_KEY       Optional Bearer key for RUSTCRAWL_LLM_URL\n\
+  RUSTCRAWL_LLM_MODEL     Optional model name for RUSTCRAWL_LLM_URL\n\
   RUSTXNG_URL             Optional RustXNG base URL for /search and search_and_read\n\
   RUSTXNG_TOKEN           Optional Bearer token sent to RUSTXNG_URL\n",
         env!("CARGO_PKG_VERSION")
@@ -61,6 +70,7 @@ async fn main() {
         "crawl" => cmd_crawl(&args[1..]).await,
         "discover" => cmd_discover(&args[1..]).await,
         "watch" => cmd_watch(&args[1..]).await,
+        "update" => update::run(&args[1..]).await,
         "bench" => bench::run(),
         "-h" | "--help" | "help" => usage(),
         other => {
@@ -104,12 +114,15 @@ async fn cmd_serve(args: &[String]) {
         .parse()
         .expect("invalid --bind address");
     let watch_file = flag(args, "--watch-file").map(PathBuf::from);
+    let runs_file = flag(args, "--runs-file")
+        .or_else(|| std::env::var("RUSTCRAWL_RUNS_FILE").ok())
+        .map(PathBuf::from);
     let rustxng_url = flag(args, "--rustxng-url").or_else(|| std::env::var("RUSTXNG_URL").ok());
     let renderer_cmd =
         flag(args, "--renderer-cmd").or_else(|| std::env::var("RUSTCRAWL_RENDERER_CMD").ok());
-    let token = std::env::var("RUSTCRAWL_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let auth = ratelimit::ApiAuth::from_env();
+    let limiter = ratelimit::RateLimiter::from_env();
+    let llm = rc_engine::LlmConfig::from_env();
     let client = FetchClient::new(FetchConfig {
         respect_robots: !args.iter().any(|a| a == "--no-robots"),
         ..Default::default()
@@ -117,12 +130,16 @@ async fn cmd_serve(args: &[String]) {
     .expect("HTTP client init failed");
 
     let bind_host = bind.ip().to_string();
-    if token.is_none() && !bind.ip().is_loopback() {
+    if !auth.is_enabled() && !bind.ip().is_loopback() {
         tracing::warn!(
-            "binding to non-loopback address {bind} without RUSTCRAWL_TOKEN; set RUSTCRAWL_TOKEN for remote access"
+            "binding to non-loopback address {bind} without RUSTCRAWL_TOKEN/RUSTCRAWL_KEYS; set a token for remote access"
         );
     }
-    let state = AppState::new(client, WatchStore::new(watch_file), token, rustxng_url)
+    let state = AppState::new(client, WatchStore::new(watch_file), None, rustxng_url)
+        .with_auth(auth)
+        .with_limiter(limiter)
+        .with_runs_file(runs_file)
+        .with_llm(llm)
         .with_renderer_cmd(renderer_cmd)
         .with_bind_host(bind_host);
     let listener = tokio::net::TcpListener::bind(bind)

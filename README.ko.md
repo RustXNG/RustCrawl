@@ -110,14 +110,14 @@ curl -sN http://127.0.0.1:8080/search \
 
 | Firecrawl 엔드포인트 | RustCrawl 백엔드 | 비고 |
 | --- | --- | --- |
-| `POST /v1/scrape` | `/fetch` | `markdown`, `html`, `rawHtml`, `links`, `changeTracking` (LCS diff) 지원 |
+| `POST /v1/scrape` | `/fetch` | `markdown`, `html`, `rawHtml`, `links`, `includeTags`, `excludeTags`, `changeTracking` (LCS diff) 지원 |
 | `POST /v1/batch/scrape`, `GET`/`DELETE /{id}` | `/batch`, `/runs/{id}` | 페이지네이션 및 취소 지원 비동기 실행 |
 | `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | 우선순위 탐색, `Crawl-delay`, SimHash64 중복 제거 |
 | `POST /v1/map` | `/discover` | `robots.txt`, gzip XML 사이트맵, 시드 링크 |
 | `POST /v1/search` | `/search` | RustXNG (`RUSTXNG_URL`) 기반, `tbs` 및 `scrapeOptions` 지원 |
-| `POST /v1/extract` | `/fetch` | JSON-LD / 메타데이터 결정적 추출 (`prompt` 지정 시 `501`) |
+| `POST /v1/extract` | `/fetch` | 기본은 JSON-LD / 메타데이터 추출, `RUSTCRAWL_LLM_URL` 설정 시 OpenAI 호환 LLM 추출 (미설정 `prompt`는 `501`) |
 
-`actions`, `waitFor`, `screenshot`은 헤드리스 브라우저가 없어 조용히 무시하지 않고 `warning`을 반환합니다. SPA 페이지에서는 `metadata.spaHint = true`를 설정합니다.
+`actions`, `waitFor`, `screenshot`은 헤드리스 브라우저가 없어 `warning`을 반환합니다. SPA 페이지에서는 `metadata.spaHint = true`를 설정합니다 (`RUSTCRAWL_RENDERER_CMD="node tools/renderer.mjs"`로 재렌더링 가능).
 
 ## MCP
 
@@ -157,7 +157,9 @@ curl -sN http://127.0.0.1:8080/search \
   docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
-CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`.
+CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
+
+업데이트: `rustcrawl update` (GitHub Release + `SHA256SUMS` 검증 필수) 또는 `rustcrawl update --from <repo-dir>`.
 
 ## HTTP API
 
@@ -176,10 +178,13 @@ CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `ben
 <details>
 <summary>환경 변수 및 보안 제한</summary>
 
-- `RUSTCRAWL_TOKEN`: 선택적 Bearer 토큰 (SHA-256 상수 시간 비교). 미설정 시 DNS 리바인딩 방지를 위해 루프백 또는 바인드 주소 `Host` 헤더만 허용합니다.
+- `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: 선택적 Bearer API 키 (단일 또는 쉼표 구분, SHA-256 상수 시간 비교). 미설정 시 DNS 리바인딩 방지를 위해 루프백 또는 바인드 주소 `Host` 헤더만 허용합니다.
+- `RUSTCRAWL_RATE_LIMIT`: 선택적 요청 제한 (키 / IP당 분당 요청 수, 초과 시 `429` + `Retry-After`).
+- `RUSTCRAWL_RUNS_FILE`: 완료된 비동기 작업 기록을 원자적으로 저장할 선택적 경로 (`0600`).
+- `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: `/v1/extract`용 선택적 OpenAI 호환 엔드포인트.
 - `RUSTXNG_URL`: `/search`, `/v1/search`, MCP `search_and_read`용 주소 (전용 클라이언트로 내부 호스트명을 해석하고 결과 URL 수집은 SSRF 고정 클라이언트 사용).
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL`에 전달할 선택적 Bearer 토큰.
-- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` 페이지를 재렌더링할 선택적 실행 파일 (셸 미사용, `argv[1]`로 URL 전달).
+- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` 페이지를 재렌더링할 선택적 실행 파일 (셸 미사용, `argv[1]`로 URL 전달. 기본 스크립트: `tools/renderer.mjs`).
 - PDF 응답(`application/pdf`, `%PDF-`)은 `pdftotext` 설치 시 자동 추출 (15초, 4 MiB 상한).
 - `/watch` 및 `changeTracking` `/v1/scrape`는 `ETag` / `Last-Modified`를 저장해 `304` 조건부 재검증을 수행합니다.
 - DNS 고정 SSRF 보호로 비 HTTP(S), 자격 증명 URL, `localhost`, 루프백, RFC 1918, CGNAT, 링크 로컬, ULA, 문서용, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4 호환/매핑 범위를 차단합니다.

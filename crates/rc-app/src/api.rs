@@ -23,7 +23,6 @@ use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{Error, ErrorCode, FetchHeaders, Payload};
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
@@ -62,16 +61,6 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn ct_eq_hashed(a: &[u8], b: &[u8]) -> bool {
-    let ha = Sha256::digest(a);
-    let hb = Sha256::digest(b);
-    let mut diff = 0u8;
-    for (x, y) in ha.iter().zip(hb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn host_is_allowed_no_auth(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -92,33 +81,51 @@ fn host_is_allowed_no_auth(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let Some(expected) = state.token.as_deref() else {
+    let bucket = if !state.auth.is_enabled() {
         // Without a bearer token, enforce loopback/bind Host header to block DNS rebinding.
         if state.bind_host.is_some() && !host_is_allowed_no_auth(state, headers) {
             return Some(err_resp(
                 StatusCode::FORBIDDEN,
                 "forbidden_host",
-                "Host header rejected (set RUSTCRAWL_TOKEN for remote access)",
+                "Host header rejected (set RUSTCRAWL_TOKEN or RUSTCRAWL_KEYS for remote access)",
             ));
         }
-        return None;
-    };
-    let got = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let (scheme, tok) = v.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
-        });
-    if got.is_some_and(|s| ct_eq_hashed(s.as_bytes(), expected.as_bytes())) {
-        None
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| format!("ip:{}", s.trim()))
+            .unwrap_or_else(|| "ip:local".into())
     } else {
-        Some(err_resp(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "invalid bearer token",
-        ))
+        let got = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                let (scheme, tok) = v.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+            });
+        match got.and_then(|s| state.auth.verify(s)) {
+            Some(id) => id,
+            None => {
+                return Some(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "invalid bearer token",
+                ));
+            }
+        }
+    };
+    if let Err(wait) = state.limiter.check(&bucket) {
+        return Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, wait.to_string())],
+                Json(json!({ "code": "rate_limited", "message": "rate limit exceeded", "retry_after": wait })),
+            )
+                .into_response(),
+        );
     }
+    None
 }
 
 pub(crate) fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -162,6 +169,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "active_runs": state.runs.active(),
         "watches": state.watches.count(),
         "search_enabled": state.rustxng_url.is_some(),
+        "llm_extract_enabled": state.llm.is_some(),
+        "renderer_enabled": state.renderer_cmd.is_some(),
     }))
 }
 
@@ -195,6 +204,10 @@ pub struct FetchReq {
     pub ignore_robots: Option<bool>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub include_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_tags: Vec<String>,
     #[serde(default)]
     pub if_none_match: Option<String>,
     #[serde(default)]
@@ -261,10 +274,17 @@ pub(crate) async fn fetch_doc(
             let mode = req.mode;
             let only_main = req.only_main;
             let chunks = req.chunks;
+            let inc_tags = req.include_tags.clone();
+            let exc_tags = req.exclude_tags.clone();
             let mut doc = tokio::task::spawn_blocking(move || {
+                let filtered = if inc_tags.is_empty() && exc_tags.is_empty() {
+                    body
+                } else {
+                    rc_engine::filter_html_tags(&body, &inc_tags, &exc_tags)
+                };
                 parse_html_document(
                     &url,
-                    &body,
+                    &filtered,
                     ParseOpts {
                         mode,
                         only_main,
@@ -396,6 +416,8 @@ async fn fetch_get(
         timeout_ms: None,
         ignore_robots: None,
         headers: HashMap::new(),
+        include_tags: Vec::new(),
+        exclude_tags: Vec::new(),
         if_none_match: None,
         if_modified_since: None,
     };
@@ -476,6 +498,8 @@ async fn batch_post(
                         timeout_ms: None,
                         ignore_robots: ignore,
                         headers: HashMap::new(),
+                        include_tags: Vec::new(),
+                        exclude_tags: Vec::new(),
                         if_none_match: None,
                         if_modified_since: None,
                     };
@@ -546,6 +570,8 @@ async fn batch_post(
                     timeout_ms: None,
                     ignore_robots: ignore,
                     headers: HashMap::new(),
+                    include_tags: Vec::new(),
+                    exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
                 };
@@ -958,6 +984,8 @@ async fn search_post(
                         timeout_ms: None,
                         ignore_robots: None,
                         headers: HashMap::new(),
+                        include_tags: Vec::new(),
+                        exclude_tags: Vec::new(),
                         if_none_match: None,
                         if_modified_since: None,
                     };
@@ -1012,6 +1040,8 @@ async fn search_post(
                     timeout_ms: None,
                     ignore_robots: None,
                     headers: HashMap::new(),
+                    include_tags: Vec::new(),
+                    exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
                 };

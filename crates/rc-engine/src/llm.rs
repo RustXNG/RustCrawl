@@ -1,0 +1,135 @@
+//! Optional OpenAI-compatible structured extraction client for `/v1/extract`.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::error::{Error, Result};
+
+const MAX_CONTEXT_BYTES: usize = 32 * 1024;
+const MAX_LLM_RESP_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+}
+
+impl LlmConfig {
+    pub fn from_env() -> Option<Self> {
+        let base_url = std::env::var("RUSTCRAWL_LLM_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())?;
+        let parsed = reqwest::Url::parse(&base_url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let api_key = std::env::var("RUSTCRAWL_LLM_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let model = std::env::var("RUSTCRAWL_LLM_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini".into());
+        Some(Self {
+            base_url,
+            api_key,
+            model,
+        })
+    }
+}
+
+/// Calls an OpenAI-compatible `/chat/completions` endpoint in JSON mode.
+pub async fn extract_with_llm(
+    client: &reqwest::Client,
+    cfg: &LlmConfig,
+    markdown: &str,
+    prompt: Option<&str>,
+    schema: Option<&Value>,
+) -> Result<Value> {
+    let mut ctx = markdown;
+    if ctx.len() > MAX_CONTEXT_BYTES {
+        let mut end = MAX_CONTEXT_BYTES;
+        while !ctx.is_char_boundary(end) {
+            end -= 1;
+        }
+        ctx = &ctx[..end];
+    }
+    let instruction = prompt.unwrap_or("Extract structured fields from the document.");
+    let user_msg = if let Some(sch) = schema {
+        format!(
+            "Instruction: {instruction}\nJSON Schema: {sch}\nReturn ONLY valid JSON matching the schema.\n\nDocument:\n{ctx}"
+        )
+    } else {
+        format!("Instruction: {instruction}\nReturn ONLY valid JSON.\n\nDocument:\n{ctx}")
+    };
+    let payload = json!({
+        "model": cfg.model,
+        "temperature": 0,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": "Extract facts strictly from the provided document. Never invent missing values." },
+            { "role": "user", "content": user_msg }
+        ]
+    });
+    let mut endpoint = format!("{}/chat/completions", cfg.base_url);
+    let mut resp = None;
+    for _ in 0..=3 {
+        let mut req = client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(30))
+            .json(&payload);
+        if let Some(key) = &cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let r = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                Error::Timeout(30_000)
+            } else {
+                Error::Network("LLM extraction request failed".into())
+            }
+        })?;
+        if r.status().is_redirection()
+            && let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok())
+            && let Ok(base) = reqwest::Url::parse(&endpoint)
+            && let Ok(next) = base.join(loc)
+            && matches!(next.scheme(), "http" | "https")
+        {
+            endpoint = next.to_string();
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+    let mut resp =
+        resp.ok_or_else(|| Error::RedirectLimit("LLM exceeded redirect limit".into()))?;
+    if !resp.status().is_success() {
+        return Err(Error::UpstreamStatus {
+            status: resp.status().as_u16(),
+            retry_after: None,
+        });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| Error::Network("LLM response stream failed".into()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_LLM_RESP_BYTES {
+            return Err(Error::BodyLimit("LLM response exceeds 1 MiB".into()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&buf)
+        .map_err(|_| Error::ParseLimit("invalid LLM JSON envelope".into()))?;
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::ParseLimit("LLM response missing message content".into()))?;
+    serde_json::from_str::<Value>(content.trim())
+        .map_err(|_| Error::ParseLimit("LLM returned non-JSON content".into()))
+}

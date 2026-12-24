@@ -1,6 +1,7 @@
 //! Byte-bounded async run store with live SSE broadcast and SSRF-safe HMAC webhooks.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -108,6 +109,7 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct RunStore {
     inner: Arc<RwLock<StoreInner>>,
+    persist_path: Option<PathBuf>,
 }
 
 impl Default for RunStore {
@@ -118,12 +120,93 @@ impl Default for RunStore {
 
 impl RunStore {
     pub fn new() -> Self {
+        Self::with_persist(None)
+    }
+
+    pub fn with_persist(persist_path: Option<PathBuf>) -> Self {
+        let mut map = HashMap::new();
+        let mut order = VecDeque::new();
+        let mut total_bytes = 0usize;
+        if let Some(p) = persist_path.as_deref()
+            && p.exists()
+            && let Ok(bytes) = std::fs::read(p)
+            && let Ok(snaps) = serde_json::from_slice::<Vec<RunSnapshot>>(&bytes)
+        {
+            for snap in snaps.into_iter().take(MAX_RUNS) {
+                let sz = serde_json::to_vec(&snap.items).map_or(0, |v| v.len());
+                if total_bytes.saturating_add(sz) > MAX_STORE_BYTES {
+                    break;
+                }
+                total_bytes += sz;
+                let state = if snap.state == RunState::Running {
+                    RunState::Failed
+                } else {
+                    snap.state
+                };
+                let (tx, _) = broadcast::channel(16);
+                order.push_back(snap.id.clone());
+                map.insert(
+                    snap.id.clone(),
+                    Entry {
+                        id: snap.id,
+                        kind: snap.kind,
+                        state,
+                        total: snap.total,
+                        items: snap.items,
+                        errors: snap.errors,
+                        bytes: sz,
+                        truncated: snap.truncated,
+                        created_at: snap.created_at,
+                        cancel: Arc::new(AtomicBool::new(true)),
+                        events: tx,
+                    },
+                );
+            }
+        }
         Self {
             inner: Arc::new(RwLock::new(StoreInner {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                total_bytes: 0,
+                map,
+                order,
+                total_bytes,
             })),
+            persist_path,
+        }
+    }
+
+    fn persist_async(&self) {
+        let Some(path) = self.persist_path.clone() else {
+            return;
+        };
+        let snaps: Vec<RunSnapshot> = {
+            let s = self.inner.read().expect("run store poisoned");
+            s.order
+                .iter()
+                .filter_map(|id| s.map.get(id))
+                .filter(|e| e.state != RunState::Running)
+                .map(|e| RunSnapshot {
+                    id: e.id.clone(),
+                    kind: e.kind,
+                    state: e.state,
+                    count: e.items.len(),
+                    total: e.total,
+                    items: e.items.clone(),
+                    errors: e.errors.clone(),
+                    truncated: e.truncated,
+                    created_at: e.created_at.clone(),
+                })
+                .collect()
+        };
+        let Ok(data) = serde_json::to_vec(&snaps) else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                if let Err(e) = save_runs_atomic(&path, &data) {
+                    tracing::warn!("run store persist failed: {e}");
+                }
+            });
+        } else {
+            let _ = save_runs_atomic(&path, &data);
         }
     }
 
@@ -200,39 +283,60 @@ impl RunStore {
     }
 
     pub fn push_error(&self, id: &str, error: Value) {
+        let size = serde_json::to_vec(&error).map_or(0, |v| v.len());
         let mut s = self.inner.write().expect("run store poisoned");
+        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
+        let mut added = false;
         if let Some(e) = s.map.get_mut(id) {
             let _ = e.events.send(RunEvent::Error {
                 error: error.clone(),
             });
-            if e.errors.len() < MAX_RUN_ERRORS {
+            if !over_store
+                && e.bytes.saturating_add(size) <= MAX_RUN_BYTES
+                && e.errors.len() < MAX_RUN_ERRORS
+            {
+                e.bytes += size;
+                added = true;
                 e.errors.push(error);
             }
+        }
+        if added {
+            s.total_bytes += size;
         }
     }
 
     pub fn finish(&self, id: &str, state: RunState, total: usize) {
-        let mut s = self.inner.write().expect("run store poisoned");
-        if let Some(e) = s.map.get_mut(id) {
-            e.state = state;
-            e.total = total.max(e.items.len());
-            let _ = e.events.send(RunEvent::Finished {
-                state,
-                total: e.total,
-            });
+        {
+            let mut s = self.inner.write().expect("run store poisoned");
+            if let Some(e) = s.map.get_mut(id) {
+                e.state = state;
+                e.total = total.max(e.items.len());
+                let _ = e.events.send(RunEvent::Finished {
+                    state,
+                    total: e.total,
+                });
+            }
         }
+        self.persist_async();
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let mut s = self.inner.write().expect("run store poisoned");
-        if let Some(e) = s.map.get_mut(id) {
-            e.cancel.store(true, Ordering::Relaxed);
-            if e.state == RunState::Running {
-                e.state = RunState::Cancelled;
+        let ok = {
+            let mut s = self.inner.write().expect("run store poisoned");
+            if let Some(e) = s.map.get_mut(id) {
+                e.cancel.store(true, Ordering::Relaxed);
+                if e.state == RunState::Running {
+                    e.state = RunState::Cancelled;
+                }
+                true
+            } else {
+                false
             }
-            return true;
+        };
+        if ok {
+            self.persist_async();
         }
-        false
+        ok
     }
 
     pub fn get_page(&self, id: &str, offset: usize, limit: usize) -> Option<RunSnapshot> {
@@ -283,6 +387,34 @@ impl RunStore {
             .filter(|e| e.state == RunState::Running)
             .count()
     }
+}
+
+fn save_runs_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("runs.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn gen_id() -> String {

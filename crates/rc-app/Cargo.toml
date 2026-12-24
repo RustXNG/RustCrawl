@@ -15,6 +15,7 @@ path = "src/main.rs"
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
+getrandom.workspace = true
 rc-engine.workspace = true
 rc-native.workspace = true
 regex.workspace = true

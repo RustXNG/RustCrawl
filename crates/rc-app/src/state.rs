@@ -1,9 +1,13 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rc_engine::llm::LlmConfig;
 use rc_engine::search::{SearchClient, rustxng_client};
 use rc_engine::{FetchClient, RunStore, WatchStore};
 use tokio::sync::Semaphore;
+
+use crate::ratelimit::{ApiAuth, RateLimiter};
 
 const GLOBAL_FETCH_LIMIT: usize = 64;
 
@@ -74,9 +78,11 @@ pub struct AppState {
     pub runs: RunStore,
     pub watches: WatchStore,
     pub counters: Arc<Counters>,
-    pub token: Option<Arc<str>>,
+    pub auth: Arc<ApiAuth>,
+    pub limiter: Arc<RateLimiter>,
     pub rustxng_url: Option<Arc<str>>,
     pub renderer_cmd: Option<Arc<str>>,
+    pub llm: Option<Arc<LlmConfig>>,
     pub bind_host: Option<Arc<str>>,
 }
 
@@ -87,6 +93,10 @@ impl AppState {
         token: Option<String>,
         rustxng_url: Option<String>,
     ) -> Self {
+        let auth = match token {
+            Some(t) if !t.is_empty() => ApiAuth::from_keys([t]),
+            _ => ApiAuth::default(),
+        };
         Self {
             client,
             search_client: rustxng_client().expect("search HTTP client init failed"),
@@ -94,11 +104,33 @@ impl AppState {
             runs: RunStore::new(),
             watches,
             counters: Arc::new(Counters::default()),
-            token: token.map(Arc::from),
+            auth: Arc::new(auth),
+            limiter: Arc::new(RateLimiter::new(None)),
             rustxng_url: rustxng_url.map(Arc::from),
             renderer_cmd: None,
+            llm: None,
             bind_host: None,
         }
+    }
+
+    pub fn with_auth(mut self, auth: ApiAuth) -> Self {
+        self.auth = Arc::new(auth);
+        self
+    }
+
+    pub fn with_limiter(mut self, limiter: RateLimiter) -> Self {
+        self.limiter = Arc::new(limiter);
+        self
+    }
+
+    pub fn with_runs_file(mut self, path: Option<PathBuf>) -> Self {
+        self.runs = RunStore::with_persist(path);
+        self
+    }
+
+    pub fn with_llm(mut self, llm: Option<LlmConfig>) -> Self {
+        self.llm = llm.map(Arc::new);
+        self
     }
 
     pub fn with_bind_host(mut self, host: String) -> Self {
