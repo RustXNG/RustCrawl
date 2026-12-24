@@ -175,14 +175,27 @@ jobs:
                   free(x);
                   free(y);
               }
+              const char *ja = "Rust C11 — 日本語のテキスト, https://example.com/a?b=c 高速";
+              size_t ja_len = strlen(ja);
+              for (size_t k = 0; k <= ja_len; ++k) {
+                  uint8_t *jbuf = malloc(k ? k : 1);
+                  assert(jbuf);
+                  if (k) memcpy(jbuf, ja, k);
+                  (void)rc_c_simhash64(jbuf, k);
+                  free(jbuf);
+              }
               assert(rc_asm_popcnt_xor64(0x55aaULL, 0xaa55ULL) == 16);
               printf("sanitizers ok\n");
               return 0;
           }
           EOF
           for scan in asm/scan_avx2.S c/scan_portable.c; do
+            isa_flags=()
+            if [ "$scan" = "asm/scan_avx2.S" ]; then
+              isa_flags=(-mavx2 -mfma -mbmi -mbmi2 -mpopcnt)
+            fi
             clang -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-              -I. -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
+              -I. "${isa_flags[@]}" -std=c11 -Wall -Wextra -Werror \
               "$tmp_dir/rc_san.c" crates/rc-native/native/c/md_engine.c "crates/rc-native/native/$scan" \
               -o "$tmp_dir/rc_san"
             "$tmp_dir/rc_san"

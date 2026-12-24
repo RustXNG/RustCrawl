@@ -75,8 +75,12 @@ jobs:
               echo "tag $tag does not exist" >&2
               exit 1
             }
-            test "$tag_commit" = "$GITHUB_SHA" || {
-              echo "tag $tag points at $tag_commit, not $GITHUB_SHA" >&2
+            expected_commit="$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}")" || {
+              echo "failed to resolve commit for $GITHUB_SHA" >&2
+              exit 1
+            }
+            test "$tag_commit" = "$expected_commit" || {
+              echo "tag $tag points at $tag_commit, not $expected_commit" >&2
               exit 1
             }
             git merge-base --is-ancestor HEAD origin/main || {

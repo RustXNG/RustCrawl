@@ -77,8 +77,12 @@ jobs:
               echo "tag $tag does not exist" >&2
               exit 1
             }
-            test "$tag_commit" = "$GITHUB_SHA" || {
-              echo "tag $tag points at $tag_commit, not $GITHUB_SHA" >&2
+            expected_commit="$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}")" || {
+              echo "failed to resolve commit for $GITHUB_SHA" >&2
+              exit 1
+            }
+            test "$tag_commit" = "$expected_commit" || {
+              echo "tag $tag points at $tag_commit, not $expected_commit" >&2
               exit 1
             }
             git merge-base --is-ancestor HEAD origin/main || {
@@ -119,8 +123,12 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          help_out="$(./target/release/rustcrawl --help 2>&1)"
-          grep -Fq "rustcrawl ${VERSION}" <<<"$help_out" || {
+          if ! help_out="$(./target/release/rustcrawl --help 2>&1)"; then
+            echo "--help failed: $help_out" >&2
+            exit 1
+          fi
+          escaped_version="${VERSION//./\\.}"
+          grep -Eq "^rustcrawl ${escaped_version}([^0-9A-Za-z.-]|$)" <<<"$help_out" || {
             echo "unexpected --help output: $help_out" >&2
             exit 1
           }
@@ -169,7 +177,7 @@ jobs:
           assets=(dist/rustcrawl-* dist/SHA256SUMS)
           # Published binaries are immutable; clients may already have verified them.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists; refusing to replace its assets" >&2
+            echo "release $TAG already exists (or a prior draft remains); refusing to replace its assets" >&2
             exit 1
           fi
           flags=(--verify-tag --title "$TAG" --generate-notes)

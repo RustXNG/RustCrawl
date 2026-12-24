@@ -15,8 +15,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-help_out="$(docker run --rm "$IMAGE" --help 2>&1)"
-if ! grep -Fq "rustcrawl ${EXPECTED_VERSION}" <<<"$help_out"; then
+if ! help_out="$(docker run --rm "$IMAGE" --help 2>&1)"; then
+    echo "--help failed:" >&2
+    echo "$help_out" >&2
+    exit 1
+fi
+escaped_version="${EXPECTED_VERSION//./\\.}"
+if ! grep -Eq "^rustcrawl ${escaped_version}([^0-9A-Za-z.-]|$)" <<<"$help_out"; then
     echo "expected version ${EXPECTED_VERSION} in --help output, got:" >&2
     echo "$help_out" >&2
     exit 1

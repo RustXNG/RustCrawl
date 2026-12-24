@@ -378,7 +378,7 @@ pub fn ascii_lower_in_place(buf: &mut [u8]) {
 pub fn hamming64(a: u64, b: u64) -> u32 {
     #[cfg(rc_has_native_kernels)]
     if native_active() {
-        // SAFETY: popcnt is checked by `native_active`.
+        // SAFETY: `native_active` gates x86_64 popcnt; portable kernel needs no ISA check.
         return unsafe { ffi::rc_asm_popcnt_xor64(a, b) };
     }
     (a ^ b).count_ones()
