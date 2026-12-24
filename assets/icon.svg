@@ -1,4 +1,57 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">R</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="tealArc" x1="16" y1="22" x2="92" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4b8fa5"/>
+      <stop offset="50%" stop-color="#2f6579"/>
+      <stop offset="100%" stop-color="#1e4454"/>
+    </linearGradient>
+    <linearGradient id="tealHighlight" x1="20" y1="60" x2="72" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#68b0c7" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#68b0c7" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#68b0c7" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rustMain" x1="48" y1="74" x2="114" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c34f2d"/>
+      <stop offset="52%" stop-color="#e07049"/>
+      <stop offset="100%" stop-color="#f39c70"/>
+    </linearGradient>
+    <linearGradient id="rustUpper" x1="60" y1="54" x2="110" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cf5b38"/>
+      <stop offset="100%" stop-color="#f5a67c"/>
+    </linearGradient>
+    <linearGradient id="rustLower" x1="56" y1="88" x2="100" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ae4223"/>
+      <stop offset="100%" stop-color="#dc6a44"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Primary swept slate-teal C-arc -->
+  <path
+    d="M93.5 31.2C85 22.8 73.4 17.6 60.5 17.6C34.8 17.6 14 38.4 14 64C14 89.6 34.8 110.4 60.5 110.4C73.8 110.4 85.7 104.8 94.2 95.8L81.4 83.2C76.1 89.1 68.7 92.8 60.5 92.8C44.5 92.8 31.6 79.9 31.6 64C31.6 48.1 44.5 35.2 60.5 35.2C68.4 35.2 75.5 38.5 80.7 43.9L93.5 31.2Z"
+    fill="url(#tealArc)"
+  />
+
+  <!-- Subtle top sheen following the arc -->
+  <path
+    d="M17.2 56C21.2 34.2 39 17.6 60.5 17.6C73.4 17.6 85 22.8 93.5 31.2L89.8 34.8C82.1 27.4 71.9 22.9 60.5 22.9C41.8 22.9 26.2 36.7 21.8 56H17.2Z"
+    fill="url(#tealHighlight)"
+  />
+
+  <!-- Upper swept rust stream lane -->
+  <path
+    d="M66 47.4C79.5 43.6 93.5 41.2 108 40.8C105.4 45.4 101.8 49.4 97.6 52.6C85.8 53 74.2 54.8 62.6 57.9C63.5 54.1 64.6 50.6 66 47.4Z"
+    fill="url(#rustUpper)"
+  />
+
+  <!-- Primary center rust extraction beam -->
+  <path
+    d="M50.5 64C67.5 59.3 87 56.2 114 55.6C110.6 61.5 106.2 66.2 100.8 70.2C81.2 70.7 64.2 73.2 47.6 77.9C48.2 73 49.2 68.4 50.5 64Z"
+    fill="url(#rustMain)"
+  />
+
+  <!-- Lower trailing rust lane -->
+  <path
+    d="M57.2 81.8C69.8 78.6 83 76.6 96.5 76.2C94.1 80.2 91.2 83.4 87.5 86.2C76.2 86.6 65.5 88.2 54.8 91.1C55.4 87.8 56.2 84.7 57.2 81.8Z"
+    fill="url(#rustLower)"
+  />
 </svg>
