@@ -1,5 +1,5 @@
 //! Self-update command (`rustcrawl update [--check] [--from DIR]`).
-//! Checks GitHub Releases with SHA-256 verification or rebuilds from a source checkout.
+//! Uses CalVer tags (`vYYYY.M.D`), SHA-256 verification, or source rebuilds.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

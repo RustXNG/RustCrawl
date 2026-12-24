@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v20[0-9][0-9].*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Verify tag matches Cargo.toml CalVer
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          EXPECTED="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          test "$TAG" = "$EXPECTED" || { echo "tag $TAG != Cargo.toml $EXPECTED" >&2; exit 1; }
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Package asset and checksum
+        run: |
+          mkdir -p dist
+          cp target/release/rustcrawl dist/rustcrawl-linux-x86_64
+          chmod 755 dist/rustcrawl-linux-x86_64
+          (cd dist && sha256sum rustcrawl-linux-x86_64 > SHA256SUMS)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/rustcrawl-linux-x86_64 dist/SHA256SUMS \
+            --title "$TAG" \
+            --generate-notes

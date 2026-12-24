@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "0.1.0"
+version = "2026.12.24"
 dependencies = [
  "axum",
  "chrono",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "rc-engine"
-version = "0.1.0"
+version = "2026.12.24"
 dependencies = [
  "axum",
  "chrono",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "rc-native"
-version = "0.1.0"
+version = "2026.12.24"
 
 [[package]]
 name = "regex"
