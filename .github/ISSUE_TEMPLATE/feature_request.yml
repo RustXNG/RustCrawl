@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a feature or change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Area
+      options:
+        - label: Native C11 / AVX2 kernels (`rc-native`)
+        - label: Crawl / fetch / diff engine (`rc-engine`)
+        - label: HTTP API / CLI / MCP (`rc-app`)
+        - label: Docs / CI

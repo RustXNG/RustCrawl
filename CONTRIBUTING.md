@@ -1,0 +1,36 @@
+# Contributing
+
+## Prerequisites
+
+- Rust 1.89+ (edition 2024)
+- `clang` on Linux x86_64 for the C11 and AVX2/FMA assembly kernels in `crates/rc-native` (other targets fall back to safe Rust)
+
+## Checks
+
+Run before opening a pull request:
+
+```bash
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo test --locked -p rc-native --no-default-features
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+For changes under `crates/rc-native/native/`, also run the ASan + UBSan step in `.github/workflows/ci.yml`.
+
+## Benchmarks
+
+If a change affects parsing, hashing, or SIMD kernels, include before/after output from:
+
+```bash
+cargo run --release -- bench
+```
+
+State the CPU model and relevant flags.
+
+## Guidelines
+
+- Keep `unsafe` confined to `crates/rc-native`.
+- Do not bypass SSRF, redirect, header-stripping, or size-limit checks.
+- Report security issues via [SECURITY.md](SECURITY.md), not public Issues.
+- Contributions are licensed under [AGPL-3.0-or-later](LICENSE).

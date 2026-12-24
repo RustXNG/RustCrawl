@@ -556,6 +556,7 @@ fn scalar_strip_html(html: &str, max_bytes: usize) -> (String, bool) {
 mod tests {
     use super::*;
 
+    #[cfg(rc_has_native_kernels)]
     #[test]
     fn zero_dom_c11_engine_extracts_markdown_meta_links_jsonld_tables_and_code() {
         let html = r#"<!DOCTYPE html><html lang="ja">
@@ -635,6 +636,7 @@ mod tests {
         assert!(!md.contains("color:red"), "style leaked");
     }
 
+    #[cfg(rc_has_native_kernels)]
     #[test]
     fn rejects_attribute_dos_and_truncates_utf8_cleanly() {
         let mut hostile = String::from("<div");
@@ -665,6 +667,22 @@ mod tests {
             !doc.markdown.contains('\u{FFFD}'),
             "invalid UTF-8 leaked from <pre>"
         );
+    }
+
+    #[cfg(not(rc_has_native_kernels))]
+    #[test]
+    fn scalar_fallback_truncates_utf8_and_caps_cleanly() {
+        let ja = "<p>日本語テスト文字列が長く続きます。</p>";
+        for cap in 1..24 {
+            let doc = parse_html_to_doc(ja, true, cap).unwrap();
+            assert!(doc.markdown.len() <= cap);
+            assert!(std::str::from_utf8(doc.markdown.as_bytes()).is_ok());
+        }
+        for sample in ["abcde\nx", "abcde x", "abcde<p>\nx"] {
+            let (text, trunc) = strip_html_fast(sample, 5);
+            assert_eq!(text, "abcde");
+            assert!(trunc);
+        }
     }
 
     #[test]

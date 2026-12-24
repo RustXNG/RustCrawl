@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible defect
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Report security issues privately via SECURITY.md, not in a public Issue.
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      placeholder: e1b195c
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Actual vs expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ./target/release/rustcrawl serve
+        2. curl -s http://127.0.0.1:8080/fetch -H 'content-type: application/json' -d '{"url":"..."}'
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: Linux x86_64, Rust 1.89, clang 19
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or response (redact secrets)
+      render: text
