@@ -43,7 +43,7 @@ typedef struct RcDoc {
     uint8_t nofollow;
 } RcDoc;
 
-/* ASM routines from scan_avx2.S */
+/* Scan kernels: scan_avx2.S on x86_64, scan_portable.c on aarch64 */
 size_t rc_asm_find_byte(const uint8_t *buf, size_t len, uint8_t needle);
 size_t rc_asm_find_html_delim(const uint8_t *buf, size_t len);
 size_t rc_asm_find_text_break(const uint8_t *buf, size_t len);

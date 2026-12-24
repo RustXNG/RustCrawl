@@ -142,7 +142,7 @@ curl -sN http://127.0.0.1:8080/search \
 
 ## 설치
 
-- **crates.io** (Rust 1.89+, Linux x86_64는 `clang`; 그 외 환경은 안전 Rust 폴백):
+- **crates.io** (Rust 1.89+, Linux x86_64/aarch64 및 Apple silicon은 `clang` 필요; 그 외 환경은 일반 텍스트 추출만 지원):
 
   ```bash
   cargo install rustcrawl --locked
@@ -196,7 +196,7 @@ CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `upd
 - 리다이렉트는 최대 5회 홉별 재검증. 사용자/조건부 헤더는 홉 0에만 전송하며 hop-by-hop 헤더를 제거합니다.
 - `robots.txt`는 검증된 리다이렉트를 최대 5회 추적하고 규칙/패턴/스텝을 제한하며, 5xx 및 도달 불가 시 fail-closed로 동작합니다.
 - CSV(128열), JSON 정렬(64 KiB 기준), gzip 사이트맵(16 MiB), MCP 입력 행(4 MiB), 실행(16 MiB/건, 전체 128 MiB), watch(1,024건), 속성(256), 파서 깊이(512)에 상한을 둡니다.
-- `unsafe` FFI는 `crates/rc-native`에 격리하고 런타임 CPU 검사(`AVX2 + FMA + POPCNT + BMI1 + BMI2`)로 보호합니다. [SECURITY.md](SECURITY.md) 참고.
+- `unsafe` FFI는 `crates/rc-native`에 격리하고 x86_64에서 런타임 CPU 검사(`AVX2 + FMA + POPCNT + BMI1 + BMI2`)로 보호합니다. [SECURITY.md](SECURITY.md) 참고.
 
 </details>
 
