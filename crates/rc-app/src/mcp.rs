@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use futures::stream::{FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
-use rc_engine::search::{SearchQuery, query_rustxng};
+use rc_engine::search::{SearchClient, SearchQuery, query_rustxng, rustxng_client};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{FetchClient, FetchHeaders, Payload, WatchStore};
 use serde_json::{Value, json};
@@ -16,16 +16,62 @@ use tokio::sync::mpsc;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
+const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 pub async fn run_stdio(
     client: FetchClient,
     watches: WatchStore,
     rustxng_url: Option<String>,
 ) -> std::io::Result<()> {
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
+    let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
+    let search_client = rustxng_client().map_err(std::io::Error::other)?;
+    let mut buf = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        buf.clear();
+        let n = {
+            use tokio::io::AsyncReadExt;
+            (&mut stdin)
+                .take((MAX_MCP_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut buf)
+                .await?
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_MCP_LINE_BYTES {
+            // Drain remainder of oversized line to keep framing intact.
+            while !buf.ends_with(b"\n") {
+                buf.clear();
+                let d = stdin.read_until(b'\n', &mut buf).await?;
+                if d == 0 {
+                    break;
+                }
+            }
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "request exceeds 4 MiB limit" }
+            });
+            let mut out = serde_json::to_string(&err).unwrap_or_default();
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "invalid utf-8" }
+            });
+            let mut out = serde_json::to_string(&err).unwrap_or_default();
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -58,7 +104,16 @@ pub async fn run_stdio(
             "notifications/initialized" | "initialized" => continue,
             "ping" => Ok(json!({})),
             "tools/list" => Ok(tool_list(rustxng_url.is_some())),
-            "tools/call" => call_tool(&client, &watches, rustxng_url.as_deref(), &params).await,
+            "tools/call" => {
+                call_tool(
+                    &client,
+                    &search_client,
+                    &watches,
+                    rustxng_url.as_deref(),
+                    &params,
+                )
+                .await
+            }
             _ => Err((-32601, format!("method not found: {method}"))),
         };
 
@@ -166,6 +221,7 @@ fn text_result(payload: Value, is_error: bool) -> Result<Value, (i32, String)> {
 
 async fn call_tool(
     client: &FetchClient,
+    search_client: &SearchClient,
     watches: &WatchStore,
     rustxng_url: Option<&str>,
     params: &Value,
@@ -309,10 +365,6 @@ async fn call_tool(
                     .unwrap_or(5)
                     .clamp(1, 20) as usize,
                 lang: args.get("lang").and_then(Value::as_str).map(str::to_string),
-                categories: None,
-                time_range: None,
-                engines: None,
-                safesearch: None,
                 fetch_content: args
                     .get("fetch_content")
                     .and_then(Value::as_bool)
@@ -322,9 +374,9 @@ async fn call_tool(
                 chunks: false,
                 max_bytes: Some(128 * 1024),
                 concurrency: Some(6),
-                stream: false,
+                ..Default::default()
             };
-            let mut hits = match query_rustxng(client.http(), base, &sq).await {
+            let mut hits = match query_rustxng(search_client, base, &sq).await {
                 Ok(h) => h,
                 Err(e) => return text_result(json!({ "error": e.to_string() }), true),
             };
@@ -410,12 +462,11 @@ async fn fetch_one_doc(
             },
         )
         .map_err(|e| e.to_string()),
-        Payload::Text { body, content_type } => Ok(render_text_document(
-            &resp.url,
-            &content_type,
-            &body,
-            max_bytes,
-        )),
+        Payload::Text { body, content_type } => tokio::task::spawn_blocking(move || {
+            render_text_document(&resp.url, &content_type, &body, max_bytes)
+        })
+        .await
+        .map_err(|_| "text renderer task panicked".to_string()),
         _ => Err("unsupported binary content type".into()),
     }
 }

@@ -117,11 +117,15 @@ pub async fn discover_site(
                 break;
             }
             followed += 1;
+            if !in_scope(&sm_url) {
+                errors.push(format!("{sm_url}: skipped out-of-scope sitemap"));
+                continue;
+            }
             let resp = match client
                 .get(
                     &sm_url,
                     &FetchHeaders::default(),
-                    Some(false),
+                    opts.respect_robots,
                     Some(Duration::from_secs(8)),
                 )
                 .await
@@ -164,7 +168,9 @@ pub async fn discover_site(
                                 truncated = true;
                                 break;
                             }
-                            queue.push((loc, DiscoverySource::SitemapIndex));
+                            if in_scope(&loc) {
+                                queue.push((loc, DiscoverySource::SitemapIndex));
+                            }
                         }
                     } else {
                         for (loc, lastmod) in entries {

@@ -350,15 +350,21 @@ pub fn render_text_document(
         .trim()
         .to_ascii_lowercase();
     let mut md = if media == "application/json" || media.ends_with("+json") {
-        let pretty = serde_json::from_str::<Value>(body)
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or_else(|| body.to_string());
+        // Skip pretty-printing large payloads to prevent whitespace amplification.
+        let pretty = if body.len() <= 64 * 1024 {
+            serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .filter(|s| s.len() <= max_bytes.min(body.len().saturating_mul(4).max(4096)))
+                .unwrap_or_else(|| body.to_string())
+        } else {
+            body.to_string()
+        };
         let fence = dynamic_fence(&pretty);
         format!("{fence}json\n{pretty}\n{fence}")
     } else if media == "text/csv" || media == "text/tab-separated-values" || media == "text/tsv" {
         let delim = if media == "text/csv" { ',' } else { '\t' };
-        csv_to_markdown(body, delim)
+        csv_to_markdown(body, delim, max_bytes)
     } else if media == "application/xml" || media == "text/xml" || media.ends_with("+xml") {
         let fence = dynamic_fence(body);
         format!("{fence}xml\n{body}\n{fence}")
@@ -435,13 +441,16 @@ fn parse_csv_row(line: &str, delim: char) -> Vec<String> {
     cells
 }
 
-fn csv_to_markdown(body: &str, delim: char) -> String {
+const MAX_CSV_COLS: usize = 128;
+
+fn csv_to_markdown(body: &str, delim: char, max_bytes: usize) -> String {
     let mut rows = body.lines().filter(|l| !l.trim().is_empty()).take(500);
     let Some(header_line) = rows.next() else {
         return String::new();
     };
     let headers: Vec<String> = parse_csv_row(header_line, delim)
         .into_iter()
+        .take(MAX_CSV_COLS)
         .map(|s| s.trim().replace('|', "\\|"))
         .collect();
     if headers.is_empty() {
@@ -451,6 +460,9 @@ fn csv_to_markdown(body: &str, delim: char) -> String {
     out.push('|');
     for h in &headers {
         out.push_str(&format!(" {h} |"));
+        if out.len() > max_bytes {
+            return out;
+        }
     }
     out.push('\n');
     out.push('|');
@@ -459,6 +471,9 @@ fn csv_to_markdown(body: &str, delim: char) -> String {
     }
     out.push('\n');
     for line in rows {
+        if out.len() > max_bytes {
+            break;
+        }
         let cells = parse_csv_row(line, delim);
         out.push('|');
         for i in 0..headers.len() {
@@ -468,6 +483,9 @@ fn csv_to_markdown(body: &str, delim: char) -> String {
                 .unwrap_or("")
                 .replace('|', "\\|");
             out.push_str(&format!(" {v} |"));
+            if out.len() > max_bytes {
+                break;
+            }
         }
         out.push('\n');
     }
@@ -627,7 +645,7 @@ mod tests {
     #[test]
     fn csv_handles_quoted_commas_and_pipes() {
         let csv = "name,note\n\"alpha, beta\",x|y\n\ngamma,\"he said \"\"hi\"\"\"\n";
-        let md = csv_to_markdown(csv, ',');
+        let md = csv_to_markdown(csv, ',', 1024 * 1024);
         assert!(md.contains("| alpha, beta | x\\|y |"), "{md}");
         assert!(md.contains("| gamma | he said \"hi\" |"), "{md}");
     }

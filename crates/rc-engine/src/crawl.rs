@@ -188,7 +188,7 @@ pub async fn run_crawl(
     });
     let mut seen: BTreeSet<String> = BTreeSet::from([norm_seed.clone()]);
     let mut hashes: Vec<u64> = Vec::new();
-    let mut last_done: HashMap<String, Instant> = HashMap::new();
+    let mut next_allowed: HashMap<String, Instant> = HashMap::new();
     let (mut fetched, mut duplicates, mut errors, mut scheduled) = (0usize, 0usize, 0usize, 0usize);
     let mut truncated = false;
 
@@ -200,7 +200,15 @@ pub async fn run_crawl(
             skip_sitemaps: false,
             respect_robots: opts.respect_robots,
         };
-        if let Ok(report) = discover_site(client, &norm_seed, &d_opts).await {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero()
+            && !cancel.load(AtomicOrdering::Relaxed)
+            && let Ok(Ok(report)) = tokio::time::timeout(
+                rem.min(Duration::from_secs(15)),
+                discover_site(client, &norm_seed, &d_opts),
+            )
+            .await
+        {
             for item in report.urls {
                 if in_scope(&item.url) && seen.insert(item.url.clone()) {
                     frontier.push(Entry {
@@ -229,6 +237,8 @@ pub async fn run_crawl(
 
         let mut futs = FuturesUnordered::new();
         for item in batch {
+            // Reserve per-host dispatch slot before spawning so concurrent items cannot bypass Crawl-delay.
+            let mut wait_for = Duration::ZERO;
             if let Ok(u) = Url::parse(&item.url)
                 && let Some(host) = u.host_str()
             {
@@ -237,36 +247,56 @@ pub async fn run_crawl(
                     .await
                     .crawl_delay()
                     .unwrap_or(Duration::ZERO);
-                if !delay.is_zero()
-                    && let Some(prev) = last_done.get(host)
-                {
-                    let elapsed = prev.elapsed();
-                    if elapsed < delay {
-                        tokio::time::sleep(delay - elapsed).await;
+                if !delay.is_zero() {
+                    let now = Instant::now();
+                    let slot = next_allowed.entry(host.to_string()).or_insert(now);
+                    if *slot > now {
+                        wait_for = *slot - now;
+                        *slot += delay;
+                    } else {
+                        *slot = now + delay;
                     }
                 }
             }
             let c = client.clone();
             let o = opts.clone();
             let url_owned = item.url.clone();
+            let cancel_c = cancel.clone();
             futs.push(async move {
+                if !wait_for.is_zero() {
+                    tokio::time::sleep(wait_for).await;
+                }
+                if cancel_c.load(AtomicOrdering::Relaxed) {
+                    return (
+                        url_owned.clone(),
+                        (
+                            PageResult::Error {
+                                url: url_owned,
+                                depth: item.depth,
+                                code: "cancelled".into(),
+                                message: "crawl cancelled".into(),
+                            },
+                            Vec::new(),
+                        ),
+                    );
+                }
                 let res = fetch_one(&c, &url_owned, item.depth, &o).await;
-                (url_owned, Instant::now(), res)
+                (url_owned, res)
             });
         }
 
-        while let Some((done_url, finished_at, (page, follow))) = futs.next().await {
-            if let Ok(u) = Url::parse(&done_url)
-                && let Some(host) = u.host_str()
-            {
-                last_done.insert(host.to_string(), finished_at);
-            }
+        while let Some((_done_url, (page, follow))) = futs.next().await {
             match page {
                 PageResult::Ok {
                     depth,
                     elapsed_ms,
                     doc,
                 } => {
+                    // Reject redirected final URLs that escaped crawl scope.
+                    if depth > 0 && !in_scope(&doc.url) {
+                        continue;
+                    }
+                    seen.insert(doc.url.clone());
                     let sh = u64::from_str_radix(&doc.simhash64, 16).ok();
                     let is_dup = opts.dedupe_simhash
                         && depth > 0
@@ -432,7 +462,23 @@ async fn fetch_one(
             }
         }
         Payload::Text { body, content_type } => {
-            let mut doc = render_text_document(&resp.url, &content_type, &body, opts.max_bytes);
+            let final_url = resp.url.clone();
+            let max_bytes = opts.max_bytes;
+            let parsed = tokio::task::spawn_blocking(move || {
+                render_text_document(&final_url, &content_type, &body, max_bytes)
+            })
+            .await;
+            let Ok(mut doc) = parsed else {
+                return (
+                    PageResult::Error {
+                        url: resp.url,
+                        depth,
+                        code: "parse_limit".into(),
+                        message: "text renderer task panicked".into(),
+                    },
+                    Vec::new(),
+                );
+            };
             doc.meta.status = Some(resp.status);
             doc.meta.etag = resp.etag;
             doc.meta.last_modified = resp.last_modified;

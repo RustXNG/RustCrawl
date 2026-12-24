@@ -6,24 +6,24 @@
 </h1>
 
 <p align="center">
-  Single-pass web crawler and Markdown extractor in Rust, C11, and x86_64 AVX2 assembly. HTTP API, NDJSON/SSE streaming, and MCP in one binary.
+  Single-pass web crawler and Markdown extractor in Rust, C11, and x86_64 AVX2 assembly. HTTP API, NDJSON/SSE streaming, Firecrawl <code>/v1/*</code> endpoints, and MCP in one binary.
 </p>
 
 <p align="center">
-  <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="#examples">Examples</a> · <a href="#mcp">MCP</a> · <a href="#install">Install</a> · <a href="#benchmarks">Benchmarks</a> · <a href="https://github.com/RustXNG/RustXNG">RustXNG</a>
+  <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="#examples">Examples</a> · <a href="#firecrawl-migration">Migration</a> · <a href="#benchmarks">Benchmarks</a> · <a href="#install">Install</a> · <a href="https://github.com/RustXNG/RustXNG">RustXNG</a>
 </p>
 
 ```bash
-cargo build --release
+cargo build --release --locked
 ./target/release/rustcrawl serve
 ```
 
-No Redis, Node.js, or headless browser is required for static pages. Binds to `http://127.0.0.1:8080` by default; see [Install](#install) for Docker and CLI usage.
+No Redis, Node.js, or headless browser required for static pages. Binds to `http://127.0.0.1:8080` by default.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.png">
-    <img src="assets/bench-light.png" alt="Kernel throughput chart comparing C11/AVX2 ASM against Rust scalar across dot_f32, find_byte, text_break, and xxh64 on 64 KiB HTML." width="740">
+    <img src="assets/bench-light.png" alt="64 KiB HTML to Markdown throughput: RustCrawl 4,903 pages/sec vs Firecrawl official image 27 to 103 pages/sec." width="740">
   </picture>
 </p>
 
@@ -43,11 +43,7 @@ curl -s http://127.0.0.1:8080/fetch \
   "doc": {
     "url": "https://tokio.rs/tokio/tutorial",
     "content": "# Tutorial | Tokio\n\nTokio is an asynchronous runtime for Rust.",
-    "meta": {
-      "title": "Tutorial | Tokio",
-      "lang": "en",
-      "status": 200
-    },
+    "meta": { "title": "Tutorial | Tokio", "lang": "en", "status": 200 },
     "links": ["https://tokio.rs/tokio/tutorial/spawning"],
     "xxh64": "4a1d0c9f7e22b813",
     "simhash64": "9102f4b8c3d7a651",
@@ -58,7 +54,7 @@ curl -s http://127.0.0.1:8080/fetch \
 ```
 
 <details>
-<summary><b>Crawl example</b> (<code>POST /crawl</code>, live NDJSON stream)</summary>
+<summary><b>Crawl</b> (<code>POST /crawl</code>, NDJSON stream)</summary>
 
 ```bash
 curl -sN http://127.0.0.1:8080/crawl \
@@ -66,30 +62,22 @@ curl -sN http://127.0.0.1:8080/crawl \
   -d '{"url":"https://example.com","pages":20,"depth":2,"stream":true}'
 ```
 
-```json
-{"outcome":"ok","depth":0,"elapsed_ms":42,"doc":{"url":"https://example.com/","content":"# Example Domain\n..."}}
-{"outcome":"duplicate","url":"https://example.com/mirror","depth":1,"simhash64":"9102f4b8c3d7a651"}
-{"outcome":"summary","summary":{"seed":"https://example.com/","discovered":12,"fetched":10,"duplicates":1,"errors":1,"truncated":false,"elapsed_ms":680}}
-```
-
 Omit `"stream": true` to run asynchronously and subscribe via `GET /runs/{id}/stream` (SSE).
 
 </details>
 
 <details>
-<summary><b>Discover example</b> (<code>GET /discover</code>)</summary>
+<summary><b>Discover</b> (<code>GET /discover</code>)</summary>
 
 ```bash
 curl -sG 'http://127.0.0.1:8080/discover' \
   --data-urlencode 'url=https://example.com' -d filter=docs -d limit=100
 ```
 
-Reads `robots.txt` sitemaps, XML/gzip sitemap indexes (decompression capped at 16 MiB), and seed-page links as fallback.
-
 </details>
 
 <details>
-<summary><b>Watch example</b> (<code>POST /watch</code>, LCS line diff)</summary>
+<summary><b>Watch</b> (<code>POST /watch</code>, LCS diff)</summary>
 
 ```bash
 curl -s http://127.0.0.1:8080/watch \
@@ -97,25 +85,12 @@ curl -s http://127.0.0.1:8080/watch \
   -d '{"url":"https://example.com","only_main":true}'
 ```
 
-```json
-{
-  "diff": {
-    "url": "https://example.com/",
-    "status": "changed",
-    "previous_at": "2026-12-24T10:00:00Z",
-    "recorded_at": "2026-12-24T11:00:00Z",
-    "hamming_distance": 2,
-    "diff": "+ Added line\n- Removed line"
-  }
-}
-```
-
-Pass `--watch-file watches.json` to persist snapshots atomically across restarts.
+Pass `--watch-file watches.json` to persist snapshots atomically (`0600`).
 
 </details>
 
 <details>
-<summary><b>Search + Read example</b> (<code>POST /search</code> via RustXNG)</summary>
+<summary><b>Search + Read</b> (<code>POST /search</code> via RustXNG)</summary>
 
 ```bash
 RUSTXNG_URL=http://127.0.0.1:29483 ./target/release/rustcrawl serve
@@ -124,18 +99,26 @@ RUSTXNG_URL=http://127.0.0.1:29483 ./target/release/rustcrawl serve
 ```bash
 curl -sN http://127.0.0.1:8080/search \
   -H 'content-type: application/json' \
-  -d '{"query":"tokio runtime","limit":5,"fetch_content":true,"stream":true}'
+  -d '{"query":"tokio runtime","limit":5,"search_mode":"hybrid","explain":true,"fetch_content":true,"stream":true}'
 ```
-
-Queries a running [RustXNG](https://github.com/RustXNG/RustXNG) instance and extracts Markdown from the top hits concurrently.
 
 </details>
 
-The JSON outputs above are illustrative shortened examples.
+## Firecrawl Migration
+
+Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` routes reuse the native engine, auth, and SSRF guards.
+
+| Firecrawl endpoint | RustCrawl backend | Notes |
+| --- | --- | --- |
+| `POST /v1/scrape` | `/fetch` | Supports `markdown`, `html`, `rawHtml`, `links`, `changeTracking` (LCS diff) |
+| `POST /v1/batch/scrape`, `GET`/`DELETE /{id}` | `/batch`, `/runs/{id}` | Async run store with pagination and cancel |
+| `POST /v1/crawl`, `GET`/`DELETE /{id}` | `/crawl`, `/runs/{id}` | Priority frontier, `Crawl-delay`, SimHash64 dedup |
+| `POST /v1/map` | `/discover` | `robots.txt` sitemaps, gzip XML, seed links |
+| `POST /v1/search` | `/search` | Backed by RustXNG (`RUSTXNG_URL`), supports `tbs` and `scrapeOptions` |
+
+`actions`, `waitFor`, and `screenshot` require a headless browser and return explicit `warning` fields instead of failing silently. Pages with SPA markers set `metadata.spaHint = true`.
 
 ## MCP
-
-Stdio configuration:
 
 ```json
 {
@@ -148,24 +131,22 @@ Stdio configuration:
 }
 ```
 
-Five tools are exposed:
-
 | Tool | Behavior |
 | --- | --- |
-| `fetch_page` | Single-pass Markdown, text, or full HTML extraction with metadata, links, and JSON-LD. |
-| `discover_site` | URL discovery from `robots.txt` sitemaps, XML/gzip indexes, and seed links. |
-| `crawl_site` | Priority-frontier crawl obeying `robots.txt`, `Crawl-delay`, and SimHash64 dedup. |
-| `watch_page` | Snapshot comparison returning an LCS line diff keyed by `(url, only_main)`. |
-| `search_and_read` | Metasearch via RustXNG with parallel Markdown extraction (available when `RUSTXNG_URL` is set). |
+| `fetch_page` | Markdown, text, or full HTML with metadata, links, and JSON-LD |
+| `discover_site` | Sitemap and seed-link URL enumeration |
+| `crawl_site` | Priority crawl obeying `robots.txt`, `Crawl-delay`, and SimHash64 dedup |
+| `watch_page` | Snapshot comparison with LCS line diff keyed by `(url, only_main)` |
+| `search_and_read` | RustXNG metasearch with parallel Markdown extraction |
 
 ## Install
 
-- **Source** (Rust 1.89+ and `clang` on Linux x86_64; other platforms fall back to safe Rust automatically):
+- **Source** (Rust 1.89+; `clang` on Linux x86_64, safe Rust fallback elsewhere):
 
   ```bash
   git clone https://github.com/RustXNG/RustCrawl.git
   cd RustCrawl
-  cargo build --release
+  cargo build --release --locked
   ```
 
 - **Docker**:
@@ -175,91 +156,70 @@ Five tools are exposed:
   docker run --rm -p 127.0.0.1:8080:8080 rustcrawl
   ```
 
-Verify:
-
-```bash
-curl --fail http://127.0.0.1:8080/health
-```
-
 CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `bench`.
 
 ## HTTP API
 
 | Endpoint | Description |
 | --- | --- |
-| `GET` / `POST /fetch` | Single URL extraction (`mode`: `markdown`, `text`, or `full`) |
-| `POST /batch` | Up to 256 URLs concurrently (NDJSON stream or async run) |
-| `POST /crawl` | Priority-frontier crawl with SimHash64 dedup and path regex filters |
-| `GET` / `POST /discover` | Sitemap and seed-link URL discovery |
-| `POST /watch`, `GET /watches` | Change monitoring with LCS unified diffs |
-| `POST /search` | RustXNG metasearch with optional parallel extraction |
-| `GET /runs`, `GET` / `DELETE /runs/{id}` | List, paginate, or cancel async runs |
-| `GET /runs/{id}/stream` | Live run events over SSE |
-| `GET /health`, `GET /metrics` | Runtime capabilities and Prometheus counters |
+| `GET` / `POST /fetch` | Single URL (`mode`: `markdown`, `text`, `full`) |
+| `POST /batch` | Up to 256 URLs (NDJSON stream or async run) |
+| `POST /crawl` | Priority crawl with SimHash64 dedup and regex filters |
+| `GET` / `POST /discover` | Sitemap and seed-link discovery |
+| `POST /watch`, `GET /watches` | LCS diff change tracking |
+| `POST /search` | RustXNG metasearch with `full=1`, `relevance_score`, `search_mode`, `explain`, `include_evidence` |
+| `GET /runs`, `GET` / `DELETE /runs/{id}` | List, paginate, or cancel runs (max 32 active, 128 MiB store cap) |
+| `GET /runs/{id}/stream` | SSE event stream (closes on completion; emits `lagged` on drop) |
+| `GET /health`, `GET /metrics` | Capabilities and Prometheus counters |
 
 <details>
-<summary>Environment variables and safety limits</summary>
+<summary>Environment variables and security limits</summary>
 
-### Environment variables
-
-- `RUSTCRAWL_TOKEN`: optional Bearer token required on API endpoints (constant-time check).
-- `RUSTXNG_URL`: base URL of a RustXNG server for `/search` and MCP `search_and_read`.
+- `RUSTCRAWL_TOKEN`: optional Bearer token (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
+- `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
-
-### Fetch and parser limits
-
-- DNS-pinned public-address validation rejects non-HTTP(S) schemes, URL credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64, 6to4, IPv4-compatible (`::a.b.c.d`), and IPv4-mapped reserved ranges at URL parsing and DNS resolution time. Proxies are disabled on the public client.
-- Redirects are re-validated per hop (max 5). Caller headers and conditional validators are sent on hop 0 only.
-- Webhook requests validate destination addresses and strip `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, and signature headers.
-- Response bodies, gzip sitemaps (16 MiB), async runs (64 MiB), tag attributes (256), and parser stack depth (512 frames) are bounded. All `unsafe` FFI is isolated in `crates/rc-native` behind runtime CPU feature checks (`AVX2 + FMA + POPCNT + BMI1 + BMI2`).
+- SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.
+- Redirects are re-validated per hop (max 5). Custom and conditional headers apply on hop 0 only; hop-by-hop headers are stripped.
+- `robots.txt` follows up to 5 validated redirects, caps rule count/pattern/steps, and fails closed on 5xx/unreachable responses.
+- CSV rendering (128 cols), JSON pretty-printing (64 KiB threshold), gzip sitemaps (16 MiB), MCP input lines (4 MiB), runs (16 MiB/run, 128 MiB total), watches (1,024 entries), attributes (256), and parser stack depth (512) are bounded.
+- All `unsafe` FFI is confined to `crates/rc-native` behind runtime CPU checks (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). See [SECURITY.md](SECURITY.md).
 
 </details>
 
 ## Benchmarks
 
-Measured on an AMD Ryzen 7 5700X (`--release`, 64 KiB mixed EN/JA HTML with headings, nested lists, fenced code, tables, links, and JSON-LD). Reproduce with:
+Measured on AMD Ryzen 7 5700X (single thread, identical 66,010-byte EN/JA HTML) against the official `ghcr.io/firecrawl/firecrawl:latest` image (`16d94e5b`):
 
-```bash
-cargo run --release -- bench
-```
+| Engine / Metric | Latency | Throughput | Footprint |
+| --- | ---: | ---: | ---: |
+| **RustCrawl** `HTML → MD + Meta + Links + JSON-LD` | **0.20 ms** | **4,903 /s** | **10.6 MiB** binary / **13.4 MiB** idle RSS |
+| **RustCrawl** `Full Doc + Chunks + Hashes` | **0.63 ms** | **1,593 /s** | — |
+| **Firecrawl** Go (`libhtml-to-markdown.so` + `postProcess`) | 9.68 ms | 103 /s | 1.16 GB API image |
+| **Firecrawl** Turndown (`turndown@7.2.5` + `joplin-gfm`) | 22.87 ms | 44 /s | 300 MiB worker RSS |
+| **Firecrawl** Full (`transformHtml` + meta + links + Go + post) | 36.45 ms | 27 /s | 78 MiB worker RSS (no DB/queue) |
 
-| Kernel / Pipeline | Rust scalar | C11 / AVX2+FMA ASM | Notes |
-| --- | ---: | ---: | --- |
-| `find_byte` | 2.62 GB/s (24.99 µs) | 60.28 GB/s (1.09 µs) | ~23x |
-| `text_break` (`<`, `&`, `\0`) | 1.18 GB/s (55.61 µs) | 35.45 GB/s (1.85 µs) | ~30x |
-| `ascii_lower` | 17.47 GB/s | 20.92 GB/s | ~1.2x |
-| `xxh64` | 9.26 GB/s | 12.36 GB/s | ~1.3x |
-| `strip_html` | 8,056 pages/s (124 µs) | 10,113 pages/s (99 µs) | ~1.3x |
-| `HTML -> MD + Meta + Links + JSON-LD` | — | 3,395 pages/s (295 µs) | single pass, zero DOM |
-| `Full Doc + Chunks + Hashes` | — | 1,270 pages/s (787 µs) | end to end |
-| `dot_f32` (768-dim) | 11.59 GB/s (0.530 µs) | 132.02 GB/s (0.047 µs) | ~11x |
+RustCrawl cold-starts to `/health` in **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 ms`). Reproduce RustCrawl numbers with `cargo run --release -- bench`.
 
-Throughput varies with CPU boost and background load. The C11 and AVX2 assembly kernels are checked in CI with AddressSanitizer and UndefinedBehaviorSanitizer.
+<details>
+<summary>Low-level kernel micro-benchmarks (64 KiB)</summary>
 
-## RustCrawl vs Firecrawl
+| Kernel | Rust scalar | C11 / AVX2+FMA ASM | Speedup |
+| --- | ---: | ---: | ---: |
+| `find_byte` | 4.05 GB/s (16.16 µs) | 68.10 GB/s (0.96 µs) | 16.8× |
+| `text_break` (`<`, `&`, `\0`) | 3.87 GB/s (16.95 µs) | 50.77 GB/s (1.29 µs) | 13.1× |
+| `xxh64` | 12.15 GB/s (5.43 µs) | 16.89 GB/s (3.91 µs) | 1.4× |
+| `strip_html` | 10,481 /s (95.4 µs) | 13,206 /s (75.7 µs) | 1.3× |
+| `dot_f32` (768-dim) | 12.07 GB/s (0.509 µs) | 214.05 GB/s (0.029 µs) | 17.7× |
 
-Architectural comparison against self-hosted [Firecrawl](https://github.com/firecrawl/firecrawl) (from its published Docker Compose setup and docs; no unverified cross-system speed claims):
-
-| | Firecrawl (self-hosted) | RustCrawl |
-| --- | --- | --- |
-| **Runtime & services** | `api` (Node.js) + `playwright-service` + `redis` + `rabbitmq` + `nuq-postgres` | Single `10.1 MiB` binary (Rust + C11 + AVX2 ASM) |
-| **HTML → Markdown** | Node.js pipeline + optional native helper | Zero-DOM single-pass C11 + AVX2 ASM (`O(N)`, fixed stack) |
-| **Crawl delivery** | Async job + polling / webhooks | Live NDJSON / SSE streaming + async runs + webhooks |
-| **Near-dup suppression** | Not built into default crawl | Built-in SimHash64 (EN + CJK UTF-8 shingles) |
-| **Change tracking** | Format option / monitor | Built-in LCS unified diff keyed by `(url, only_main)` |
-| **Search backend** | Built-in search / external providers | Direct [RustXNG](https://github.com/RustXNG/RustXNG) metasearch bridge (`/search`) |
-| **MCP server** | Separate HTTP / OAuth MCP server | Built-in zero-dependency `rustcrawl mcp` stdio server |
-| **JS-rendered SPAs & LLM extract** | Built-in (Playwright + LLM JSON) | Planned / not yet built in (`spa_hint` detection only) |
+</details>
 
 ## RustXNG
 
-RustCrawl and [RustXNG](https://github.com/RustXNG/RustXNG) integrate in both directions over HTTP:
+Bidirectional integration over HTTP:
 
-- **RustCrawl → RustXNG**: set `RUSTXNG_URL` to enable `/search` and MCP `search_and_read`.
-- **RustXNG → RustCrawl**: configure `[fetch]` with `provider = "rustcrawl"` (see [RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)).
+- **RustCrawl → RustXNG**: set `RUSTXNG_URL` for `/search`, `/v1/search`, and MCP `search_and_read` (forwards `full=1`, `max_results`, `mode`, `strategy`, `explain`, `include_evidence`, and returns `relevance_score`, `suggestions`, `corrections`, `answers`, `infoboxes`, `timings`, and `query_understanding`).
+- **RustXNG → RustCrawl**: set `[fetch] provider = "rustcrawl"` ([RustXNG/RustXNG#222](https://github.com/RustXNG/RustXNG/pull/222)).
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE).
-
-[Issues](https://github.com/RustXNG/RustCrawl/issues) · [RustXNG](https://github.com/RustXNG/RustXNG)
+[AGPL-3.0-or-later](LICENSE) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/RustXNG/RustCrawl/issues)

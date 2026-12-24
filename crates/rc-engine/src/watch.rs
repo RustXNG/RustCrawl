@@ -39,6 +39,7 @@ pub struct DiffEntry {
 }
 
 const MAX_SNAP_TEXT_BYTES: usize = 64 * 1024;
+const MAX_WATCH_ENTRIES: usize = 1024;
 const MAX_DIFF_LINES: usize = 120;
 const MAX_LCS_LINES: usize = 256;
 
@@ -56,11 +57,24 @@ impl Default for WatchStore {
 
 impl WatchStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
-        let initial = persist_path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<BTreeMap<String, StoredSnapshot>>(&b).ok())
-            .unwrap_or_default();
+        let initial = match persist_path.as_deref() {
+            Some(p) if p.exists() => match std::fs::read(p) {
+                Ok(b) => match serde_json::from_slice::<BTreeMap<String, StoredSnapshot>>(&b) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::warn!(
+                            "watch file parse failed (starting empty without overwriting until write): {e}"
+                        );
+                        BTreeMap::new()
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("watch file read failed: {e}");
+                    BTreeMap::new()
+                }
+            },
+            _ => BTreeMap::new(),
+        };
         Self {
             inner: Arc::new(RwLock::new(initial)),
             path: persist_path,
@@ -136,6 +150,15 @@ impl WatchStore {
             }
         };
 
+        if !map.contains_key(&key)
+            && map.len() >= MAX_WATCH_ENTRIES
+            && let Some(oldest) = map
+                .iter()
+                .min_by(|a, b| a.1.recorded_at.cmp(&b.1.recorded_at))
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
         map.insert(
             key,
             StoredSnapshot {
@@ -148,18 +171,52 @@ impl WatchStore {
                 text: preview,
             },
         );
-        if let Some(path) = &self.path {
-            let _ = save_atomic(path, &map);
+        let to_save = self
+            .path
+            .as_ref()
+            .and_then(|p| serde_json::to_vec(&*map).ok().map(|b| (p.clone(), b)));
+        drop(map);
+        if let Some((path, data)) = to_save {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    if let Err(e) = save_atomic_bytes(&path, &data) {
+                        tracing::warn!("watch persist failed: {e}");
+                    }
+                });
+            } else if let Err(e) = save_atomic_bytes(&path, &data) {
+                tracing::warn!("watch persist failed: {e}");
+            }
         }
         entry
     }
 }
 
-fn save_atomic(path: &Path, map: &BTreeMap<String, StoredSnapshot>) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec(map)?;
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
+fn save_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::fill(&mut nonce);
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("watches.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {

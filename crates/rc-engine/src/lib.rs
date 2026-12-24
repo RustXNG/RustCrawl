@@ -17,7 +17,7 @@ pub use doc::{
     render_text_document,
 };
 pub use error::{Error, ErrorCode, Result};
-pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response};
+pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response, validate_public_url};
 pub use robots::Robots;
 pub use runs::{RunEvent, RunKind, RunSnapshot, RunState, RunStore, WebhookTarget};
 pub use search::{SearchHit, SearchQuery, query_rustxng};

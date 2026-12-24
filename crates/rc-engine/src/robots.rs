@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+const MAX_RULES: usize = 1024;
+const MAX_PATTERN_LEN: usize = 256;
+const MAX_MATCH_STEPS: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct Rule {
     pattern: String,
@@ -13,9 +17,18 @@ pub struct Robots {
     rules: Vec<Rule>,
     crawl_delay: Option<Duration>,
     sitemaps: Vec<String>,
+    deny_all: bool,
 }
 
 impl Robots {
+    /// Fail-closed policy used when robots.txt returns 5xx or is unreachable.
+    pub fn deny_all() -> Self {
+        Self {
+            deny_all: true,
+            ..Default::default()
+        }
+    }
+
     pub fn parse(text: &str, agent: &str) -> Self {
         let target = agent.to_ascii_lowercase();
         let mut sitemaps = Vec::new();
@@ -61,16 +74,16 @@ impl Robots {
                 }
                 "allow" | "disallow" => {
                     saw_rule = true;
-                    if val.is_empty() {
+                    if val.is_empty() || val.len() > MAX_PATTERN_LEN {
                         continue;
                     }
                     let rule = Rule {
-                        pattern: val.to_string(),
+                        pattern: normalize_percent(val),
                         allow: field == "allow",
                     };
                     match group {
-                        Group::Spec => spec_rules.push(rule),
-                        Group::Wild => wild_rules.push(rule),
+                        Group::Spec if spec_rules.len() < MAX_RULES => spec_rules.push(rule),
+                        Group::Wild if wild_rules.len() < MAX_RULES => wild_rules.push(rule),
                         _ => {}
                     }
                 }
@@ -100,6 +113,7 @@ impl Robots {
             rules,
             crawl_delay,
             sitemaps,
+            deny_all: false,
         }
     }
 
@@ -112,10 +126,14 @@ impl Robots {
     }
 
     pub fn is_allowed(&self, path_and_query: &str) -> bool {
+        if self.deny_all {
+            return false;
+        }
+        let norm = normalize_percent(path_and_query);
         let mut best_len = 0;
         let mut best_allow = true;
         for r in &self.rules {
-            if wildcard_match(&r.pattern, path_and_query) {
+            if wildcard_match(&r.pattern, &norm) {
                 let len = r.pattern.len();
                 if len > best_len || (len == best_len && r.allow) {
                     best_len = len;
@@ -124,6 +142,44 @@ impl Robots {
             }
         }
         best_allow
+    }
+}
+
+/// Decodes uppercase/lowercase percent-escapes of non-reserved UTF-8 bytes
+/// so `/café` and `/caf%C3%A9` compare identically while keeping `%2F` intact.
+fn normalize_percent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if b >= 0x80 || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+            out.push(b'%');
+            out.push(bytes[i + 1].to_ascii_uppercase());
+            out.push(bytes[i + 2].to_ascii_uppercase());
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -139,7 +195,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi = None;
     let mut star_ti = 0usize;
+    let mut steps = 0usize;
     while ti < t.len() {
+        steps += 1;
+        if steps > MAX_MATCH_STEPS {
+            return false;
+        }
         if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
             pi += 1;
@@ -162,4 +223,29 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_percent_encoding_and_bounds_backtracking() {
+        let r = Robots::parse("User-agent: *\nDisallow: /café\n", "rustcrawl");
+        assert!(!r.is_allowed("/caf%C3%A9"));
+        assert!(!r.is_allowed("/café"));
+        assert!(!Robots::deny_all().is_allowed("/"));
+
+        let mut hostile = String::from("User-agent: *\n");
+        for _ in 0..300 {
+            hostile.push_str("Disallow: /*");
+            hostile.push_str(&"a".repeat(200));
+            hostile.push_str("b\n");
+        }
+        let parsed = Robots::parse(&hostile, "rustcrawl");
+        let t0 = std::time::Instant::now();
+        let path = format!("/{}", "a".repeat(4000));
+        let _ = parsed.is_allowed(&path);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+    }
 }

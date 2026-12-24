@@ -193,7 +193,7 @@ static void md_ensure_nl(RcBuf *md, int count) {
     }
     int trailing = 0;
     size_t i = md->len;
-    while (i > 0 && md->data[i - 1] == '\n') {
+    while (i > 0 && trailing < count && md->data[i - 1] == '\n') {
         trailing++;
         i--;
     }
@@ -203,9 +203,11 @@ static void md_ensure_nl(RcBuf *md, int count) {
     }
 }
 
-static void buf_set_once(RcBuf *dst, const uint8_t *src, size_t len) {
+static void push_decoded_attr(RcBuf *dst, const uint8_t *val, size_t len);
+
+static void buf_set_once_decoded(RcBuf *dst, const uint8_t *src, size_t len) {
     if (dst->len == 0 && len > 0) {
-        buf_push_bytes(dst, src, len);
+        push_decoded_attr(dst, src, len);
     }
 }
 
@@ -790,7 +792,7 @@ static void flush_anchor(ParserState *st) {
     while (s < st->anchor_text.len && is_ws(st->anchor_text.data[s])) s++;
     size_t tlen = st->anchor_text.len - s;
     RcBuf *md = &st->doc->markdown;
-    if (st->skip_chrome_depth == 0) {
+    if (st->skip_chrome_depth == 0 && st->pre_depth == 0) {
         if (st->pending_space && md->len > 0 && md->data[md->len - 1] != '\n' && md->data[md->len - 1] != ' ') {
             buf_push_byte(md, ' ');
         }
@@ -821,7 +823,7 @@ static void parse_robots_flags(RcDoc *doc, const uint8_t *val, size_t len) {
     if (contains_ci(val, len, "nofollow", 8) || contains_ci(val, len, "none", 4)) {
         doc->nofollow = 1;
     }
-    buf_set_once(&doc->robots, val, len);
+    buf_set_once_decoded(&doc->robots, val, len);
 }
 
 static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
@@ -834,7 +836,7 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
                 while (s < content->vlen && (is_ws(content->val[s]) || content->val[s] == '"' || content->val[s] == '\'')) s++;
                 size_t e = content->vlen;
                 while (e > s && (is_ws(content->val[e - 1]) || content->val[e - 1] == '"' || content->val[e - 1] == '\'')) e--;
-                buf_set_once(&doc->meta_refresh, content->val + s, e - s);
+                buf_set_once_decoded(&doc->meta_refresh, content->val + s, e - s);
                 break;
             }
         }
@@ -849,7 +851,7 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
     if (eq_ci(key->val, key->vlen, "description", 11) ||
         eq_ci(key->val, key->vlen, "og:description", 14) ||
         eq_ci(key->val, key->vlen, "twitter:description", 19)) {
-        buf_set_once(&doc->description, content->val, content->vlen);
+        buf_set_once_decoded(&doc->description, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "og:title", 8) ||
                eq_ci(key->val, key->vlen, "twitter:title", 13)) {
         if (doc->title.len == 0) {
@@ -857,17 +859,17 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
         }
     } else if (eq_ci(key->val, key->vlen, "author", 6) ||
                eq_ci(key->val, key->vlen, "article:author", 14)) {
-        buf_set_once(&doc->author, content->val, content->vlen);
+        buf_set_once_decoded(&doc->author, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "article:published_time", 22) ||
                eq_ci(key->val, key->vlen, "publish-date", 12) ||
                eq_ci(key->val, key->vlen, "date", 4)) {
-        buf_set_once(&doc->published, content->val, content->vlen);
+        buf_set_once_decoded(&doc->published, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "article:modified_time", 21) ||
                eq_ci(key->val, key->vlen, "last-modified", 13)) {
-        buf_set_once(&doc->modified, content->val, content->vlen);
+        buf_set_once_decoded(&doc->modified, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "og:image", 8) ||
                eq_ci(key->val, key->vlen, "twitter:image", 13)) {
-        buf_set_once(&doc->image, content->val, content->vlen);
+        buf_set_once_decoded(&doc->image, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "robots", 6) ||
                eq_ci(key->val, key->vlen, "rustcrawl", 9)) {
         parse_robots_flags(doc, content->val, content->vlen);
@@ -880,20 +882,20 @@ static void handle_link_tag(RcDoc *doc, const TagAttrs *attrs) {
     if (!rel || !href || href->vlen == 0) return;
 
     if (contains_ci(rel->val, rel->vlen, "canonical", 9)) {
-        buf_set_once(&doc->canonical, href->val, href->vlen);
+        buf_set_once_decoded(&doc->canonical, href->val, href->vlen);
     } else if (contains_ci(rel->val, rel->vlen, "alternate", 9)) {
         const AttrView *hl = find_attr(attrs, "hreflang", 8);
         if (hl && hl->vlen > 0) {
-            buf_push_bytes(&doc->alternates, hl->val, hl->vlen);
+            push_decoded_attr(&doc->alternates, hl->val, hl->vlen);
             buf_push_byte(&doc->alternates, '\t');
-            buf_push_bytes(&doc->alternates, href->val, href->vlen);
+            push_decoded_attr(&doc->alternates, href->val, href->vlen);
             buf_push_byte(&doc->alternates, '\n');
         } else {
             const AttrView *ty = find_attr(attrs, "type", 4);
             if (ty && (contains_ci(ty->val, ty->vlen, "rss", 3) ||
                        contains_ci(ty->val, ty->vlen, "atom", 4) ||
                        contains_ci(ty->val, ty->vlen, "feed+json", 9))) {
-                buf_push_bytes(&doc->feeds, href->val, href->vlen);
+                push_decoded_attr(&doc->feeds, href->val, href->vlen);
                 buf_push_byte(&doc->feeds, '\n');
             }
         }
@@ -919,13 +921,15 @@ static bool is_void_name(const uint8_t *name, size_t nlen) {
     }
 }
 
-static void push_frame(ParserState *st, uint8_t kind, uint8_t extra, uint32_t counter) {
+static bool push_frame(ParserState *st, uint8_t kind, uint8_t extra, uint32_t counter) {
     if (st->sp < RC_MAX_DEPTH) {
         st->stack[st->sp].kind = kind;
         st->stack[st->sp].extra = extra;
         st->stack[st->sp].counter = counter;
         st->sp++;
+        return true;
     }
+    return false;
 }
 
 static void close_frame(ParserState *st, Frame f) {
@@ -1349,13 +1353,13 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
 
         if (nlen == 4 && eq_ci(name, 4, "html", 4)) {
             const AttrView *lang = find_attr(&attrs, "lang", 4);
-            if (lang) buf_set_once(&out->language, lang->val, lang->vlen);
+            if (lang) buf_set_once_decoded(&out->language, lang->val, lang->vlen);
             i = after;
             continue;
         }
         if (nlen == 4 && eq_ci(name, 4, "base", 4)) {
             const AttrView *href = find_attr(&attrs, "href", 4);
-            if (href) buf_set_once(&out->base_href, href->val, href->vlen);
+            if (href) buf_set_once_decoded(&out->base_href, href->val, href->vlen);
             i = after;
             continue;
         }
@@ -1416,22 +1420,19 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                              eq_ci(name, nlen, "footer", 6) ||
                              eq_ci(name, nlen, "aside", 5) ||
                              (eq_ci(name, nlen, "header", 6) && st.article_depth == 0))) {
-            st.skip_chrome_depth++;
-            push_frame(&st, FR_SKIP_CHROME, 0, 0);
+            if (push_frame(&st, FR_SKIP_CHROME, 0, 0)) st.skip_chrome_depth++;
             i = after;
             continue;
         }
 
         if (nlen == 5 && eq_ci(name, 5, "title", 5)) {
-            st.title_depth++;
-            push_frame(&st, FR_TITLE, 0, 0);
+            if (push_frame(&st, FR_TITLE, 0, 0)) st.title_depth++;
         } else if (nlen == 4 && eq_ci(name, 4, "main", 4)) {
             out->has_main_tag = 1;
             push_frame(&st, FR_BLOCK, 0, 0);
         } else if (nlen == 7 && eq_ci(name, 7, "article", 7)) {
             out->has_main_tag = 1;
-            st.article_depth++;
-            push_frame(&st, FR_ARTICLE, 0, 0);
+            if (push_frame(&st, FR_ARTICLE, 0, 0)) st.article_depth++;
         } else if (nlen == 2 && to_lower(name[0]) == 'h' && name[1] >= '1' && name[1] <= '6') {
             uint8_t lvl = (uint8_t)(name[1] - '0');
             if (st.skip_chrome_depth == 0) {
@@ -1450,23 +1451,25 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             }
             push_frame(&st, FR_BLOCK, 0, 0);
         } else if (eq_ci(name, nlen, "pre", 3)) {
-            if (st.pre_depth == 0) {
-                st.pre_buf.len = 0;
-                st.pre_buf.truncated = 0;
-                st.pre_lang[0] = '\0';
-                extract_code_lang(&attrs, st.pre_lang);
+            if (push_frame(&st, FR_PRE, 0, 0)) {
+                if (st.pre_depth == 0) {
+                    st.pre_buf.len = 0;
+                    st.pre_buf.truncated = 0;
+                    st.pre_lang[0] = '\0';
+                    extract_code_lang(&attrs, st.pre_lang);
+                }
+                st.pre_depth++;
             }
-            st.pre_depth++;
-            push_frame(&st, FR_PRE, 0, 0);
         } else if (eq_ci(name, nlen, "code", 4)) {
-            if (st.pre_depth > 0 && st.pre_lang[0] == '\0') {
-                extract_code_lang(&attrs, st.pre_lang);
-            } else if (st.pre_depth == 0 && st.code_depth == 0) {
-                st.code_buf.len = 0;
-                st.code_buf.truncated = 0;
+            if (push_frame(&st, FR_CODE, 0, 0)) {
+                if (st.pre_depth > 0 && st.pre_lang[0] == '\0') {
+                    extract_code_lang(&attrs, st.pre_lang);
+                } else if (st.pre_depth == 0 && st.code_depth == 0) {
+                    st.code_buf.len = 0;
+                    st.code_buf.truncated = 0;
+                }
+                st.code_depth++;
             }
-            st.code_depth++;
-            push_frame(&st, FR_CODE, 0, 0);
         } else if (eq_ci(name, nlen, "strong", 6) || (nlen == 1 && to_lower(name[0]) == 'b')) {
             if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0) {
                 RcBuf *d = active_text_buf(&st);
@@ -1492,8 +1495,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             if (st.skip_chrome_depth == 0) {
                 md_ensure_nl(&out->markdown, st.list_depth == 0 ? 2 : 1);
             }
-            st.list_depth++;
-            push_frame(&st, FR_UL, 0, 0);
+            if (push_frame(&st, FR_UL, 0, 0)) st.list_depth++;
         } else if (eq_ci(name, nlen, "ol", 2)) {
             uint32_t start_num = 1;
             const AttrView *sv = find_attr(&attrs, "start", 5);
@@ -1507,36 +1509,36 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             if (st.skip_chrome_depth == 0) {
                 md_ensure_nl(&out->markdown, st.list_depth == 0 ? 2 : 1);
             }
-            st.list_depth++;
-            push_frame(&st, FR_OL, 0, start_num);
+            if (push_frame(&st, FR_OL, 0, start_num)) st.list_depth++;
         } else if (eq_ci(name, nlen, "li", 2)) {
             if (st.skip_chrome_depth == 0) emit_list_prefix(&st);
             push_frame(&st, FR_LI, 0, 0);
         } else if (eq_ci(name, nlen, "blockquote", 10)) {
-            st.quote_depth++;
+            if (push_frame(&st, FR_QUOTE, 0, 0)) st.quote_depth++;
             if (st.skip_chrome_depth == 0) {
                 md_ensure_nl(&out->markdown, 2);
                 buf_push_str(&out->markdown, "> ");
                 st.pending_space = false;
             }
-            push_frame(&st, FR_QUOTE, 0, 0);
         } else if (nlen == 1 && to_lower(name[0]) == 'a') {
             out->anchor_count++;
             if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0 && st.anchor_depth == 0) {
                 flush_pending_space(&st, &out->markdown);
             }
-            record_link(&st, &attrs);
-            st.anchor_depth++;
-            push_frame(&st, FR_ANCHOR, 0, 0);
-        } else if (eq_ci(name, nlen, "table", 5)) {
-            st.table_depth++;
-            if (st.table_depth == 1) {
-                st.table_rows = 0;
-                st.row_cols = 0;
-                st.header_cols = 0;
-                if (st.skip_chrome_depth == 0) md_ensure_nl(&out->markdown, 2);
+            if (push_frame(&st, FR_ANCHOR, 0, 0)) {
+                record_link(&st, &attrs);
+                st.anchor_depth++;
             }
-            push_frame(&st, FR_TABLE, 0, 0);
+        } else if (eq_ci(name, nlen, "table", 5)) {
+            if (push_frame(&st, FR_TABLE, 0, 0)) {
+                st.table_depth++;
+                if (st.table_depth == 1) {
+                    st.table_rows = 0;
+                    st.row_cols = 0;
+                    st.header_cols = 0;
+                    if (st.skip_chrome_depth == 0) md_ensure_nl(&out->markdown, 2);
+                }
+            }
         } else if (eq_ci(name, nlen, "tr", 2)) {
             if (st.table_depth == 1) {
                 st.row_cols = 0;
@@ -1548,8 +1550,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                 st.row_cols++;
                 st.pending_space = false;
             }
-            st.cell_depth++;
-            push_frame(&st, FR_CELL, 0, 0);
+            if (push_frame(&st, FR_CELL, 0, 0)) st.cell_depth++;
         } else if (eq_ci(name, nlen, "dt", 2)) {
             if (st.skip_chrome_depth == 0) {
                 md_ensure_nl(&out->markdown, 1);

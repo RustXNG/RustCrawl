@@ -72,7 +72,7 @@ jobs:
           }
           EOF
           clang -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
+            -I. -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
             /tmp/rc_san.c crates/rc-native/native/c/md_engine.c crates/rc-native/native/asm/scan_avx2.S \
             -o /tmp/rc_san
           /tmp/rc_san

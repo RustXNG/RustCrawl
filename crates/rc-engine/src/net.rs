@@ -18,6 +18,7 @@ pub const HARD_MAX_BODY: usize = 32 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 const ROBOTS_CAP: usize = 500 * 1024;
 const ROBOTS_TTL: Duration = Duration::from_secs(3600);
+const ROBOTS_DENY_TTL: Duration = Duration::from_secs(300);
 const MAX_ROBOTS_HOSTS: usize = 512;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(6);
 
@@ -121,8 +122,8 @@ fn is_global_v6(v6: Ipv6Addr) -> bool {
             (s[7] & 0xff) as u8,
         ));
     }
-    // NAT64 `64:ff9b::/96`.
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+    // NAT64 `64:ff9b::/96` and local-use NAT64 `64:ff9b:1::/48` (RFC 8215).
+    if s[0] == 0x0064 && s[1] == 0xff9b && ((s[2..6].iter().all(|&x| x == 0)) || s[2] == 0x0001) {
         return is_global_v4(Ipv4Addr::new(
             (s[6] >> 8) as u8,
             (s[6] & 0xff) as u8,
@@ -145,8 +146,12 @@ fn is_global_v6(v6: Ipv6Addr) -> bool {
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
         || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x0000 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff)
         || (s[0] == 0x2001 && s[1] == 0x0db8)
         || (s[0] == 0x2001 && s[1] == 0x0000)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+        || s[0] == 0x5f00
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0))
 }
 
@@ -202,7 +207,7 @@ impl Resolve for GlobalResolver {
 }
 
 struct RobotsLru {
-    map: HashMap<String, (Instant, Robots)>,
+    map: HashMap<String, (Instant, Duration, Arc<Robots>)>,
     order: VecDeque<String>,
 }
 
@@ -214,12 +219,12 @@ impl RobotsLru {
         }
     }
 
-    fn get(&self, origin: &str) -> Option<Robots> {
-        let (ts, r) = self.map.get(origin)?;
-        (ts.elapsed() < ROBOTS_TTL).then(|| r.clone())
+    fn get(&self, origin: &str) -> Option<Arc<Robots>> {
+        let (ts, ttl, r) = self.map.get(origin)?;
+        (ts.elapsed() < *ttl).then(|| Arc::clone(r))
     }
 
-    fn put(&mut self, origin: String, robots: Robots) {
+    fn put(&mut self, origin: String, robots: Arc<Robots>, ttl: Duration) {
         if let Some(pos) = self.order.iter().position(|k| k == &origin) {
             self.order.remove(pos);
         } else if self.map.len() >= MAX_ROBOTS_HOSTS
@@ -228,7 +233,7 @@ impl RobotsLru {
             self.map.remove(&old);
         }
         self.order.push_back(origin.clone());
-        self.map.insert(origin, (Instant::now(), robots));
+        self.map.insert(origin, (Instant::now(), ttl, robots));
     }
 }
 
@@ -307,10 +312,23 @@ impl FetchClient {
                     if let (Ok(name), Ok(val)) = (
                         header::HeaderName::from_bytes(k.as_bytes()),
                         HeaderValue::from_str(v),
-                    ) && !matches!(
-                        name,
-                        header::HOST | header::CONNECTION | header::CONTENT_LENGTH
                     ) {
+                        let lower = name.as_str();
+                        if matches!(
+                            lower,
+                            "host"
+                                | "connection"
+                                | "content-length"
+                                | "transfer-encoding"
+                                | "te"
+                                | "upgrade"
+                                | "expect"
+                                | "keep-alive"
+                                | "proxy-authorization"
+                                | "proxy-connection"
+                        ) {
+                            continue;
+                        }
                         req = req.header(name, val);
                     }
                 }
@@ -323,13 +341,12 @@ impl FetchClient {
             }
 
             let resp = req.send().await.map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("blocked non-public address") {
+                if error_chain_contains(&e, "blocked non-public address") {
                     Error::BlockedAddress(current.host_str().unwrap_or_default().to_string())
                 } else if e.is_timeout() {
                     Error::Timeout(req_timeout.as_millis() as u64)
                 } else {
-                    Error::Network(msg)
+                    Error::Network(e.to_string())
                 }
             })?;
             let status = resp.status();
@@ -442,37 +459,63 @@ impl FetchClient {
         }
     }
 
-    pub async fn robots_for(&self, url: &Url) -> Robots {
+    pub async fn robots_for(&self, url: &Url) -> Arc<Robots> {
         let origin = url.origin().ascii_serialization();
         if let Some(hit) = self.robots.lock().expect("robots poisoned").get(&origin) {
             return hit;
         }
         let robots_url = format!("{origin}/robots.txt");
-        let parsed = match self.fetch_robots(&robots_url).await {
-            Ok(Some(text)) => Robots::parse(&text, "rustcrawl"),
-            _ => Robots::default(),
+        let (parsed, ttl) = match self.fetch_robots(&robots_url).await {
+            Ok(Some(text)) => (Arc::new(Robots::parse(&text, "rustcrawl")), ROBOTS_TTL),
+            Ok(None) => (Arc::new(Robots::default()), ROBOTS_TTL),
+            // RFC 9309: fail closed on 5xx/unreachable with a shorter TTL.
+            Err(_) => (Arc::new(Robots::deny_all()), ROBOTS_DENY_TTL),
         };
         self.robots
             .lock()
             .expect("robots poisoned")
-            .put(origin, parsed.clone());
+            .put(origin, Arc::clone(&parsed), ttl);
         parsed
     }
 
     async fn fetch_robots(&self, raw: &str) -> Result<Option<String>> {
-        let u = self.check_url(raw)?;
-        let resp = self
-            .client
-            .get(u)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Ok(None);
+        let mut current = self.check_url(raw)?;
+        for _ in 0..=MAX_REDIRECTS {
+            let resp = self
+                .client
+                .get(current.clone())
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map_err(|e| Error::Network(e.to_string()))?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let Some(loc) = resp
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Ok(None);
+                };
+                let next = current
+                    .join(loc)
+                    .map_err(|_| Error::RedirectLimit("invalid robots Location".into()))?;
+                current = self.check_url(next.as_str())?;
+                continue;
+            }
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(Error::UpstreamStatus {
+                    status: status.as_u16(),
+                    retry_after: None,
+                });
+            }
+            if !status.is_success() {
+                return Ok(None);
+            }
+            let bytes = read_capped(resp, ROBOTS_CAP).await?;
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }
-        let bytes = read_capped(resp, ROBOTS_CAP).await?;
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        Err(Error::RedirectLimit("robots exceeded redirect cap".into()))
     }
 
     fn check_url(&self, raw: &str) -> Result<Url> {
@@ -482,6 +525,17 @@ impl FetchClient {
             validate_public_url(raw)
         }
     }
+}
+
+fn error_chain_contains(err: &(dyn std::error::Error + 'static), needle: &str) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.to_string().contains(needle) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 fn hdr_val(hdrs: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -573,7 +627,11 @@ mod tests {
             "http://[::127.0.0.1]/",
             "http://[::ffff:127.0.0.1]/",
             "http://[64:ff9b::10.0.0.1]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
             "http://[2002:c0a8:0001::]/",
+            "http://[2001:20::1]/",
+            "http://[3fff::1]/",
+            "http://[5f00::1]/",
             "ftp://example.com/",
         ] {
             assert!(

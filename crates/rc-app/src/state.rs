@@ -1,7 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rc_engine::search::{SearchClient, rustxng_client};
 use rc_engine::{FetchClient, RunStore, WatchStore};
+use tokio::sync::Semaphore;
+
+const GLOBAL_FETCH_LIMIT: usize = 64;
 
 #[derive(Default)]
 pub struct Counters {
@@ -65,11 +69,14 @@ rustcrawl_native_active {}\n\
 #[derive(Clone)]
 pub struct AppState {
     pub client: FetchClient,
+    pub search_client: SearchClient,
+    pub fetch_sem: Arc<Semaphore>,
     pub runs: RunStore,
     pub watches: WatchStore,
     pub counters: Arc<Counters>,
     pub token: Option<Arc<str>>,
     pub rustxng_url: Option<Arc<str>>,
+    pub bind_host: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -81,11 +88,19 @@ impl AppState {
     ) -> Self {
         Self {
             client,
+            search_client: rustxng_client().expect("search HTTP client init failed"),
+            fetch_sem: Arc::new(Semaphore::new(GLOBAL_FETCH_LIMIT)),
             runs: RunStore::new(),
             watches,
             counters: Arc::new(Counters::default()),
             token: token.map(Arc::from),
             rustxng_url: rustxng_url.map(Arc::from),
+            bind_host: None,
         }
+    }
+
+    pub fn with_bind_host(mut self, host: String) -> Self {
+        self.bind_host = Some(Arc::from(host));
+        self
     }
 }

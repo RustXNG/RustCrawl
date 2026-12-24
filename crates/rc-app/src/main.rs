@@ -1,5 +1,6 @@
 mod api;
 mod bench;
+mod firecrawl;
 mod mcp;
 mod state;
 
@@ -112,7 +113,14 @@ async fn cmd_serve(args: &[String]) {
     })
     .expect("HTTP client init failed");
 
-    let state = AppState::new(client, WatchStore::new(watch_file), token, rustxng_url);
+    let bind_host = bind.ip().to_string();
+    if token.is_none() && !bind.ip().is_loopback() {
+        tracing::warn!(
+            "binding to non-loopback address {bind} without RUSTCRAWL_TOKEN; set RUSTCRAWL_TOKEN for remote access"
+        );
+    }
+    let state = AppState::new(client, WatchStore::new(watch_file), token, rustxng_url)
+        .with_bind_host(bind_host);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .expect("bind failed");
@@ -337,5 +345,46 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(text.lines().count(), 12);
+    }
+
+    #[tokio::test]
+    async fn blocks_dns_rebinding_without_token_and_serves_firecrawl_compat() {
+        let client = FetchClient::new(FetchConfig::default()).unwrap();
+        let state = AppState::new(client, WatchStore::default(), None, None)
+            .with_bind_host("127.0.0.1".into());
+        let app = api::router(state);
+
+        let rebind = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fetch")
+                    .header("host", "evil.example:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"https://example.com/"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        let fc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/scrape")
+                    .header("host", "127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"http://127.0.0.1/"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fc.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&fc.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["code"], "blocked_address");
     }
 }

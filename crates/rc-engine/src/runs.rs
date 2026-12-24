@@ -14,8 +14,11 @@ use tokio::sync::broadcast;
 use crate::net::validate_public_url;
 
 const MAX_RUNS: usize = 256;
-const MAX_RUN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ACTIVE_RUNS: usize = 32;
+const MAX_RUN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STORE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RUN_ERRORS: usize = 512;
+const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,21 +80,71 @@ struct Entry {
     events: broadcast::Sender<RunEvent>,
 }
 
-#[derive(Clone, Default)]
+struct StoreInner {
+    map: HashMap<String, Entry>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl StoreInner {
+    fn evict_one_terminal(&mut self) -> bool {
+        let Some(pos) = self.order.iter().position(|existing| {
+            self.map
+                .get(existing)
+                .is_some_and(|e| e.state != RunState::Running)
+        }) else {
+            return false;
+        };
+        if let Some(evict) = self.order.remove(pos)
+            && let Some(removed) = self.map.remove(&evict)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
 pub struct RunStore {
-    inner: Arc<RwLock<HashMap<String, Entry>>>,
-    order: Arc<RwLock<VecDeque<String>>>,
+    inner: Arc<RwLock<StoreInner>>,
+}
+
+impl Default for RunStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RunStore {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                total_bytes: 0,
+            })),
+        }
     }
 
-    pub fn create(&self, kind: RunKind, total: usize) -> (String, Arc<AtomicBool>) {
+    /// Creates a new run, returning `None` if active or total capacity is exhausted.
+    pub fn try_create(&self, kind: RunKind, total: usize) -> Option<(String, Arc<AtomicBool>)> {
+        let mut s = self.inner.write().expect("run store poisoned");
+        let active = s
+            .map
+            .values()
+            .filter(|e| e.state == RunState::Running)
+            .count();
+        if active >= MAX_ACTIVE_RUNS {
+            return None;
+        }
+        while s.map.len() >= MAX_RUNS && s.evict_one_terminal() {}
+        if s.map.len() >= MAX_RUNS {
+            return None;
+        }
         let id = gen_id();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, _) = broadcast::channel(128);
+        let (tx, _) = broadcast::channel(256);
         let entry = Entry {
             id: id.clone(),
             kind,
@@ -105,48 +158,50 @@ impl RunStore {
             cancel: cancel.clone(),
             events: tx,
         };
-        let mut map = self.inner.write().expect("run store poisoned");
-        let mut order = self.order.write().expect("run order poisoned");
-        if map.len() >= MAX_RUNS
-            && let Some(pos) = order.iter().position(|existing| {
-                map.get(existing)
-                    .is_some_and(|e| e.state != RunState::Running)
-            })
-            && let Some(evict) = order.remove(pos)
-        {
-            map.remove(&evict);
-        }
-        order.push_back(id.clone());
-        map.insert(id.clone(), entry);
-        (id, cancel)
+        s.order.push_back(id.clone());
+        s.map.insert(id.clone(), entry);
+        Some((id, cancel))
     }
 
-    pub fn subscribe(&self, id: &str) -> Option<broadcast::Receiver<RunEvent>> {
-        self.inner
-            .read()
-            .expect("run store poisoned")
-            .get(id)
-            .map(|e| e.events.subscribe())
+    pub fn create(&self, kind: RunKind, total: usize) -> (String, Arc<AtomicBool>) {
+        self.try_create(kind, total)
+            .expect("run store capacity exhausted")
+    }
+
+    pub fn subscribe(&self, id: &str) -> Option<(broadcast::Receiver<RunEvent>, Option<RunState>)> {
+        let s = self.inner.read().expect("run store poisoned");
+        let e = s.map.get(id)?;
+        let terminal = (e.state != RunState::Running).then_some(e.state);
+        Some((e.events.subscribe(), terminal))
     }
 
     pub fn push_item(&self, id: &str, item: Value) {
-        if let Some(e) = self.inner.write().expect("run store poisoned").get_mut(id) {
-            let size = serde_json::to_vec(&item).map_or(0, |v| v.len());
-            if e.bytes.saturating_add(size) > MAX_RUN_BYTES {
+        let size = serde_json::to_vec(&item).map_or(0, |v| v.len());
+        let mut s = self.inner.write().expect("run store poisoned");
+        while s.total_bytes.saturating_add(size) > MAX_STORE_BYTES && s.evict_one_terminal() {}
+        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
+        let mut added = false;
+        if let Some(e) = s.map.get_mut(id) {
+            if over_store || e.bytes.saturating_add(size) > MAX_RUN_BYTES {
                 e.truncated = true;
                 return;
             }
             e.bytes += size;
+            added = true;
             let _ = e.events.send(RunEvent::Item { item: item.clone() });
             e.items.push(item);
             if e.total < e.items.len() {
                 e.total = e.items.len();
             }
         }
+        if added {
+            s.total_bytes += size;
+        }
     }
 
     pub fn push_error(&self, id: &str, error: Value) {
-        if let Some(e) = self.inner.write().expect("run store poisoned").get_mut(id) {
+        let mut s = self.inner.write().expect("run store poisoned");
+        if let Some(e) = s.map.get_mut(id) {
             let _ = e.events.send(RunEvent::Error {
                 error: error.clone(),
             });
@@ -157,7 +212,8 @@ impl RunStore {
     }
 
     pub fn finish(&self, id: &str, state: RunState, total: usize) {
-        if let Some(e) = self.inner.write().expect("run store poisoned").get_mut(id) {
+        let mut s = self.inner.write().expect("run store poisoned");
+        if let Some(e) = s.map.get_mut(id) {
             e.state = state;
             e.total = total.max(e.items.len());
             let _ = e.events.send(RunEvent::Finished {
@@ -168,7 +224,8 @@ impl RunStore {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        if let Some(e) = self.inner.write().expect("run store poisoned").get_mut(id) {
+        let mut s = self.inner.write().expect("run store poisoned");
+        if let Some(e) = s.map.get_mut(id) {
             e.cancel.store(true, Ordering::Relaxed);
             if e.state == RunState::Running {
                 e.state = RunState::Cancelled;
@@ -179,8 +236,8 @@ impl RunStore {
     }
 
     pub fn get_page(&self, id: &str, offset: usize, limit: usize) -> Option<RunSnapshot> {
-        let map = self.inner.read().expect("run store poisoned");
-        let e = map.get(id)?;
+        let s = self.inner.read().expect("run store poisoned");
+        let e = s.map.get(id)?;
         let start = offset.min(e.items.len());
         let end = (start + limit).min(e.items.len());
         Some(RunSnapshot {
@@ -200,6 +257,7 @@ impl RunStore {
         self.inner
             .read()
             .expect("run store poisoned")
+            .map
             .values()
             .map(|e| {
                 serde_json::json!({
@@ -208,6 +266,7 @@ impl RunStore {
                     "state": e.state,
                     "count": e.items.len(),
                     "total": e.total,
+                    "bytes": e.bytes,
                     "truncated": e.truncated,
                     "created_at": e.created_at,
                 })
@@ -219,6 +278,7 @@ impl RunStore {
         self.inner
             .read()
             .expect("run store poisoned")
+            .map
             .values()
             .filter(|e| e.state == RunState::Running)
             .count()
@@ -278,14 +338,27 @@ pub async fn fire_webhook(
         tracing::warn!("blocked webhook to non-public target");
         return;
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "event": event,
         "timestamp": Utc::now().to_rfc3339(),
         "data": data,
     });
-    let Ok(body) = serde_json::to_vec(&payload) else {
-        return;
+    let mut body = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => return,
     };
+    if body.len() > MAX_WEBHOOK_BYTES {
+        payload = serde_json::json!({
+            "event": event,
+            "timestamp": Utc::now().to_rfc3339(),
+            "truncated": true,
+            "data": { "id": data.get("id"), "state": data.get("state"), "count": data.get("count"), "total": data.get("total") },
+        });
+        body = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+    }
     let mut req = client
         .post(url)
         .timeout(Duration::from_secs(8))
@@ -299,7 +372,17 @@ pub async fn fire_webhook(
         let lower = k.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding" | "x-rustcrawl-sig"
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "te"
+                | "upgrade"
+                | "expect"
+                | "keep-alive"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "x-rustcrawl-sig"
         ) {
             continue;
         }

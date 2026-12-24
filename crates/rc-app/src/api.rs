@@ -18,14 +18,16 @@ use futures::stream::{self, FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{Document, ExtractMode, ParseOpts, parse_html_document, render_text_document};
 use rc_engine::runs::{RunKind, RunState, WebhookTarget, fire_webhook};
-use rc_engine::search::{SearchQuery, query_rustxng};
+use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{Error, ErrorCode, FetchHeaders, Payload};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
+use crate::firecrawl;
 use crate::state::AppState;
 
 const MAX_BODY: usize = 1024 * 1024;
@@ -47,29 +49,60 @@ pub fn router(state: AppState) -> Router {
         .route("/runs", get(runs_list))
         .route("/runs/{id}", get(run_get).delete(run_cancel))
         .route("/runs/{id}/stream", get(run_stream))
+        .merge(firecrawl::router())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+fn ct_eq_hashed(a: &[u8], b: &[u8]) -> bool {
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (x, y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
     diff == 0
 }
 
-fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let expected = state.token.as_deref()?;
+fn host_is_allowed_no_auth(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if matches!(bare.as_str(), "127.0.0.1" | "::1" | "localhost") {
+        return true;
+    }
+    state
+        .bind_host
+        .as_deref()
+        .is_some_and(|bh| bh.eq_ignore_ascii_case(&bare))
+}
+
+pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let Some(expected) = state.token.as_deref() else {
+        // Without a bearer token, enforce loopback/bind Host header to block DNS rebinding.
+        if state.bind_host.is_some() && !host_is_allowed_no_auth(state, headers) {
+            return Some(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden_host",
+                "Host header rejected (set RUSTCRAWL_TOKEN for remote access)",
+            ));
+        }
+        return None;
+    };
     let got = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
-    if got.is_some_and(|s| ct_eq(s.as_bytes(), expected.as_bytes())) {
+        .and_then(|v| {
+            let (scheme, tok) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+        });
+    if got.is_some_and(|s| ct_eq_hashed(s.as_bytes(), expected.as_bytes())) {
         None
     } else {
         Some(err_resp(
@@ -80,11 +113,11 @@ fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     }
 }
 
-fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
+pub(crate) fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
     (status, Json(json!({ "code": code, "message": msg }))).into_response()
 }
 
-fn map_err(e: &Error) -> (StatusCode, &'static str, String) {
+pub(crate) fn map_err(e: &Error) -> (StatusCode, &'static str, String) {
     let status = match e.code() {
         ErrorCode::InvalidInput | ErrorCode::BlockedAddress => StatusCode::BAD_REQUEST,
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -124,13 +157,17 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(r) = auth_guard(&state, &headers) {
+        return r;
+    }
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         state
             .counters
             .prometheus(state.runs.active(), state.watches.count()),
     )
+        .into_response()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,7 +197,16 @@ fn yes() -> bool {
     true
 }
 
-async fn fetch_doc(state: &AppState, req: &FetchReq) -> Result<(Document, u64, bool), Error> {
+pub(crate) async fn fetch_doc(
+    state: &AppState,
+    req: &FetchReq,
+) -> Result<(Document, u64, bool), Error> {
+    let _permit = state
+        .fetch_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::Network("server shutting down".into()))?;
     let hdrs = FetchHeaders {
         custom: req.headers.clone(),
         if_none_match: req.if_none_match.clone(),
@@ -234,7 +280,12 @@ async fn fetch_doc(state: &AppState, req: &FetchReq) -> Result<(Document, u64, b
                 .counters
                 .bytes_in
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
-            let mut doc = render_text_document(&resp.url, &content_type, &body, max_bytes);
+            let url = resp.url.clone();
+            let mut doc = tokio::task::spawn_blocking(move || {
+                render_text_document(&url, &content_type, &body, max_bytes)
+            })
+            .await
+            .map_err(|_| Error::ParseLimit("text renderer task panicked".into()))?;
             doc.meta.status = Some(resp.status);
             doc.meta.etag = resp.etag;
             doc.meta.last_modified = resp.last_modified;
@@ -408,7 +459,13 @@ async fn batch_post(
     }
 
     let total = req.urls.len();
-    let (id, cancel) = state.runs.create(RunKind::Batch, total);
+    let Some((id, cancel)) = state.runs.try_create(RunKind::Batch, total) else {
+        return err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "run capacity exhausted",
+        );
+    };
     let run_id = id.clone();
     let st = state.clone();
     tokio::spawn(async move {
@@ -527,6 +584,17 @@ fn default_depth() -> usize {
     2
 }
 
+pub(crate) fn validate_crawl(seed: &str, opts: &CrawlOpts) -> Result<(), Error> {
+    rc_engine::validate_public_url(seed)?;
+    for p in opts.include.iter().chain(opts.exclude.iter()).take(16) {
+        regex::RegexBuilder::new(p)
+            .size_limit(64 * 1024)
+            .build()
+            .map_err(|e| Error::InvalidInput(format!("invalid path regex: {e}")))?;
+    }
+    Ok(())
+}
+
 async fn crawl_post(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -552,6 +620,10 @@ async fn crawl_post(
         respect_robots: req.ignore_robots.map(|ig| !ig),
         ..Default::default()
     };
+    if let Err(e) = validate_crawl(&req.url, &opts) {
+        let (st, code, msg) = map_err(&e);
+        return err_resp(st, code, &msg);
+    }
 
     if wants_ndjson(&headers, req.stream) {
         let (tx, mut rx) = mpsc::channel::<PageResult>(64);
@@ -585,7 +657,13 @@ async fn crawl_post(
             .unwrap();
     }
 
-    let (id, cancel) = state.runs.create(RunKind::Crawl, opts.pages);
+    let Some((id, cancel)) = state.runs.try_create(RunKind::Crawl, opts.pages) else {
+        return err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "run capacity exhausted",
+        );
+    };
     let run_id = id.clone();
     let st = state.clone();
     let seed = req.url;
@@ -768,13 +846,14 @@ async fn search_post(
         );
     };
     state.counters.search_total.fetch_add(1, Ordering::Relaxed);
-    let mut hits = match query_rustxng(state.client.http(), base, &q).await {
+    let search_res = match query_rustxng_rich(&state.search_client, base, &q).await {
         Ok(h) => h,
         Err(e) => {
             let (st, code, msg) = map_err(&e);
             return err_resp(st, code, &msg);
         }
     };
+    let mut hits = search_res.hits;
     if wants_ndjson(&headers, q.stream) {
         let (tx, rx) = mpsc::channel::<String>(64);
         let st = state.clone();
@@ -889,7 +968,20 @@ async fn search_post(
             }
         }
     }
-    Json(json!({ "hits": hits })).into_response()
+    Json(json!({
+        "hits": hits,
+        "suggestions": search_res.suggestions,
+        "corrections": search_res.corrections,
+        "answers": search_res.answers,
+        "infoboxes": search_res.infoboxes,
+        "unresponsive_engines": search_res.unresponsive_engines,
+        "timings": search_res.timings,
+        "query_understanding": search_res.query_understanding,
+        "number_of_results": search_res.number_of_results,
+        "search_mode": search_res.search_mode,
+        "fallback_used": search_res.fallback_used,
+    }))
+    .into_response()
 }
 
 async fn runs_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -945,14 +1037,40 @@ async fn run_stream(
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
-    let Some(rx) = state.runs.subscribe(&id) else {
+    let Some((rx, terminal)) = state.runs.subscribe(&id) else {
         return err_resp(StatusCode::NOT_FOUND, "not_found", "run not found");
     };
-    let s = BroadcastStream::new(rx).filter_map(|msg| async move {
-        let ev = msg.ok()?;
-        let data = serde_json::to_string(&ev).ok()?;
-        Some(Ok::<_, Infallible>(Event::default().data(data)))
-    });
+    if let Some(st) = terminal {
+        let data = serde_json::to_string(&rc_engine::runs::RunEvent::Finished {
+            state: st,
+            total: 0,
+        })
+        .unwrap_or_default();
+        return Sse::new(stream::once(async move {
+            Ok::<_, Infallible>(Event::default().data(data))
+        }))
+        .into_response();
+    }
+    let s = BroadcastStream::new(rx)
+        .map(|msg| match msg {
+            Ok(ev) => {
+                let done = matches!(ev, rc_engine::runs::RunEvent::Finished { .. });
+                let data = serde_json::to_string(&ev).unwrap_or_default();
+                (Event::default().data(data), done)
+            }
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                (Event::default().event("lagged").data(n.to_string()), false)
+            }
+        })
+        .scan(false, |stopped, (ev, done)| {
+            if *stopped {
+                return std::future::ready(None);
+            }
+            if done {
+                *stopped = true;
+            }
+            std::future::ready(Some(Ok::<_, Infallible>(ev)))
+        });
     Sse::new(
         stream::once(async { Ok::<_, Infallible>(Event::default().comment("connected")) }).chain(s),
     )

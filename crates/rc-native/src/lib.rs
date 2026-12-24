@@ -278,7 +278,13 @@ pub fn parse_html_to_doc(
             has_main_tag: d.has_main_tag != 0,
             noindex: d.noindex != 0,
             nofollow: d.nofollow != 0,
-            truncated: d.markdown.truncated != 0,
+            truncated: d.markdown.truncated != 0
+                || d.links.truncated != 0
+                || d.json_ld.truncated != 0
+                || d.feeds.truncated != 0
+                || d.alternates.truncated != 0
+                || d.title.truncated != 0
+                || d.description.truncated != 0,
         });
     }
     let _ = only_main;
@@ -667,6 +673,36 @@ mod tests {
             !doc.markdown.contains('\u{FFFD}'),
             "invalid UTF-8 leaked from <pre>"
         );
+
+        // Regression: md_ensure_nl must not go quadratic on trailing newlines.
+        let mut br_dos = "<br>".repeat(50_000);
+        br_dos.push_str(&"<div></div>".repeat(2_000));
+        let t0 = std::time::Instant::now();
+        let _ = parse_html_to_doc(&br_dos, true, 128 * 1024).unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "quadratic md_ensure_nl regression: {:?}",
+            t0.elapsed()
+        );
+
+        // Regression: frame overflow at RC_MAX_DEPTH (512) must not desync skip_chrome_depth.
+        let deep = format!("{}<nav>NAV</nav><p>AFTER</p>", "<span>".repeat(512));
+        let doc = parse_html_to_doc(&deep, true, 4096).unwrap();
+        assert!(doc.markdown.contains("AFTER"), "md: {:?}", doc.markdown);
+        let under = format!("{}<nav>NAV</nav><p>AFTER</p>", "<span>".repeat(511));
+        let doc = parse_html_to_doc(&under, true, 4096).unwrap();
+        assert!(doc.markdown.contains("AFTER"), "md: {:?}", doc.markdown);
+        assert!(!doc.markdown.contains("NAV"), "md: {:?}", doc.markdown);
+
+        // Regression: meta description entities decoded consistently.
+        let meta = r#"<meta name="description" content="a &amp; b">"#;
+        let doc = parse_html_to_doc(meta, true, 4096).unwrap();
+        assert_eq!(doc.description, "a & b");
+
+        // Regression: anchor inside <pre> must not leak stray href outside code fence.
+        let pre_a = r#"<pre>code<a href="/u">link</a>tail</pre>"#;
+        let doc = parse_html_to_doc(pre_a, true, 4096).unwrap();
+        assert!(!doc.markdown.starts_with("/u"), "md: {:?}", doc.markdown);
     }
 
     #[cfg(not(rc_has_native_kernels))]
