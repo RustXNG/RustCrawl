@@ -236,6 +236,23 @@ cargo run --release -- bench
 
 Throughput varies with CPU boost and background load. The C11 and AVX2 assembly kernels are checked in CI with AddressSanitizer and UndefinedBehaviorSanitizer.
 
+## RustCrawl vs Firecrawl
+
+Architectural comparison against self-hosted [Firecrawl](https://github.com/firecrawl/firecrawl) (from its published Docker Compose setup and docs; no unverified cross-system speed claims):
+
+| | Firecrawl (self-hosted) | RustCrawl |
+| --- | --- | --- |
+| **Runtime & services** | `api` (Node.js) + `playwright-service` + `redis` + `rabbitmq` + `nuq-postgres` | Single `10.1 MiB` binary (Rust + C11 + AVX2 ASM) |
+| **HTML → Markdown** | Node.js pipeline + optional native helper | Zero-DOM single-pass C11 + AVX2 ASM (`O(N)`, fixed stack) |
+| **Crawl delivery** | Async job + polling / webhooks | Live NDJSON / SSE streaming + async runs + webhooks |
+| **Near-dup suppression** | Not built into default crawl | Built-in SimHash64 (EN + CJK UTF-8 shingles) |
+| **Change tracking** | Format option / monitor | Built-in LCS unified diff keyed by `(url, only_main)` |
+| **Search backend** | Built-in search / external providers | Direct [RustXNG](https://github.com/RustXNG/RustXNG) metasearch bridge (`/search`) |
+| **MCP server** | Separate HTTP / OAuth MCP server | Built-in zero-dependency `rustcrawl mcp` stdio server |
+| **JS-rendered SPAs & LLM extract** | Built-in (Playwright + LLM JSON) | Planned / not yet built in (`spa_hint` detection only) |
+
+Use Firecrawl when you need built-in headless browser rendering, managed anti-bot proxies, or LLM-driven schema extraction out of the box. Use RustCrawl when you want minimal self-hosted footprint, predictable single-pass throughput, live streaming, and tight RustXNG integration for static docs, sites, and agent pipelines.
+
 ## RustXNG
 
 RustCrawl and [RustXNG](https://github.com/RustXNG/RustXNG) integrate in both directions over HTTP:
