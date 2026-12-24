@@ -251,8 +251,6 @@ cargo run --release -- bench
 | **MCP 서버** | 별도 HTTP / OAuth MCP 서버 | 의존성 없는 `rustcrawl mcp` (stdio) 내장 |
 | **JS 렌더링 / LLM 추출** | 내장 (Playwright + LLM JSON) | 계획 중 / 미내장 (`spa_hint` 감지만 지원) |
 
-헤드리스 브라우저 렌더링, 안티봇 프록시, LLM 스키마 추출이 바로 필요하면 Firecrawl이 적합합니다. 정적 문서 및 사이트 수집, 실시간 스트리밍, RustXNG 연동을 최소 구성으로 운영하려면 RustCrawl이 적합합니다.
-
 ## RustXNG
 
 RustCrawl과 [RustXNG](https://github.com/RustXNG/RustXNG)는 HTTP로 양방향 연동됩니다.

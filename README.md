@@ -251,8 +251,6 @@ Architectural comparison against self-hosted [Firecrawl](https://github.com/fire
 | **MCP server** | Separate HTTP / OAuth MCP server | Built-in zero-dependency `rustcrawl mcp` stdio server |
 | **JS-rendered SPAs & LLM extract** | Built-in (Playwright + LLM JSON) | Planned / not yet built in (`spa_hint` detection only) |
 
-Use Firecrawl when you need built-in headless browser rendering, managed anti-bot proxies, or LLM-driven schema extraction out of the box. Use RustCrawl when you want minimal self-hosted footprint, predictable single-pass throughput, live streaming, and tight RustXNG integration for static docs, sites, and agent pipelines.
-
 ## RustXNG
 
 RustCrawl and [RustXNG](https://github.com/RustXNG/RustXNG) integrate in both directions over HTTP:
