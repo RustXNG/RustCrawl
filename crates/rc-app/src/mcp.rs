@@ -1,0 +1,421 @@
+//! Minimal zero-dependency stdio MCP server (JSON-RPC 2.0) for AI agents.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
+use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
+use rc_engine::search::{SearchQuery, query_rustxng};
+use rc_engine::sitemap::{DiscoverOpts, discover_site};
+use rc_engine::{FetchClient, FetchHeaders, Payload, WatchStore};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub async fn run_stdio(
+    client: FetchClient,
+    watches: WatchStore,
+    rustxng_url: Option<String>,
+) -> std::io::Result<()> {
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "parse error" }
+            });
+            let mut out = serde_json::to_string(&err).unwrap_or_default();
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "rustcrawl",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            })),
+            "notifications/initialized" | "initialized" => continue,
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(tool_list(rustxng_url.is_some())),
+            "tools/call" => call_tool(&client, &watches, rustxng_url.as_deref(), &params).await,
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+
+        let Some(id) = id else {
+            continue;
+        };
+        let resp = match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+            }
+        };
+        let mut out = serde_json::to_string(&resp).unwrap_or_default();
+        out.push('\n');
+        stdout.write_all(out.as_bytes()).await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+fn tool_list(has_search: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "fetch_page",
+            "description": "Fetch a public URL and extract clean Markdown, metadata, links, and JSON-LD in a single zero-DOM C11+AVX2 pass.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["markdown", "text", "full"], "default": "markdown" },
+                    "only_main": { "type": "boolean", "default": true },
+                    "chunks": { "type": "boolean", "default": false },
+                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 4194304 }
+                }
+            }
+        }),
+        json!({
+            "name": "discover_site",
+            "description": "Discover URLs on a site via robots.txt sitemaps, XML/gzip indexes, and seed links.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 },
+                    "filter": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "crawl_site",
+            "description": "Crawl a site with priority frontier, per-host Crawl-delay, and SimHash64 near-duplicate suppression.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "pages": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
+                    "depth": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
+                    "only_main": { "type": "boolean", "default": true },
+                    "include": { "type": "array", "items": { "type": "string" } },
+                    "exclude": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "name": "watch_page",
+            "description": "Fetch a page, compare against the previous snapshot, and return an LCS line diff.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "only_main": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+    ];
+    if has_search {
+        tools.push(json!({
+            "name": "search_and_read",
+            "description": "Search via RustXNG and optionally extract Markdown from the top results in parallel.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+                    "lang": { "type": "string" },
+                    "fetch_content": { "type": "boolean", "default": true }
+                }
+            }
+        }));
+    }
+    json!({ "tools": tools })
+}
+
+fn text_result(payload: Value, is_error: bool) -> Result<Value, (i32, String)> {
+    Ok(json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+        "isError": is_error,
+    }))
+}
+
+async fn call_tool(
+    client: &FetchClient,
+    watches: &WatchStore,
+    rustxng_url: Option<&str>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match name {
+        "fetch_page" => {
+            let Some(url) = args.get("url").and_then(Value::as_str) else {
+                return text_result(json!({ "error": "missing url" }), true);
+            };
+            let mode = match args.get("mode").and_then(Value::as_str) {
+                Some("text") => ExtractMode::Text,
+                Some("full") => ExtractMode::Full,
+                _ => ExtractMode::Markdown,
+            };
+            let only_main = args
+                .get("only_main")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let chunks = args.get("chunks").and_then(Value::as_bool).unwrap_or(false);
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(512 * 1024)
+                .clamp(256, 4 * 1024 * 1024);
+
+            match fetch_one_doc(client, url, mode, only_main, chunks, max_bytes).await {
+                Ok(doc) => text_result(json!(doc), false),
+                Err(e) => text_result(json!({ "error": e }), true),
+            }
+        }
+        "discover_site" => {
+            let Some(url) = args.get("url").and_then(Value::as_str) else {
+                return text_result(json!({ "error": "missing url" }), true);
+            };
+            let opts = DiscoverOpts {
+                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize,
+                filter: args
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                ..Default::default()
+            };
+            match discover_site(client, url, &opts).await {
+                Ok(report) => text_result(json!(report), false),
+                Err(e) => text_result(json!({ "error": e.to_string() }), true),
+            }
+        }
+        "crawl_site" => {
+            let Some(url) = args.get("url").and_then(Value::as_str) else {
+                return text_result(json!({ "error": "missing url" }), true);
+            };
+            let pages = args
+                .get("pages")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 100) as usize;
+            let depth = args
+                .get("depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(5) as usize;
+            let only_main = args
+                .get("only_main")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let include = str_array(&args, "include");
+            let exclude = str_array(&args, "exclude");
+            let opts = CrawlOpts {
+                pages,
+                depth,
+                only_main,
+                include,
+                exclude,
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(64);
+            let c = client.clone();
+            let seed = url.to_string();
+            let handle = tokio::spawn(async move {
+                run_crawl(&c, &seed, &opts, Arc::new(AtomicBool::new(false)), tx).await
+            });
+            let mut items = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                if let PageResult::Ok { doc, depth, .. } = ev {
+                    items.push(json!({ "url": doc.url, "depth": depth, "title": doc.meta.title, "content": doc.content }));
+                }
+            }
+            match handle.await {
+                Ok(Ok(summary)) => {
+                    text_result(json!({ "summary": summary, "pages": items }), false)
+                }
+                Ok(Err(e)) => text_result(json!({ "error": e.to_string() }), true),
+                Err(_) => text_result(json!({ "error": "crawl task failed" }), true),
+            }
+        }
+        "watch_page" => {
+            let Some(url) = args.get("url").and_then(Value::as_str) else {
+                return text_result(json!({ "error": "missing url" }), true);
+            };
+            let only_main = args
+                .get("only_main")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match fetch_one_doc(
+                client,
+                url,
+                ExtractMode::Markdown,
+                only_main,
+                false,
+                512 * 1024,
+            )
+            .await
+            {
+                Ok(doc) => {
+                    let diff =
+                        watches.record(&doc.url, only_main, &doc.xxh64, &doc.sha256, &doc.content);
+                    text_result(json!({ "diff": diff, "title": doc.meta.title }), false)
+                }
+                Err(e) => text_result(json!({ "error": e }), true),
+            }
+        }
+        "search_and_read" => {
+            let Some(base) = rustxng_url else {
+                return text_result(json!({ "error": "RUSTXNG_URL is not configured" }), true);
+            };
+            let Some(query) = args.get("query").and_then(Value::as_str) else {
+                return text_result(json!({ "error": "missing query" }), true);
+            };
+            let sq = SearchQuery {
+                query: query.to_string(),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 20) as usize,
+                lang: args.get("lang").and_then(Value::as_str).map(str::to_string),
+                categories: None,
+                time_range: None,
+                engines: None,
+                safesearch: None,
+                fetch_content: args
+                    .get("fetch_content")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                mode: ExtractMode::Markdown,
+                only_main: true,
+                chunks: false,
+                max_bytes: Some(128 * 1024),
+                concurrency: Some(6),
+                stream: false,
+            };
+            let mut hits = match query_rustxng(client.http(), base, &sq).await {
+                Ok(h) => h,
+                Err(e) => return text_result(json!({ "error": e.to_string() }), true),
+            };
+            if sq.fetch_content {
+                let sem = Arc::new(tokio::sync::Semaphore::new(6));
+                let mut futs = FuturesUnordered::new();
+                for (idx, hit) in hits.iter().enumerate() {
+                    let c = client.clone();
+                    let u = hit.url.clone();
+                    let sem_c = sem.clone();
+                    futs.push(async move {
+                        let Ok(_p) = sem_c.acquire_owned().await else {
+                            return (idx, Err("cancelled".to_string()));
+                        };
+                        (
+                            idx,
+                            fetch_one_doc(&c, &u, ExtractMode::Markdown, true, false, 128 * 1024)
+                                .await,
+                        )
+                    });
+                }
+                while let Some((idx, res)) = futs.next().await {
+                    match res {
+                        Ok(d) => {
+                            hits[idx].content = Some(d.content);
+                            hits[idx].meta = Some(d.meta);
+                        }
+                        Err(e) => hits[idx].fetch_error = Some(e),
+                    }
+                }
+            }
+            text_result(json!({ "hits": hits }), false)
+        }
+        other => Err((-32602, format!("unknown tool: {other}"))),
+    }
+}
+
+fn str_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn fetch_one_doc(
+    client: &FetchClient,
+    url: &str,
+    mode: ExtractMode,
+    only_main: bool,
+    chunks: bool,
+    max_bytes: usize,
+) -> Result<rc_engine::Document, String> {
+    let hdrs = FetchHeaders {
+        custom: HashMap::new(),
+        if_none_match: None,
+        if_modified_since: None,
+    };
+    let resp = client
+        .get(url, &hdrs, None, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    match resp.payload {
+        Payload::Html {
+            body,
+            x_robots,
+            link,
+            ..
+        } => parse_html_document(
+            &resp.url,
+            &body,
+            ParseOpts {
+                mode,
+                only_main,
+                max_bytes,
+                include_chunks: chunks,
+                x_robots_tag: x_robots.as_deref(),
+                link_header: link.as_deref(),
+            },
+        )
+        .map_err(|e| e.to_string()),
+        Payload::Text { body, content_type } => Ok(render_text_document(
+            &resp.url,
+            &content_type,
+            &body,
+            max_bytes,
+        )),
+        _ => Err("unsupported binary content type".into()),
+    }
+}

@@ -1,0 +1,25 @@
+//! Core engine for RustCrawl: original zero-DOM streaming web crawler and extractor.
+
+pub mod crawl;
+pub mod doc;
+pub mod error;
+pub mod net;
+pub mod robots;
+pub mod runs;
+pub mod search;
+pub mod sitemap;
+pub mod url_norm;
+pub mod watch;
+
+pub use crawl::{CrawlOpts, CrawlSummary, PageResult, run_crawl};
+pub use doc::{
+    Chunk, ChunkKind, Document, ExtractMode, Meta, ParseOpts, chunk_markdown, parse_html_document,
+    render_text_document,
+};
+pub use error::{Error, ErrorCode, Result};
+pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response};
+pub use robots::Robots;
+pub use runs::{RunEvent, RunKind, RunSnapshot, RunState, RunStore, WebhookTarget};
+pub use search::{SearchHit, SearchQuery, query_rustxng};
+pub use sitemap::{DiscoverOpts, DiscoverReport, DiscoveredUrl, discover_site};
+pub use watch::{DiffEntry, DiffStatus, WatchStore};

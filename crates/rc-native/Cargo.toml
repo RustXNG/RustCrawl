@@ -1,0 +1,12 @@
+[package]
+name = "rc-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-DOM C11 + x86_64 AVX2/FMA/POPCNT/BMI1 HTML-to-Markdown, metadata, and hashing engine"
+
+[features]
+default = ["native-kernels"]
+native-kernels = []

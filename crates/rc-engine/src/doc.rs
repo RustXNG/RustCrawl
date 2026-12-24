@@ -1,0 +1,634 @@
+//! Document model backed by `rc-native`'s zero-DOM C11+ASM engine plus non-HTML renderers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::error::{Error, Result};
+use crate::url_norm::resolve_href;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractMode {
+    /// Zero-DOM single-pass Markdown, metadata, links, and JSON-LD.
+    #[default]
+    Markdown,
+    /// Ultra-fast plain text strip without Markdown formatting.
+    Text,
+    /// Markdown plus raw HTML retained on the response.
+    Full,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Meta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub robots: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub feeds: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub alternates: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    #[serde(default)]
+    pub noindex: bool,
+    #[serde(default)]
+    pub nofollow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkKind {
+    Prose,
+    Code,
+    Table,
+    List,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chunk {
+    pub id: String,
+    pub index: usize,
+    pub headings: Vec<String>,
+    pub kind: ChunkKind,
+    pub text: String,
+    pub tokens_est: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Document {
+    pub url: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
+    pub meta: Meta,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub links: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub follow_links: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub json_ld: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub chunks: Vec<Chunk>,
+    pub xxh64: String,
+    pub simhash64: String,
+    pub sha256: String,
+    pub spa_hint: bool,
+    pub truncated: bool,
+    pub parse_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta_refresh: Option<String>,
+}
+
+fn opt(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParseOpts<'a> {
+    pub mode: ExtractMode,
+    pub only_main: bool,
+    pub max_bytes: usize,
+    pub include_chunks: bool,
+    pub x_robots_tag: Option<&'a str>,
+    pub link_header: Option<&'a str>,
+}
+
+impl Default for ParseOpts<'_> {
+    fn default() -> Self {
+        Self {
+            mode: ExtractMode::Markdown,
+            only_main: true,
+            max_bytes: 1024 * 1024,
+            include_chunks: false,
+            x_robots_tag: None,
+            link_header: None,
+        }
+    }
+}
+
+/// Parses HTML in a single linear pass using the C11 + AVX2 zero-DOM engine.
+pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result<Document> {
+    let ParseOpts {
+        mode,
+        only_main,
+        max_bytes,
+        include_chunks,
+        x_robots_tag,
+        link_header,
+    } = opts;
+    let t0 = std::time::Instant::now();
+    let cap = max_bytes.clamp(256, 8 * 1024 * 1024);
+    let digest = sha256_hex(html.as_bytes());
+
+    if mode == ExtractMode::Text {
+        let (text, truncated) = rc_native::strip_html_fast(html, cap);
+        let fp = rc_native::xxh64(text.as_bytes(), 0);
+        let sh = rc_native::simhash64(text.as_bytes());
+        return Ok(Document {
+            url: url.to_string(),
+            content: text,
+            raw: None,
+            meta: Meta::default(),
+            links: Vec::new(),
+            follow_links: Vec::new(),
+            json_ld: Vec::new(),
+            chunks: Vec::new(),
+            xxh64: format!("{fp:016x}"),
+            simhash64: format!("{sh:016x}"),
+            sha256: digest,
+            spa_hint: false,
+            truncated,
+            parse_us: t0.elapsed().as_micros() as u64,
+            meta_refresh: None,
+        });
+    }
+
+    let parsed = rc_native::parse_html_to_doc(html, only_main, cap)
+        .map_err(|msg| Error::ParseLimit(msg.to_string()))?;
+    let spa_hint = parsed.looks_like_spa();
+
+    let served = Url::parse(url).ok();
+    let base = if !parsed.base_href.is_empty() {
+        served
+            .as_ref()
+            .and_then(|u| u.join(parsed.base_href.trim()).ok())
+            .or_else(|| served.clone())
+    } else {
+        served.clone()
+    };
+
+    let mut seen_all = BTreeSet::new();
+    let mut seen_follow = BTreeSet::new();
+    let mut links = Vec::new();
+    let mut follow_links = Vec::new();
+    for (nf, raw_href) in parsed.links {
+        let resolved = base
+            .as_ref()
+            .and_then(|b| resolve_href(b, &raw_href))
+            .unwrap_or_default();
+        if resolved.is_empty() {
+            continue;
+        }
+        if links.len() < 2_000 && seen_all.insert(resolved.clone()) {
+            links.push(resolved.clone());
+        }
+        if !nf && follow_links.len() < 2_000 && seen_follow.insert(resolved.clone()) {
+            follow_links.push(resolved);
+        }
+    }
+
+    let mut noindex = parsed.noindex;
+    let mut nofollow = parsed.nofollow;
+    let mut robots_raw = parsed.robots;
+    if let Some(hdr) = x_robots_tag {
+        let lower = hdr.to_ascii_lowercase();
+        if lower.contains("noindex") || lower.contains("none") {
+            noindex = true;
+        }
+        if lower.contains("nofollow") || lower.contains("none") {
+            nofollow = true;
+        }
+        if robots_raw.is_empty() {
+            robots_raw = hdr.to_string();
+        }
+    }
+    if nofollow {
+        follow_links.clear();
+    }
+
+    let mut alternates = BTreeMap::new();
+    for (lang, href) in parsed.alternates {
+        if let Some(resolved) = base.as_ref().and_then(|b| resolve_href(b, &href)) {
+            alternates.entry(lang).or_insert(resolved);
+        }
+    }
+    let feeds = parsed
+        .feeds
+        .into_iter()
+        .filter_map(|f| base.as_ref().and_then(|b| resolve_href(b, &f)))
+        .take(16)
+        .collect();
+
+    let (next, prev) = link_header
+        .zip(served.as_ref())
+        .map(|(h, u)| parse_link_header(h, u))
+        .unwrap_or_default();
+
+    let json_ld: Vec<Value> = parsed
+        .json_ld
+        .into_iter()
+        .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .take(32)
+        .collect();
+
+    let canonical = opt(parsed.canonical)
+        .and_then(|c| base.as_ref().and_then(|b| resolve_href(b, &c)).or(Some(c)));
+    let image =
+        opt(parsed.image).and_then(|c| base.as_ref().and_then(|b| resolve_href(b, &c)).or(Some(c)));
+    let meta_refresh =
+        opt(parsed.meta_refresh).and_then(|c| base.as_ref().and_then(|b| resolve_href(b, &c)));
+
+    let content = parsed.markdown;
+    let fp = rc_native::xxh64(content.as_bytes(), 0);
+    let sh = rc_native::simhash64(content.as_bytes());
+    let chunks = if include_chunks {
+        chunk_markdown(&content, 512, 64)
+    } else {
+        Vec::new()
+    };
+
+    Ok(Document {
+        url: url.to_string(),
+        raw: (mode == ExtractMode::Full).then(|| html.to_string()),
+        meta: Meta {
+            title: opt(parsed.title),
+            description: opt(parsed.description),
+            canonical,
+            lang: opt(parsed.language),
+            author: opt(parsed.author),
+            published: opt(parsed.published),
+            modified: opt(parsed.modified),
+            image,
+            robots: opt(robots_raw),
+            feeds,
+            alternates,
+            next,
+            prev,
+            noindex,
+            nofollow,
+            ..Default::default()
+        },
+        links,
+        follow_links,
+        json_ld,
+        chunks,
+        xxh64: format!("{fp:016x}"),
+        simhash64: format!("{sh:016x}"),
+        sha256: digest,
+        spa_hint,
+        truncated: parsed.truncated,
+        parse_us: t0.elapsed().as_micros() as u64,
+        meta_refresh,
+        content,
+    })
+}
+
+fn parse_link_header(header: &str, base: &Url) -> (Option<String>, Option<String>) {
+    let mut next = None;
+    let mut prev = None;
+    for part in header.split(',') {
+        let Some((target, rest)) = part.split_once(';') else {
+            continue;
+        };
+        let target = target.trim().trim_start_matches('<').trim_end_matches('>');
+        let Some(url) = resolve_href(base, target) else {
+            continue;
+        };
+        let lower = rest.to_ascii_lowercase();
+        if lower.contains("rel=\"next\"") || lower.contains("rel=next") {
+            next = Some(url);
+        } else if lower.contains("rel=\"prev\"") || lower.contains("rel=prev") {
+            prev = Some(url);
+        }
+    }
+    (next, prev)
+}
+
+/// Renders JSON, quote-aware CSV/TSV, or XML payloads into Markdown.
+pub fn render_text_document(
+    url: &str,
+    content_type: &str,
+    body: &str,
+    max_bytes: usize,
+) -> Document {
+    let t0 = std::time::Instant::now();
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut md = if media == "application/json" || media.ends_with("+json") {
+        let pretty = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| body.to_string());
+        let fence = dynamic_fence(&pretty);
+        format!("{fence}json\n{pretty}\n{fence}")
+    } else if media == "text/csv" || media == "text/tab-separated-values" || media == "text/tsv" {
+        let delim = if media == "text/csv" { ',' } else { '\t' };
+        csv_to_markdown(body, delim)
+    } else if media == "application/xml" || media == "text/xml" || media.ends_with("+xml") {
+        let fence = dynamic_fence(body);
+        format!("{fence}xml\n{body}\n{fence}")
+    } else {
+        body.to_string()
+    };
+
+    let truncated = md.len() > max_bytes;
+    if truncated {
+        let mut end = max_bytes;
+        while !md.is_char_boundary(end) {
+            end -= 1;
+        }
+        md.truncate(end);
+    }
+    let fp = rc_native::xxh64(md.as_bytes(), 0);
+    let sh = rc_native::simhash64(md.as_bytes());
+    Document {
+        url: url.to_string(),
+        sha256: sha256_hex(body.as_bytes()),
+        xxh64: format!("{fp:016x}"),
+        simhash64: format!("{sh:016x}"),
+        meta: Meta {
+            content_type: Some(content_type.to_string()),
+            ..Default::default()
+        },
+        content: md,
+        truncated,
+        parse_us: t0.elapsed().as_micros() as u64,
+        ..Default::default()
+    }
+}
+
+fn dynamic_fence(text: &str) -> String {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(best.max(2) + 1)
+}
+
+fn parse_csv_row(line: &str, delim: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            cells.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur);
+    cells
+}
+
+fn csv_to_markdown(body: &str, delim: char) -> String {
+    let mut rows = body.lines().filter(|l| !l.trim().is_empty()).take(500);
+    let Some(header_line) = rows.next() else {
+        return String::new();
+    };
+    let headers: Vec<String> = parse_csv_row(header_line, delim)
+        .into_iter()
+        .map(|s| s.trim().replace('|', "\\|"))
+        .collect();
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push('|');
+    for h in &headers {
+        out.push_str(&format!(" {h} |"));
+    }
+    out.push('\n');
+    out.push('|');
+    for _ in &headers {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for line in rows {
+        let cells = parse_csv_row(line, delim);
+        out.push('|');
+        for i in 0..headers.len() {
+            let v = cells
+                .get(i)
+                .map(|s| s.trim())
+                .unwrap_or("")
+                .replace('|', "\\|");
+            out.push_str(&format!(" {v} |"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3)).max(usize::from(!text.trim().is_empty()))
+}
+
+pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usize) -> Vec<Chunk> {
+    let target = target_tokens.max(32);
+    let overlap = overlap_tokens.min(target / 2);
+    let mut heading_stack: Vec<(usize, String)> = Vec::new();
+    let mut blocks: Vec<(Vec<String>, ChunkKind, String, usize)> = Vec::new();
+    let mut lines = markdown.lines().peekable();
+
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let hashes = t.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && t.as_bytes()
+                .get(hashes)
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let title = t[hashes..].trim().to_string();
+            while heading_stack.last().is_some_and(|(l, _)| *l >= hashes) {
+                heading_stack.pop();
+            }
+            heading_stack.push((hashes, title));
+            let text = line.to_string();
+            blocks.push((
+                heading_stack.iter().map(|(_, s)| s.clone()).collect(),
+                ChunkKind::Prose,
+                text.clone(),
+                estimate_tokens(&text),
+            ));
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            let fence = &t[..3];
+            let mut text = String::from(line);
+            for next in lines.by_ref() {
+                text.push('\n');
+                text.push_str(next);
+                if next.trim_start().starts_with(fence) {
+                    break;
+                }
+            }
+            let tok = estimate_tokens(&text);
+            blocks.push((
+                heading_stack.iter().map(|(_, s)| s.clone()).collect(),
+                ChunkKind::Code,
+                text,
+                tok,
+            ));
+            continue;
+        }
+        let kind = if t.starts_with('|') {
+            ChunkKind::Table
+        } else if t.starts_with("- ") || t.starts_with("* ") {
+            ChunkKind::List
+        } else {
+            ChunkKind::Prose
+        };
+        let mut text = String::from(line);
+        while let Some(&next) = lines.peek() {
+            let nt = next.trim();
+            if nt.is_empty() || nt.starts_with("```") || nt.starts_with('#') {
+                break;
+            }
+            text.push('\n');
+            text.push_str(lines.next().unwrap());
+        }
+        let tok = estimate_tokens(&text);
+        blocks.push((
+            heading_stack.iter().map(|(_, s)| s.clone()).collect(),
+            kind,
+            text,
+            tok,
+        ));
+    }
+
+    let mut chunks = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let heading = &blocks[i].0;
+        let mut j = i;
+        let mut tokens = 0;
+        while j < blocks.len() {
+            if j > i && &blocks[j].0 != heading {
+                break;
+            }
+            if j > i && tokens + blocks[j].3 > target {
+                break;
+            }
+            tokens += blocks[j].3;
+            j += 1;
+        }
+        let mut kind = blocks[i].1;
+        for b in &blocks[i + 1..j] {
+            if b.1 != kind {
+                kind = ChunkKind::Mixed;
+                break;
+            }
+        }
+        let text = blocks[i..j]
+            .iter()
+            .map(|b| b.2.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let id = format!("c_{:016x}", rc_native::xxh64(text.as_bytes(), i as u64));
+        chunks.push(Chunk {
+            id,
+            index: chunks.len(),
+            headings: heading.clone(),
+            kind,
+            tokens_est: estimate_tokens(&text),
+            text,
+        });
+        if j >= blocks.len() {
+            break;
+        }
+        let mut next = j;
+        if overlap > 0 && &blocks[j].0 == heading {
+            let mut carried = 0;
+            while next > i + 1 {
+                let prev = next - 1;
+                if carried + blocks[prev].3 > overlap {
+                    break;
+                }
+                carried += blocks[prev].3;
+                next = prev;
+            }
+        }
+        i = next;
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_handles_quoted_commas_and_pipes() {
+        let csv = "name,note\n\"alpha, beta\",x|y\n\ngamma,\"he said \"\"hi\"\"\"\n";
+        let md = csv_to_markdown(csv, ',');
+        assert!(md.contains("| alpha, beta | x\\|y |"), "{md}");
+        assert!(md.contains("| gamma | he said \"hi\" |"), "{md}");
+    }
+}

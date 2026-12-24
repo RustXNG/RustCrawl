@@ -1,0 +1,701 @@
+//! Safe Rust bindings to the zero-DOM C11 + x86_64 AVX2/FMA/BMI1/POPCNT engine.
+//!
+//! All `unsafe` FFI code in RustCrawl lives exclusively in this crate.
+
+use std::sync::OnceLock;
+
+/// Output of the single-pass zero-DOM HTML→Markdown + metadata + links parser.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedHtml {
+    pub markdown: String,
+    pub title: String,
+    pub description: String,
+    pub canonical: String,
+    pub base_href: String,
+    pub language: String,
+    pub author: String,
+    pub published: String,
+    pub modified: String,
+    pub image: String,
+    pub robots: String,
+    pub meta_refresh: String,
+    pub links: Vec<(bool, String)>,
+    pub json_ld: Vec<String>,
+    pub feeds: Vec<String>,
+    pub alternates: Vec<(String, String)>,
+    pub tag_count: u64,
+    pub anchor_count: u64,
+    pub script_count: u64,
+    pub script_bytes: u64,
+    pub text_bytes: u64,
+    pub link_text_bytes: u64,
+    pub max_tag_attrs: u64,
+    pub has_spa_root: bool,
+    pub has_json_ld: bool,
+    pub has_main_tag: bool,
+    pub noindex: bool,
+    pub nofollow: bool,
+    pub truncated: bool,
+}
+
+impl ParsedHtml {
+    pub fn looks_like_spa(&self) -> bool {
+        let tiny_text = self.text_bytes < 400;
+        let script_heavy =
+            self.script_count >= 2 && self.script_bytes > self.text_bytes.saturating_mul(2);
+        (self.has_spa_root && tiny_text)
+            || (self.text_bytes < 160 && self.script_count >= 3 && script_heavy)
+    }
+
+    pub fn link_density(&self) -> f32 {
+        if self.text_bytes == 0 {
+            0.0
+        } else {
+            (self.link_text_bytes as f32 / self.text_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelCaps {
+    pub compiled_native: bool,
+    pub avx2_fma: bool,
+    pub popcnt: bool,
+    pub bmi1: bool,
+    pub bmi2: bool,
+}
+
+pub fn caps() -> KernelCaps {
+    static CAPS: OnceLock<KernelCaps> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        let (avx2_fma, popcnt, bmi1, bmi2) = (
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma"),
+            std::arch::is_x86_feature_detected!("popcnt"),
+            std::arch::is_x86_feature_detected!("bmi1"),
+            std::arch::is_x86_feature_detected!("bmi2"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let (avx2_fma, popcnt, bmi1, bmi2) = (false, false, false, false);
+        KernelCaps {
+            compiled_native: cfg!(rc_has_native_kernels),
+            avx2_fma,
+            popcnt,
+            bmi1,
+            bmi2,
+        }
+    })
+}
+
+#[inline]
+pub fn native_active() -> bool {
+    let c = caps();
+    c.compiled_native && c.avx2_fma && c.popcnt && c.bmi1 && c.bmi2
+}
+
+#[cfg(rc_has_native_kernels)]
+mod ffi {
+    #[repr(C)]
+    pub(crate) struct RcBuf {
+        pub data: *mut u8,
+        pub len: usize,
+        pub cap: usize,
+        pub limit: usize,
+        pub truncated: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct RcDoc {
+        pub markdown: RcBuf,
+        pub title: RcBuf,
+        pub description: RcBuf,
+        pub canonical: RcBuf,
+        pub base_href: RcBuf,
+        pub language: RcBuf,
+        pub author: RcBuf,
+        pub published: RcBuf,
+        pub modified: RcBuf,
+        pub image: RcBuf,
+        pub robots: RcBuf,
+        pub meta_refresh: RcBuf,
+        pub links: RcBuf,
+        pub json_ld: RcBuf,
+        pub feeds: RcBuf,
+        pub alternates: RcBuf,
+        pub tag_count: u64,
+        pub anchor_count: u64,
+        pub script_count: u64,
+        pub script_bytes: u64,
+        pub text_bytes: u64,
+        pub link_text_bytes: u64,
+        pub max_tag_attrs: u64,
+        pub has_spa_root: u8,
+        pub has_json_ld: u8,
+        pub has_main_tag: u8,
+        pub noindex: u8,
+        pub nofollow: u8,
+    }
+
+    impl Default for RcBuf {
+        fn default() -> Self {
+            Self {
+                data: std::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+                limit: 0,
+                truncated: 0,
+            }
+        }
+    }
+
+    pub(crate) struct DocGuard(pub RcDoc);
+
+    impl Drop for DocGuard {
+        fn drop(&mut self) {
+            // SAFETY: `rc_doc_free` handles NULL buffers safely and runs exactly once.
+            unsafe { rc_doc_free(&mut self.0) };
+        }
+    }
+
+    pub(crate) fn buf_to_string(b: &RcBuf) -> String {
+        if b.data.is_null() || b.len == 0 {
+            return String::new();
+        }
+        // SAFETY: `b.data` is valid for `b.len` initialized bytes until `DocGuard` drops.
+        let slice = unsafe { std::slice::from_raw_parts(b.data, b.len) };
+        String::from_utf8_lossy(slice).into_owned()
+    }
+
+    unsafe extern "C" {
+        pub(crate) fn rc_asm_find_byte(buf: *const u8, len: usize, needle: u8) -> usize;
+        pub(crate) fn rc_asm_find_html_delim(buf: *const u8, len: usize) -> usize;
+        pub(crate) fn rc_asm_find_text_break(buf: *const u8, len: usize) -> usize;
+        pub(crate) fn rc_asm_ascii_lower(src: *const u8, len: usize, dst: *mut u8);
+        pub(crate) fn rc_asm_popcnt_xor64(a: u64, b: u64) -> u32;
+        pub(crate) fn rc_asm_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
+        pub(crate) fn rc_asm_norm2_f32(a: *const f32, n: usize) -> f32;
+        pub(crate) fn rc_c_xxh64(buf: *const u8, len: usize, seed: u64) -> u64;
+        pub(crate) fn rc_c_simhash64(buf: *const u8, len: usize) -> u64;
+        pub(crate) fn rc_c_strip_html_fast(
+            src: *const u8,
+            src_len: usize,
+            dst: *mut u8,
+            dst_cap: usize,
+            out_len: *mut usize,
+        ) -> i32;
+        pub(crate) fn rc_doc_parse_html(
+            html: *const u8,
+            len: usize,
+            only_main: i32,
+            max_md_bytes: usize,
+            out: *mut RcDoc,
+        ) -> i32;
+        pub(crate) fn rc_doc_free(doc: *mut RcDoc);
+    }
+}
+
+/// Parses HTML into Markdown, metadata, links, JSON-LD, and SPA stats in a single O(N) pass.
+pub fn parse_html_to_doc(
+    html: &str,
+    only_main: bool,
+    max_md_bytes: usize,
+) -> Result<ParsedHtml, &'static str> {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        let mut guard = ffi::DocGuard(ffi::RcDoc::default());
+        // SAFETY: `html` is valid for `html.len()` bytes; `guard` frees all buffers on drop.
+        let rc = unsafe {
+            ffi::rc_doc_parse_html(
+                html.as_ptr(),
+                html.len(),
+                i32::from(only_main),
+                max_md_bytes,
+                &mut guard.0,
+            )
+        };
+        if rc != 0 {
+            return Err("HTML tag exceeds maximum attribute limit (256)");
+        }
+        let d = &guard.0;
+        let links_raw = ffi::buf_to_string(&d.links);
+        let links = links_raw
+            .lines()
+            .filter_map(|line| {
+                let (nf, href) = line.split_once('\t')?;
+                Some((nf == "1", href.to_string()))
+            })
+            .collect();
+        let json_ld_raw = ffi::buf_to_string(&d.json_ld);
+        let json_ld = json_ld_raw
+            .split('\x1e')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let feeds_raw = ffi::buf_to_string(&d.feeds);
+        let feeds = feeds_raw
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let alt_raw = ffi::buf_to_string(&d.alternates);
+        let alternates = alt_raw
+            .lines()
+            .filter_map(|line| {
+                let (lang, href) = line.split_once('\t')?;
+                Some((lang.to_string(), href.to_string()))
+            })
+            .collect();
+
+        return Ok(ParsedHtml {
+            markdown: ffi::buf_to_string(&d.markdown),
+            title: ffi::buf_to_string(&d.title),
+            description: ffi::buf_to_string(&d.description),
+            canonical: ffi::buf_to_string(&d.canonical),
+            base_href: ffi::buf_to_string(&d.base_href),
+            language: ffi::buf_to_string(&d.language),
+            author: ffi::buf_to_string(&d.author),
+            published: ffi::buf_to_string(&d.published),
+            modified: ffi::buf_to_string(&d.modified),
+            image: ffi::buf_to_string(&d.image),
+            robots: ffi::buf_to_string(&d.robots),
+            meta_refresh: ffi::buf_to_string(&d.meta_refresh),
+            links,
+            json_ld,
+            feeds,
+            alternates,
+            tag_count: d.tag_count,
+            anchor_count: d.anchor_count,
+            script_count: d.script_count,
+            script_bytes: d.script_bytes,
+            text_bytes: d.text_bytes,
+            link_text_bytes: d.link_text_bytes,
+            max_tag_attrs: d.max_tag_attrs,
+            has_spa_root: d.has_spa_root != 0,
+            has_json_ld: d.has_json_ld != 0,
+            has_main_tag: d.has_main_tag != 0,
+            noindex: d.noindex != 0,
+            nofollow: d.nofollow != 0,
+            truncated: d.markdown.truncated != 0,
+        });
+    }
+    let _ = only_main;
+    let (markdown, truncated) = scalar_strip_html(html, max_md_bytes);
+    Ok(ParsedHtml {
+        markdown,
+        truncated,
+        ..Default::default()
+    })
+}
+
+/// Strips HTML to normalized plain text without constructing a Markdown tree.
+pub fn strip_html_fast(html: &str, max_bytes: usize) -> (String, bool) {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        let cap = max_bytes.min(html.len().saturating_add(16));
+        let mut dst = vec![0u8; cap];
+        let mut out_len = 0usize;
+        // SAFETY: `dst` holds `cap` writable bytes and `out_len` is valid.
+        let rc = unsafe {
+            ffi::rc_c_strip_html_fast(
+                html.as_ptr(),
+                html.len(),
+                dst.as_mut_ptr(),
+                cap,
+                &mut out_len,
+            )
+        };
+        dst.truncate(out_len.min(cap));
+        let text = String::from_utf8(dst)
+            .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+        return (text, rc != 0);
+    }
+    scalar_strip_html(html, max_bytes)
+}
+
+#[inline]
+pub fn find_byte(buf: &[u8], needle: u8) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_asm_find_byte(buf.as_ptr(), buf.len(), needle) };
+    }
+    buf.iter().position(|&b| b == needle).unwrap_or(buf.len())
+}
+
+#[inline]
+pub fn find_html_delim(buf: &[u8]) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_asm_find_html_delim(buf.as_ptr(), buf.len()) };
+    }
+    buf.iter()
+        .position(|&b| matches!(b, b'<' | b'>' | b'&' | 0))
+        .unwrap_or(buf.len())
+}
+
+#[inline]
+pub fn find_text_break(buf: &[u8]) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_asm_find_text_break(buf.as_ptr(), buf.len()) };
+    }
+    buf.iter()
+        .position(|&b| matches!(b, b'<' | b'&' | 0))
+        .unwrap_or(buf.len())
+}
+
+#[inline]
+pub fn ascii_lower_in_place(buf: &mut [u8]) {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        let len = buf.len();
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: byte-independent loop supports in-place operation.
+        unsafe { ffi::rc_asm_ascii_lower(ptr, len, ptr) };
+        return;
+    }
+    for b in buf {
+        if b.is_ascii_uppercase() {
+            *b |= 0x20;
+        }
+    }
+}
+
+#[inline]
+pub fn hamming64(a: u64, b: u64) -> u32 {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: popcnt is checked by `native_active`.
+        return unsafe { ffi::rc_asm_popcnt_xor64(a, b) };
+    }
+    (a ^ b).count_ones()
+}
+
+#[inline]
+pub fn xxh64(buf: &[u8], seed: u64) -> u64 {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_c_xxh64(buf.as_ptr(), buf.len(), seed) };
+    }
+    scalar_xxh64(buf, seed)
+}
+
+#[inline]
+pub fn simhash64(buf: &[u8]) -> u64 {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_c_simhash64(buf.as_ptr(), buf.len()) };
+    }
+    scalar_xxh64(buf, 0x51A7_A540)
+}
+
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: both pointers are valid for `n` floats.
+        return unsafe { ffi::rc_asm_dot_f32(a.as_ptr(), b.as_ptr(), n) };
+    }
+    a[..n].iter().zip(&b[..n]).map(|(x, y)| x * y).sum()
+}
+
+#[inline]
+pub fn norm2_f32(a: &[f32]) -> f32 {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: pointer is valid for `a.len()` floats.
+        return unsafe { ffi::rc_asm_norm2_f32(a.as_ptr(), a.len()) };
+    }
+    a.iter().map(|x| x * x).sum()
+}
+
+/// Scalar baselines exposed for `rustcrawl bench`.
+pub mod scalar {
+    use super::*;
+
+    pub fn find_byte(buf: &[u8], needle: u8) -> usize {
+        buf.iter().position(|&b| b == needle).unwrap_or(buf.len())
+    }
+    pub fn find_text_break(buf: &[u8]) -> usize {
+        buf.iter()
+            .position(|&b| matches!(b, b'<' | b'&' | 0))
+            .unwrap_or(buf.len())
+    }
+    pub fn ascii_lower(src: &[u8], dst: &mut [u8]) {
+        for (o, &b) in dst.iter_mut().zip(src.iter()) {
+            *o = if b.is_ascii_uppercase() { b | 0x20 } else { b };
+        }
+    }
+    pub fn xxh64(buf: &[u8], seed: u64) -> u64 {
+        scalar_xxh64(buf, seed)
+    }
+    pub fn strip_html(html: &str, max_bytes: usize) -> (String, bool) {
+        scalar_strip_html(html, max_bytes)
+    }
+    pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+}
+
+fn scalar_xxh64(buf: &[u8], seed: u64) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+    let round = |acc: u64, inp: u64| {
+        acc.wrapping_add(inp.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    };
+    let read64 = |i: usize| u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+    let read32 = |i: usize| u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+    let len = buf.len();
+    let mut i = 0;
+    let mut h = if len >= 32 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+        while i + 32 <= len {
+            v1 = round(v1, read64(i));
+            v2 = round(v2, read64(i + 8));
+            v3 = round(v3, read64(i + 16));
+            v4 = round(v4, read64(i + 24));
+            i += 32;
+        }
+        let mut h = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        for v in [v1, v2, v3, v4] {
+            h ^= round(0, v);
+            h = h.wrapping_mul(P1).wrapping_add(P4);
+        }
+        h
+    } else {
+        seed.wrapping_add(P5)
+    };
+    h = h.wrapping_add(len as u64);
+    while i + 8 <= len {
+        h ^= round(0, read64(i));
+        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        i += 8;
+    }
+    if i + 4 <= len {
+        h ^= (read32(i) as u64).wrapping_mul(P1);
+        h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        i += 4;
+    }
+    while i < len {
+        h ^= (buf[i] as u64).wrapping_mul(P5);
+        h = h.rotate_left(11).wrapping_mul(P1);
+        i += 1;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^= h >> 32;
+    h
+}
+
+fn scalar_strip_html(html: &str, max_bytes: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut truncated = false;
+    let mut prev_ws = true;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !prev_ws {
+                    if out.len() >= max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            }
+            _ if in_tag => {}
+            c if c.is_ascii_whitespace() => {
+                if !prev_ws && !out.is_empty() {
+                    if out.len() >= max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            }
+            c => {
+                if out.len() + c.len_utf8() > max_bytes {
+                    truncated = true;
+                    break;
+                }
+                out.push(c);
+                prev_ws = false;
+            }
+        }
+    }
+    (out.trim_end().to_string(), truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_dom_c11_engine_extracts_markdown_meta_links_jsonld_tables_and_code() {
+        let html = r#"<!DOCTYPE html><html lang="ja">
+<head>
+  <title>RustCrawl Engine &amp; Bench</title>
+  <meta name="description" content="Zero-DOM C11+ASM engine">
+  <meta name="author" content="team">
+  <link rel="canonical" href="https://example.com/post">
+  <link rel="alternate" hreflang="en" href="https://example.com/en/post">
+  <link rel="alternate" type="application/rss+xml" href="https://example.com/rss.xml">
+  <script type="application/ld+json">{"@type":"Article","name":"ZeroDOM"}</script>
+  <style>body{color:red}</style>
+</head>
+<body>
+  <nav><a href="/nav">Menu</a></nav>
+  <main>
+    <h1>見出し &mdash; Title</h1>
+    <p>Hello <strong>world</strong> and <em>日本語</em> with <code>`inline`</code>.</p>
+    <p>Visit <a href="/docs" rel="nofollow">docs</a> and <img src="/pic.png" alt="a [pic]">.</p>
+    <ul>
+      <li>One<ul><li>Sub</li></ul></li>
+      <li>Two</li>
+    </ul>
+    <ol start="3">
+      <li>Three</li>
+      <li>Four</li>
+    </ol>
+    <pre><code class="language-python">def hi():
+    return "ok"</code></pre>
+    <table>
+      <tr><th>Col A</th><th>Col B</th></tr>
+      <tr><td>1 | 2</td><td>val</td></tr>
+    </table>
+    <blockquote>Quote line</blockquote>
+  </main>
+  <footer>Bye</footer>
+</body></html>"#;
+
+        let doc = parse_html_to_doc(html, true, 1024 * 1024).unwrap();
+        assert_eq!(doc.title, "RustCrawl Engine & Bench");
+        assert_eq!(doc.description, "Zero-DOM C11+ASM engine");
+        assert_eq!(doc.language, "ja");
+        assert_eq!(doc.author, "team");
+        assert_eq!(doc.canonical, "https://example.com/post");
+        assert_eq!(
+            doc.alternates,
+            vec![("en".into(), "https://example.com/en/post".into())]
+        );
+        assert_eq!(doc.feeds, vec!["https://example.com/rss.xml".to_string()]);
+        assert_eq!(doc.json_ld.len(), 1);
+        assert!(doc.json_ld[0].contains("ZeroDOM"));
+        assert!(doc.has_main_tag);
+        assert!(doc.links.iter().any(|(nf, u)| *nf && u == "/docs"));
+        assert!(doc.links.iter().any(|(nf, u)| !*nf && u == "/nav"));
+
+        let md = &doc.markdown;
+        assert!(md.contains("# 見出し — Title"), "md:\n{md}");
+        assert!(md.contains("**world**"), "md:\n{md}");
+        assert!(md.contains("*日本語*"), "md:\n{md}");
+        assert!(md.contains("`` `inline` ``"), "md:\n{md}");
+        assert!(md.contains("[docs](/docs)"), "md:\n{md}");
+        assert!(md.contains("![a \\[pic\\]](/pic.png)"), "md:\n{md}");
+        assert!(md.contains("  - Sub"), "nested list indent missing:\n{md}");
+        assert!(md.contains("3. Three"), "ol start missing:\n{md}");
+        assert!(md.contains("4. Four"), "ol counter missing:\n{md}");
+        assert!(
+            md.contains("```python\ndef hi():\n    return \"ok\"\n```"),
+            "code block broken:\n{md}"
+        );
+        assert!(
+            md.contains("| Col A | Col B |\n| --- | --- |\n| 1 \\| 2 | val |"),
+            "table broken:\n{md}"
+        );
+        assert!(md.contains("> Quote line"), "blockquote missing:\n{md}");
+        assert!(!md.contains("Menu"), "nav should be excluded");
+        assert!(!md.contains("Bye"), "footer should be excluded");
+        assert!(!md.contains("color:red"), "style leaked");
+    }
+
+    #[test]
+    fn rejects_attribute_dos_and_truncates_utf8_cleanly() {
+        let mut hostile = String::from("<div");
+        for i in 0..300 {
+            hostile.push_str(&format!(" a{i}=\"{i}\""));
+        }
+        hostile.push_str(">x</div>");
+        assert!(parse_html_to_doc(&hostile, true, 1024).is_err());
+
+        let ja = "<p>日本語テスト文字列が長く続きます。</p>";
+        for cap in 1..24 {
+            let doc = parse_html_to_doc(ja, true, cap).unwrap();
+            assert!(doc.markdown.len() <= cap);
+            assert!(std::str::from_utf8(doc.markdown.as_bytes()).is_ok());
+        }
+
+        // Exact-cap whitespace flush cases (ASan regression for rc_c_strip_html_fast).
+        for sample in ["abcde\nx", "abcde x", "abcde<p>\nx"] {
+            let (text, trunc) = strip_html_fast(sample, 5);
+            assert_eq!(text, "abcde");
+            assert!(trunc);
+        }
+
+        // Truncated multibyte <pre> buffer must not inject partial UTF-8.
+        let long_pre = format!("<pre>{}</pre>", "あいうえお".repeat(20_000));
+        let doc = parse_html_to_doc(&long_pre, true, 512 * 1024).unwrap();
+        assert!(
+            !doc.markdown.contains('\u{FFFD}'),
+            "invalid UTF-8 leaked from <pre>"
+        );
+    }
+
+    #[test]
+    fn xxh64_matches_vector_and_simhash_handles_ja() {
+        assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
+        for len in 0usize..=128 {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(17) ^ 0x33) as u8)
+                .collect();
+            assert_eq!(xxh64(&data, 42), scalar_xxh64(&data, 42));
+        }
+        let a = simhash64("RustとC言語とアセンブリで高速クローラを作る。".as_bytes());
+        let b = simhash64("RustとC言語とアセンブリで高速クローラを構築。".as_bytes());
+        let c = simhash64("今日の大阪の天気は雨で風が強くなります。".as_bytes());
+        assert!(hamming64(a, b) < hamming64(a, c));
+    }
+
+    #[test]
+    fn asm_kernels_match_scalar() {
+        let buf = b"hello world <tag> &amp; more text 012345678901234567890123456789";
+        assert_eq!(find_byte(buf, b'<'), scalar::find_byte(buf, b'<'));
+        assert_eq!(find_text_break(buf), scalar::find_text_break(buf));
+        let mut lower = "ABC_XYZ_日本語_1234567890_ABCDEFGHIJKLMNOP"
+            .as_bytes()
+            .to_vec();
+        let want = lower.to_ascii_lowercase();
+        ascii_lower_in_place(&mut lower);
+        assert_eq!(lower, want);
+        let x: Vec<f32> = (0..97).map(|i| (i as f32 * 0.1).sin()).collect();
+        let y: Vec<f32> = (0..97).map(|i| (i as f32 * 0.2).cos()).collect();
+        assert!((dot_f32(&x, &y) - scalar::dot_f32(&x, &y)).abs() < 1e-4);
+        assert!((norm2_f32(&x) - scalar::dot_f32(&x, &x)).abs() < 1e-4);
+    }
+}

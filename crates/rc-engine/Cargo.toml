@@ -1,0 +1,30 @@
+[package]
+name = "rc-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Original Rust crawling, SSRF-safe fetching, discovery, diffing, and streaming run engine for RustCrawl"
+
+[dependencies]
+chrono.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+quick-xml.workspace = true
+rc-native.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true

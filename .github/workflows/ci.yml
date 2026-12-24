@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Test
+        run: cargo test --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Release build
+        run: cargo build --release
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: ASan + UBSan check for native C11 and AVX2 ASM kernels
+        run: |
+          cat > /tmp/rc_san.c <<'EOF'
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include "crates/rc-native/native/c/md_engine.h"
+
+          int main(void) {
+              const char *cases[] = {"abcde\nx", "abcde x", "abcde<p>\nx"};
+              for (int i = 0; i < 3; ++i) {
+                  size_t n = strlen(cases[i]);
+                  uint8_t *dst = malloc(5);
+                  size_t out = 0;
+                  int tr = rc_c_strip_html_fast((const uint8_t *)cases[i], n, dst, 5, &out);
+                  assert(out == 5 && tr == 1);
+                  free(dst);
+              }
+              const char *sample = "<html><body><main><h1>Hi</h1><p>Test</p></main></body></html>";
+              RcDoc doc;
+              assert(rc_doc_parse_html((const uint8_t *)sample, strlen(sample), 1, 4096, &doc) == 0);
+              rc_doc_free(&doc);
+              printf("sanitizers ok\n");
+              return 0;
+          }
+          EOF
+          clang -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -mavx2 -mfma -mbmi -mbmi2 -mpopcnt -std=c11 -Wall -Wextra -Werror \
+            /tmp/rc_san.c crates/rc-native/native/c/md_engine.c crates/rc-native/native/asm/scan_avx2.S \
+            -o /tmp/rc_san
+          /tmp/rc_san

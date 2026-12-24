@@ -1,0 +1,341 @@
+mod api;
+mod bench;
+mod mcp;
+mod state;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
+use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
+use rc_engine::sitemap::{DiscoverOpts, discover_site};
+use rc_engine::{FetchClient, FetchConfig, FetchHeaders, Payload, WatchStore};
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use crate::state::AppState;
+
+fn usage() {
+    eprintln!(
+        "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
+\n\
+USAGE:\n\
+  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
+  rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
+  rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page]\n\
+  rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text]\n\
+  rustcrawl discover <url> [--limit N] [--filter KEYWORD]\n\
+  rustcrawl watch <url> [--watch-file FILE]\n\
+  rustcrawl bench\n\
+\n\
+ENV:\n\
+  RUSTCRAWL_TOKEN   Optional Bearer token for HTTP endpoints\n\
+  RUSTXNG_URL       Optional RustXNG base URL for /search and search_and_read\n\
+  RUSTXNG_TOKEN     Optional Bearer token sent to RUSTXNG_URL\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        usage();
+        return;
+    };
+    if cmd != "mcp" {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+    }
+    match cmd {
+        "serve" => cmd_serve(&args[1..]).await,
+        "mcp" => cmd_mcp(&args[1..]).await,
+        "fetch" => cmd_fetch(&args[1..]).await,
+        "crawl" => cmd_crawl(&args[1..]).await,
+        "discover" => cmd_discover(&args[1..]).await,
+        "watch" => cmd_watch(&args[1..]).await,
+        "bench" => bench::run(),
+        "-h" | "--help" | "help" => usage(),
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            usage();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            return it.next().cloned();
+        }
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+async fn cmd_mcp(args: &[String]) {
+    let watch_file = flag(args, "--watch-file").map(PathBuf::from);
+    let rustxng_url = flag(args, "--rustxng-url").or_else(|| std::env::var("RUSTXNG_URL").ok());
+    let client = FetchClient::new(FetchConfig {
+        respect_robots: !args.iter().any(|a| a == "--no-robots"),
+        ..Default::default()
+    })
+    .expect("HTTP client init failed");
+    if let Err(e) = mcp::run_stdio(client, WatchStore::new(watch_file), rustxng_url).await {
+        eprintln!("mcp error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn cmd_serve(args: &[String]) {
+    let bind: SocketAddr = flag(args, "--bind")
+        .unwrap_or_else(|| "127.0.0.1:8080".into())
+        .parse()
+        .expect("invalid --bind address");
+    let watch_file = flag(args, "--watch-file").map(PathBuf::from);
+    let rustxng_url = flag(args, "--rustxng-url").or_else(|| std::env::var("RUSTXNG_URL").ok());
+    let token = std::env::var("RUSTCRAWL_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let client = FetchClient::new(FetchConfig {
+        respect_robots: !args.iter().any(|a| a == "--no-robots"),
+        ..Default::default()
+    })
+    .expect("HTTP client init failed");
+
+    let state = AppState::new(client, WatchStore::new(watch_file), token, rustxng_url);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .expect("bind failed");
+    tracing::info!(
+        "rustcrawl {} listening on http://{bind} (native_active={})",
+        env!("CARGO_PKG_VERSION"),
+        rc_native::native_active()
+    );
+    axum::serve(listener, api::router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .expect("server error");
+}
+
+async fn cmd_fetch(args: &[String]) {
+    let Some(url) = args.first() else {
+        eprintln!("missing <url>");
+        std::process::exit(2);
+    };
+    let mode = match flag(args, "--mode").as_deref() {
+        Some("text") => ExtractMode::Text,
+        Some("full") => ExtractMode::Full,
+        _ => ExtractMode::Markdown,
+    };
+    let only_main = !args.iter().any(|a| a == "--full-page");
+    let chunks = args.iter().any(|a| a == "--chunks");
+    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let resp = match client.get(url, &FetchHeaders::default(), None, None).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let doc = match resp.payload {
+        Payload::Html {
+            body,
+            x_robots,
+            link,
+            ..
+        } => parse_html_document(
+            &resp.url,
+            &body,
+            ParseOpts {
+                mode,
+                only_main,
+                max_bytes: 2 * 1024 * 1024,
+                include_chunks: chunks,
+                x_robots_tag: x_robots.as_deref(),
+                link_header: link.as_deref(),
+            },
+        )
+        .expect("parse failed"),
+        Payload::Text { body, content_type } => {
+            render_text_document(&resp.url, &content_type, &body, 2 * 1024 * 1024)
+        }
+        _ => {
+            eprintln!("unsupported binary response");
+            std::process::exit(1);
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+}
+
+async fn cmd_crawl(args: &[String]) {
+    let Some(url) = args.first() else {
+        eprintln!("missing <url>");
+        std::process::exit(2);
+    };
+    let mode = match flag(args, "--mode").as_deref() {
+        Some("text") => ExtractMode::Text,
+        _ => ExtractMode::Markdown,
+    };
+    let opts = CrawlOpts {
+        pages: flag(args, "--pages")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20),
+        depth: flag(args, "--depth")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2),
+        concurrency: flag(args, "--concurrency")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8),
+        mode,
+        ..Default::default()
+    };
+    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let (tx, mut rx) = mpsc::channel::<PageResult>(64);
+    let seed = url.clone();
+    let handle = tokio::spawn(async move {
+        run_crawl(&client, &seed, &opts, Arc::new(AtomicBool::new(false)), tx).await
+    });
+    while let Some(item) = rx.recv().await {
+        println!("{}", serde_json::to_string(&item).unwrap());
+    }
+    match handle.await.unwrap() {
+        Ok(summary) => eprintln!("{}", serde_json::to_string(&summary).unwrap()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn cmd_discover(args: &[String]) {
+    let Some(url) = args.first() else {
+        eprintln!("missing <url>");
+        std::process::exit(2);
+    };
+    let opts = DiscoverOpts {
+        limit: flag(args, "--limit")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500),
+        filter: flag(args, "--filter"),
+        ..Default::default()
+    };
+    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    match discover_site(&client, url, &opts).await {
+        Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn cmd_watch(args: &[String]) {
+    let Some(url) = args.first() else {
+        eprintln!("missing <url>");
+        std::process::exit(2);
+    };
+    let store = WatchStore::new(flag(args, "--watch-file").map(PathBuf::from));
+    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let resp = match client.get(url, &FetchHeaders::default(), None, None).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Payload::Html { body, .. } = resp.payload {
+        let doc = parse_html_document(
+            &resp.url,
+            &body,
+            ParseOpts {
+                max_bytes: 2 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .expect("parse failed");
+        let diff = store.record(&doc.url, true, &doc.xxh64, &doc.sha256, &doc.content);
+        println!("{}", serde_json::to_string_pretty(&diff).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn api_health_auth_and_batch_streaming_work() {
+        let client = FetchClient::new(FetchConfig::default()).unwrap();
+        let state = AppState::new(client, WatchStore::default(), Some("tok".into()), None);
+        let app = api::router(state.clone());
+
+        let h = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+        let hj: serde_json::Value =
+            serde_json::from_slice(&h.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(hj["engine"], "zero-dom-c11-avx2");
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fetch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"http://127.0.0.1/"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Batch of 12 URLs (all blocked by SSRF) completes cleanly without deadlocking.
+        let urls: Vec<String> = (0..12).map(|i| format!("http://127.0.0.1/{i}")).collect();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/batch")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer tok")
+                    .body(Body::from(
+                        serde_json::json!({ "urls": urls, "stream": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/x-ndjson"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(text.lines().count(), 12);
+    }
+}

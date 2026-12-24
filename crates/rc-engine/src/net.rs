@@ -1,0 +1,586 @@
+//! SSRF-safe DNS-pinned HTTP/2 fetcher with LRU robots.txt cache and charset decoding.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use url::Url;
+
+use crate::error::{Error, Result};
+use crate::robots::Robots;
+use crate::url_norm::path_and_query;
+
+pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
+pub const HARD_MAX_BODY: usize = 32 * 1024 * 1024;
+pub const MAX_REDIRECTS: usize = 5;
+const ROBOTS_CAP: usize = 500 * 1024;
+const ROBOTS_TTL: Duration = Duration::from_secs(3600);
+const MAX_ROBOTS_HOSTS: usize = 512;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone)]
+pub struct FetchConfig {
+    pub user_agent: String,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub respect_robots: bool,
+    pub allow_private_for_tests: bool,
+    pub accept_language: String,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            user_agent: format!("rustcrawl/{}", env!("CARGO_PKG_VERSION")),
+            timeout: Duration::from_secs(12),
+            max_body_bytes: DEFAULT_MAX_BODY,
+            respect_robots: true,
+            allow_private_for_tests: false,
+            accept_language: "en-US,en;q=0.9,ja;q=0.8".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchHeaders {
+    pub custom: HashMap<String, String>,
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Payload {
+    Html {
+        body: String,
+        content_type: String,
+        x_robots: Option<String>,
+        link: Option<String>,
+    },
+    Text {
+        body: String,
+        content_type: String,
+    },
+    Binary {
+        bytes: Vec<u8>,
+        content_type: String,
+    },
+    NotModified,
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub url: String,
+    pub status: u16,
+    pub redirects: u16,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub elapsed_ms: u64,
+    pub payload: Payload,
+}
+
+/// Checks whether `ip` is globally routable.
+pub fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
+fn is_global_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113))
+}
+
+fn is_global_v6(v6: Ipv6Addr) -> bool {
+    if let Some(m) = v6.to_ipv4_mapped() {
+        return is_global_v4(m);
+    }
+    let s = v6.segments();
+    // Deprecated IPv4-compatible addresses `::a.b.c.d`.
+    if s[..6].iter().all(|&x| x == 0) && (s[6] | s[7]) != 0 {
+        return is_global_v4(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        ));
+    }
+    // NAT64 `64:ff9b::/96`.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+        return is_global_v4(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        ));
+    }
+    // 6to4 `2002::/16`.
+    if s[0] == 0x2002 {
+        return is_global_v4(Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        ));
+    }
+    !(v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x2001 && s[1] == 0x0000)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0))
+}
+
+pub fn validate_public_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw.trim()).map_err(|_| Error::InvalidInput("invalid URL".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::InvalidInput(
+            "only http and https URLs are supported".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::InvalidInput(
+            "URL credentials are not allowed".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidInput("missing URL host".into()))?;
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(Error::BlockedAddress(host.to_string()));
+    }
+    let bare = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>()
+        && !is_global(ip)
+    {
+        return Err(Error::BlockedAddress(ip.to_string()));
+    }
+    Ok(url)
+}
+
+struct GlobalResolver;
+
+impl Resolve for GlobalResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let global: Vec<SocketAddr> = addrs.filter(|a| is_global(a.ip())).collect();
+            if global.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked non-public address for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(global.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+struct RobotsLru {
+    map: HashMap<String, (Instant, Robots)>,
+    order: VecDeque<String>,
+}
+
+impl RobotsLru {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, origin: &str) -> Option<Robots> {
+        let (ts, r) = self.map.get(origin)?;
+        (ts.elapsed() < ROBOTS_TTL).then(|| r.clone())
+    }
+
+    fn put(&mut self, origin: String, robots: Robots) {
+        if let Some(pos) = self.order.iter().position(|k| k == &origin) {
+            self.order.remove(pos);
+        } else if self.map.len() >= MAX_ROBOTS_HOSTS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+        self.order.push_back(origin.clone());
+        self.map.insert(origin, (Instant::now(), robots));
+    }
+}
+
+#[derive(Clone)]
+pub struct FetchClient {
+    client: reqwest::Client,
+    cfg: Arc<FetchConfig>,
+    robots: Arc<Mutex<RobotsLru>>,
+}
+
+impl FetchClient {
+    pub fn new(mut cfg: FetchConfig) -> Result<Self> {
+        cfg.max_body_bytes = cfg.max_body_bytes.clamp(1024, HARD_MAX_BODY);
+        let mut b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(cfg.timeout)
+            .connect_timeout(Duration::from_secs(5))
+            .user_agent(&cfg.user_agent)
+            .pool_max_idle_per_host(12);
+        if !cfg.allow_private_for_tests {
+            b = b.dns_resolver(Arc::new(GlobalResolver));
+        }
+        let client = b
+            .build()
+            .map_err(|e| Error::Network(format!("HTTP client init failed: {e}")))?;
+        Ok(Self {
+            client,
+            cfg: Arc::new(cfg),
+            robots: Arc::new(Mutex::new(RobotsLru::new())),
+        })
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub fn config(&self) -> &FetchConfig {
+        &self.cfg
+    }
+
+    pub async fn get(
+        &self,
+        raw_url: &str,
+        headers: &FetchHeaders,
+        respect_robots: Option<bool>,
+        timeout: Option<Duration>,
+    ) -> Result<Response> {
+        let started = Instant::now();
+        let mut current = self.check_url(raw_url)?;
+        let check_robots = respect_robots.unwrap_or(self.cfg.respect_robots);
+        let req_timeout = timeout.unwrap_or(self.cfg.timeout);
+        let mut hops = 0u16;
+        let mut retried = false;
+
+        loop {
+            if check_robots {
+                let robots = self.robots_for(&current).await;
+                if !robots.is_allowed(&path_and_query(&current)) {
+                    return Err(Error::RobotsDenied(current.to_string()));
+                }
+            }
+            let mut req = self
+                .client
+                .get(current.clone())
+                .timeout(req_timeout)
+                .header(header::ACCEPT_LANGUAGE, &self.cfg.accept_language)
+                .header(
+                    header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.5",
+                );
+
+            // Apply caller-supplied headers and validators strictly on hop 0.
+            if hops == 0 {
+                for (k, v) in headers.custom.iter().take(24) {
+                    if let (Ok(name), Ok(val)) = (
+                        header::HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) && !matches!(
+                        name,
+                        header::HOST | header::CONNECTION | header::CONTENT_LENGTH
+                    ) {
+                        req = req.header(name, val);
+                    }
+                }
+                if let Some(inm) = &headers.if_none_match {
+                    req = req.header(header::IF_NONE_MATCH, inm);
+                }
+                if let Some(ims) = &headers.if_modified_since {
+                    req = req.header(header::IF_MODIFIED_SINCE, ims);
+                }
+            }
+
+            let resp = req.send().await.map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("blocked non-public address") {
+                    Error::BlockedAddress(current.host_str().unwrap_or_default().to_string())
+                } else if e.is_timeout() {
+                    Error::Timeout(req_timeout.as_millis() as u64)
+                } else {
+                    Error::Network(msg)
+                }
+            })?;
+            let status = resp.status();
+            let hdrs = resp.headers().clone();
+
+            if status.is_redirection() {
+                if hops as usize >= MAX_REDIRECTS {
+                    return Err(Error::RedirectLimit(format!(
+                        "exceeded {MAX_REDIRECTS} hops"
+                    )));
+                }
+                let loc = hdrs
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| Error::RedirectLimit("missing Location".into()))?;
+                let next = current
+                    .join(loc)
+                    .map_err(|_| Error::RedirectLimit("invalid Location".into()))?;
+                current = self.check_url(next.as_str())?;
+                hops += 1;
+                continue;
+            }
+
+            if (status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                && !retried
+                && let Some(wait) = retry_after(&hdrs)
+                && wait <= MAX_RETRY_AFTER
+            {
+                retried = true;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+
+            let etag = hdr_val(&hdrs, header::ETAG);
+            let last_modified = hdr_val(&hdrs, header::LAST_MODIFIED);
+
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                if headers.if_none_match.is_none() && headers.if_modified_since.is_none() {
+                    return Err(Error::UpstreamStatus {
+                        status: 304,
+                        retry_after: None,
+                    });
+                }
+                return Ok(Response {
+                    url: current.to_string(),
+                    status: 304,
+                    redirects: hops,
+                    etag,
+                    last_modified,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    payload: Payload::NotModified,
+                });
+            }
+
+            if !status.is_success() {
+                return Err(Error::UpstreamStatus {
+                    status: status.as_u16(),
+                    retry_after: retry_after(&hdrs).map(|d| d.as_secs()),
+                });
+            }
+
+            let content_type = hdr_val(&hdrs, header::CONTENT_TYPE)
+                .unwrap_or_else(|| "text/html; charset=utf-8".into());
+            let x_robots = hdrs
+                .get("x-robots-tag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let link = hdrs
+                .get(header::LINK)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let bytes = read_capped(resp, self.cfg.max_body_bytes).await?;
+            let media = content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let payload = if media.contains("html") || media.is_empty() {
+                Payload::Html {
+                    body: decode_body(&bytes, &content_type),
+                    content_type,
+                    x_robots,
+                    link,
+                }
+            } else if media.starts_with("text/") || media.contains("json") || media.contains("xml")
+            {
+                Payload::Text {
+                    body: decode_body(&bytes, &content_type),
+                    content_type,
+                }
+            } else {
+                Payload::Binary {
+                    bytes,
+                    content_type,
+                }
+            };
+
+            return Ok(Response {
+                url: current.to_string(),
+                status: status.as_u16(),
+                redirects: hops,
+                etag,
+                last_modified,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                payload,
+            });
+        }
+    }
+
+    pub async fn robots_for(&self, url: &Url) -> Robots {
+        let origin = url.origin().ascii_serialization();
+        if let Some(hit) = self.robots.lock().expect("robots poisoned").get(&origin) {
+            return hit;
+        }
+        let robots_url = format!("{origin}/robots.txt");
+        let parsed = match self.fetch_robots(&robots_url).await {
+            Ok(Some(text)) => Robots::parse(&text, "rustcrawl"),
+            _ => Robots::default(),
+        };
+        self.robots
+            .lock()
+            .expect("robots poisoned")
+            .put(origin, parsed.clone());
+        parsed
+    }
+
+    async fn fetch_robots(&self, raw: &str) -> Result<Option<String>> {
+        let u = self.check_url(raw)?;
+        let resp = self
+            .client
+            .get(u)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| Error::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let bytes = read_capped(resp, ROBOTS_CAP).await?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn check_url(&self, raw: &str) -> Result<Url> {
+        if self.cfg.allow_private_for_tests {
+            Url::parse(raw.trim()).map_err(|_| Error::InvalidInput("invalid URL".into()))
+        } else {
+            validate_public_url(raw)
+        }
+    }
+}
+
+fn hdr_val(hdrs: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    hdrs.get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn retry_after(hdrs: &HeaderMap) -> Option<Duration> {
+    hdrs.get(header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+async fn read_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(Error::BodyLimit(format!("body exceeds {max_bytes} bytes")));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Error::BodyLimit(e.to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::BodyLimit(format!("body exceeds {max_bytes} bytes")));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
+    let label = content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| v.trim().trim_matches(['"', '\'']))
+    });
+    let enc = label
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .or_else(|| sniff_charset(bytes))
+        .unwrap_or(encoding_rs::UTF_8);
+    enc.decode(bytes).0.into_owned()
+}
+
+fn sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let mut head = bytes[..bytes.len().min(1024)].to_vec();
+    rc_native::ascii_lower_in_place(&mut head);
+    let pos = head.windows(7).position(|w| w == b"charset")?;
+    let mut rest = &head[pos + 7..];
+    while let Some(&b) = rest.first() {
+        if b.is_ascii_whitespace() {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    let rest = rest.strip_prefix(b"=")?;
+    let label: Vec<u8> = rest
+        .iter()
+        .copied()
+        .skip_while(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        .collect();
+    encoding_rs::Encoding::for_label(&label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_reserved_addresses() {
+        for bad in [
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://10.1.2.3/",
+            "http://192.168.0.1/",
+            "http://169.254.169.254/",
+            "http://[::1]/",
+            "http://[::127.0.0.1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[2002:c0a8:0001::]/",
+            "ftp://example.com/",
+        ] {
+            assert!(
+                validate_public_url(bad).is_err(),
+                "expected block for {bad}"
+            );
+        }
+        assert!(validate_public_url("https://93.184.216.34/").is_ok());
+    }
+}
