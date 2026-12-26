@@ -166,13 +166,17 @@ mod ffi {
         }
     }
 
-    pub(crate) fn buf_to_string(b: &RcBuf) -> String {
+    pub(crate) fn buf_as_str<'a>(b: &'a RcBuf) -> std::borrow::Cow<'a, str> {
         if b.data.is_null() || b.len == 0 {
-            return String::new();
+            return std::borrow::Cow::Borrowed("");
         }
         // SAFETY: `b.data` is valid for `b.len` initialized bytes until `DocGuard` drops.
         let slice = unsafe { std::slice::from_raw_parts(b.data, b.len) };
-        String::from_utf8_lossy(slice).into_owned()
+        String::from_utf8_lossy(slice)
+    }
+
+    pub(crate) fn buf_to_string(b: &RcBuf) -> String {
+        buf_as_str(b).into_owned()
     }
 
     unsafe extern "C" {
@@ -227,7 +231,7 @@ pub fn parse_html_to_doc(
             return Err("HTML tag exceeds maximum attribute limit (256)");
         }
         let d = &guard.0;
-        let links_raw = ffi::buf_to_string(&d.links);
+        let links_raw = ffi::buf_as_str(&d.links);
         let links = links_raw
             .lines()
             .filter_map(|line| {
@@ -235,20 +239,20 @@ pub fn parse_html_to_doc(
                 Some((nf == "1", href.to_string()))
             })
             .collect();
-        let json_ld_raw = ffi::buf_to_string(&d.json_ld);
+        let json_ld_raw = ffi::buf_as_str(&d.json_ld);
         let json_ld = json_ld_raw
             .split('\x1e')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let feeds_raw = ffi::buf_to_string(&d.feeds);
+        let feeds_raw = ffi::buf_as_str(&d.feeds);
         let feeds = feeds_raw
             .lines()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let alt_raw = ffi::buf_to_string(&d.alternates);
+        let alt_raw = ffi::buf_as_str(&d.alternates);
         let alternates = alt_raw
             .lines()
             .filter_map(|line| {
@@ -493,6 +497,9 @@ pub mod scalar {
     }
     pub fn xxh64(buf: &[u8], seed: u64) -> u64 {
         scalar_xxh64(buf, seed)
+    }
+    pub fn simhash64(buf: &[u8]) -> u64 {
+        scalar_simhash64(buf)
     }
     pub fn strip_html(html: &str, max_bytes: usize) -> (String, bool) {
         scalar_strip_html(html, max_bytes)
@@ -1102,16 +1109,34 @@ mod tests {
     #[test]
     fn xxh64_matches_vector_and_simhash_handles_ja() {
         assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
-        for len in 0usize..=128 {
-            let data: Vec<u8> = (0..len)
-                .map(|i| (i.wrapping_mul(17) ^ 0x33) as u8)
-                .collect();
-            assert_eq!(xxh64(&data, 42), scalar_xxh64(&data, 42));
+        for seed in [0u64, 1, 42, 0x51A7_A540, 0xDEAD_BEEF_CAFE_BABE] {
+            for len in 0usize..=4096 {
+                let data: Vec<u8> = (0..len)
+                    .map(|i| (i.wrapping_mul(17) ^ 0x33 ^ (seed as usize)) as u8)
+                    .collect();
+                assert_eq!(
+                    xxh64(&data, seed),
+                    scalar_xxh64(&data, seed),
+                    "len={len} seed={seed:#x}"
+                );
+            }
         }
         let a = simhash64("RustとC言語とアセンブリで高速クローラを作る。".as_bytes());
         let b = simhash64("RustとC言語とアセンブリで高速クローラを構築。".as_bytes());
         let c = simhash64("今日の大阪の天気は雨で風が強くなります。".as_bytes());
         assert!(hamming64(a, b) < hamming64(a, c));
+    }
+
+    #[test]
+    fn simhash64_matches_scalar_across_ascii_cjk_and_mixed() {
+        let ascii = "Single pass zero DOM parser with AVX2 ASM and C11 kernels ".repeat(64);
+        let cjk = "日本語の文章に対するシムハッシュ計算の高速化と完全一致の検証。".repeat(48);
+        let mixed =
+            "RustCrawl 2026: C11+AVX2 高速クローラ https://example.com/a?x=1&y=2! ".repeat(48);
+        for doc in ["", "a", "ab", &ascii, &cjk, &mixed] {
+            let b = doc.as_bytes();
+            assert_eq!(simhash64(b), scalar_simhash64(b), "len={}", b.len());
+        }
     }
 
     #[test]
@@ -1136,9 +1161,18 @@ mod tests {
         let targets = *b" \n\t\r\x0c|";
         for len in 0usize..=128 {
             let clean = vec![b'a'; len];
+            assert_eq!(find_byte(&clean, b'<'), len, "find_byte clean len={len}");
             assert_eq!(find_prose_special(&clean), len, "clean len={len}");
             assert_eq!(find_html_delim(&clean), len, "delim clean len={len}");
             assert_eq!(find_text_break(&clean), len, "break clean len={len}");
+            for pos in [0, 1, 15, 16, 31, 32, 33, 63, 64, 65, len.saturating_sub(1)] {
+                if pos >= len {
+                    continue;
+                }
+                let mut fb = vec![b'a'; len];
+                fb[pos] = b'<';
+                assert_eq!(find_byte(&fb, b'<'), pos, "find_byte len={len} pos={pos}");
+            }
 
             let mut upper = vec![b'A'; len];
             for (idx, b) in upper.iter_mut().enumerate() {

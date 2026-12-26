@@ -182,3 +182,107 @@ float rc_asm_norm2_f32(const float *a, size_t n) {
     }
     return sum;
 }
+
+static inline uint64_t xxh_read_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t xxh_read_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t xxh_rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static const uint64_t XXH_P1 = 0x9E3779B185EBCA87ULL;
+static const uint64_t XXH_P2 = 0xC2B2AE3D27D4EB4FULL;
+static const uint64_t XXH_P3 = 0x165667B19E3779F9ULL;
+static const uint64_t XXH_P4 = 0x85EBCA77C2B2AE63ULL;
+static const uint64_t XXH_P5 = 0x27D4EB2F165667C5ULL;
+
+static inline uint64_t xxh_round(uint64_t acc, uint64_t input) {
+    acc += input * XXH_P2;
+    acc = xxh_rotl64(acc, 31);
+    acc *= XXH_P1;
+    return acc;
+}
+
+static inline uint64_t xxh_merge(uint64_t acc, uint64_t val) {
+    acc ^= xxh_round(0, val);
+    return acc * XXH_P1 + XXH_P4;
+}
+
+uint64_t rc_asm_xxh64(const uint8_t *buf, size_t len, uint64_t seed) {
+    size_t i = 0;
+    uint64_t h;
+    if (len >= 32) {
+        uint64_t v1 = seed + XXH_P1 + XXH_P2;
+        uint64_t v2 = seed + XXH_P2;
+        uint64_t v3 = seed;
+        uint64_t v4 = seed - XXH_P1;
+        while (i + 32 <= len) {
+            v1 = xxh_round(v1, xxh_read_le64(buf + i));
+            v2 = xxh_round(v2, xxh_read_le64(buf + i + 8));
+            v3 = xxh_round(v3, xxh_read_le64(buf + i + 16));
+            v4 = xxh_round(v4, xxh_read_le64(buf + i + 24));
+            i += 32;
+        }
+        h = xxh_rotl64(v1, 1) + xxh_rotl64(v2, 7) + xxh_rotl64(v3, 12) + xxh_rotl64(v4, 18);
+        h = xxh_merge(h, v1);
+        h = xxh_merge(h, v2);
+        h = xxh_merge(h, v3);
+        h = xxh_merge(h, v4);
+    } else {
+        h = seed + XXH_P5;
+    }
+    h += (uint64_t)len;
+    while (i + 8 <= len) {
+        h ^= xxh_round(0, xxh_read_le64(buf + i));
+        h = xxh_rotl64(h, 27) * XXH_P1 + XXH_P4;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        h ^= (uint64_t)xxh_read_le32(buf + i) * XXH_P1;
+        h = xxh_rotl64(h, 23) * XXH_P2 + XXH_P3;
+        i += 4;
+    }
+    while (i < len) {
+        h ^= (uint64_t)buf[i] * XXH_P5;
+        h = xxh_rotl64(h, 11) * XXH_P1;
+        i++;
+    }
+    h ^= h >> 33;
+    h *= XXH_P2;
+    h ^= h >> 29;
+    h *= XXH_P3;
+    h ^= h >> 32;
+    return h;
+}
+
+void rc_asm_simhash_acc64(int32_t acc[64], uint64_t h) {
+#ifdef __aarch64__
+    static const uint32_t k_masks[4] = {1u, 2u, 4u, 8u};
+    uint32x4_t mask4 = vld1q_u32(k_masks);
+    int32x4_t one = vdupq_n_s32(1);
+    int32x4_t neg_one = vdupq_n_s32(-1);
+    uint32_t lo = (uint32_t)h;
+    uint32_t hi = (uint32_t)(h >> 32);
+    for (int k = 0; k < 8; ++k, lo >>= 4, hi >>= 4) {
+        int32x4_t d_lo = vbslq_s32(vtstq_u32(vdupq_n_u32(lo), mask4), one, neg_one);
+        int32x4_t d_hi = vbslq_s32(vtstq_u32(vdupq_n_u32(hi), mask4), one, neg_one);
+        int32x4_t a_lo = vld1q_s32(acc + k * 4);
+        int32x4_t a_hi = vld1q_s32(acc + 32 + k * 4);
+        vst1q_s32(acc + k * 4, vaddq_s32(a_lo, d_lo));
+        vst1q_s32(acc + 32 + k * 4, vaddq_s32(a_hi, d_hi));
+    }
+#else
+    for (int b = 0; b < 64; ++b) {
+        acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
+    }
+#endif
+}
