@@ -1,6 +1,9 @@
 #ifndef RC_MD_ENGINE_H
 #define RC_MD_ENGINE_H
 
+/* Requirement: the x86_64 build uses AVX2, FMA, BMI1, BMI2 and POPCNT (md_engine.c
+ * is compiled with them too), so callers must detect these before any call. */
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -41,7 +44,14 @@ typedef struct RcDoc {
     uint8_t has_main_tag;
     uint8_t noindex;
     uint8_t nofollow;
+    uint8_t capture_truncated; /* a <pre>, inline code or link text capture was cut */
 } RcDoc;
+
+/* The Rust bindings mirror this layout; update both together. */
+_Static_assert(sizeof(RcBuf) == 40, "RcBuf size differs from the Rust binding");
+_Static_assert(_Alignof(RcBuf) == 8, "RcBuf alignment differs from the Rust binding");
+_Static_assert(sizeof(RcDoc) == 704, "RcDoc size differs from the Rust binding");
+_Static_assert(_Alignof(RcDoc) == 8, "RcDoc alignment differs from the Rust binding");
 
 /* Scan kernels: scan_avx2.S on x86_64, scan_portable.c on aarch64 */
 size_t rc_asm_find_byte(const uint8_t *buf, size_t len, uint8_t needle);

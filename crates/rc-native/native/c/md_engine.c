@@ -184,25 +184,6 @@ static void buf_trim_ascii_ws_end(RcBuf *b) {
     }
 }
 
-static void md_ensure_nl(RcBuf *md, int count) {
-    if (md->len == 0) {
-        return;
-    }
-    while (md->len > 0 && md->data[md->len - 1] == ' ') {
-        md->len--;
-    }
-    int trailing = 0;
-    size_t i = md->len;
-    while (i > 0 && trailing < count && md->data[i - 1] == '\n') {
-        trailing++;
-        i--;
-    }
-    while (trailing < count) {
-        buf_push_byte(md, '\n');
-        trailing++;
-    }
-}
-
 static void push_decoded_attr(RcBuf *dst, const uint8_t *val, size_t len);
 
 static void buf_set_once_decoded(RcBuf *dst, const uint8_t *src, size_t len) {
@@ -376,6 +357,29 @@ static size_t encode_utf8(uint32_t cp, uint8_t out[4]) {
     return 3;
 }
 
+/* HTML5 maps numeric C1 references through Windows-1252. */
+static const uint16_t CP1252_C1[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+};
+
+static const struct {
+    const char *name;
+    uint16_t cp;
+} NAMED_ENTITIES[] = {
+    {"amp", '&'},       {"lt", '<'},        {"gt", '>'},        {"quot", '"'},
+    {"apos", '\''},     {"nbsp", ' '},      {"mdash", 0x2014},  {"ndash", 0x2013},
+    {"hellip", 0x2026}, {"copy", 0x00A9},   {"reg", 0x00AE},    {"trade", 0x2122},
+    {"laquo", 0x00AB},  {"raquo", 0x00BB},  {"lsquo", 0x2018},  {"rsquo", 0x2019},
+    {"ldquo", 0x201C},  {"rdquo", 0x201D},  {"times", 0x00D7},  {"divide", 0x00F7},
+    {"plusmn", 0x00B1}, {"euro", 0x20AC},   {"pound", 0x00A3},  {"yen", 0x00A5},
+    {"cent", 0x00A2},   {"bull", 0x2022},   {"middot", 0x00B7}, {"larr", 0x2190},
+    {"uarr", 0x2191},   {"rarr", 0x2192},   {"darr", 0x2193},   {"deg", 0x00B0},
+    {"sect", 0x00A7},   {"para", 0x00B6},
+};
+
 static size_t decode_entity(const uint8_t *src, size_t len, uint8_t out[4], size_t *out_len) {
     size_t max_scan = len < 16 ? len : 16;
     size_t semi = 0;
@@ -396,53 +400,34 @@ static size_t decode_entity(const uint8_t *src, size_t len, uint8_t out[4], size
     const uint8_t *e = src + 1;
     size_t elen = semi - 1;
     if (elen >= 2 && e[0] == '#') {
+        bool hex = e[1] == 'x' || e[1] == 'X';
+        uint32_t base = hex ? 16 : 10;
         uint32_t cp = 0;
         bool ok = false;
-        if (e[1] == 'x' || e[1] == 'X') {
-            for (size_t j = 2; j < elen; ++j) {
-                uint8_t c = e[j];
-                uint32_t d;
-                if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
-                else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
-                else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
-                else { ok = false; break; }
-                cp = (cp << 4) | d;
-                if (cp > 0x10FFFF) cp = 0xFFFD;
-                ok = true;
-            }
-        } else {
-            for (size_t j = 1; j < elen; ++j) {
-                uint8_t c = e[j];
-                if (c < '0' || c > '9') { ok = false; break; }
-                cp = cp * 10 + (uint32_t)(c - '0');
-                if (cp > 0x10FFFF) cp = 0xFFFD;
-                ok = true;
-            }
+        for (size_t j = hex ? 2 : 1; j < elen; ++j) {
+            uint8_t c = to_lower(e[j]);
+            uint32_t d;
+            if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+            else if (hex && c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+            else { ok = false; break; }
+            /* Saturate above the Unicode range so later digits cannot wrap back into it. */
+            if (cp <= 0x10FFFF) cp = cp * base + d;
+            ok = true;
         }
         if (ok) {
             if (cp == 0) cp = 0xFFFD;
+            if (cp >= 0x80 && cp <= 0x9F) cp = CP1252_C1[cp - 0x80];
             *out_len = encode_utf8(cp, out);
             return semi + 1;
         }
     }
-    if (elen == 3 && memcmp(e, "amp", 3) == 0) { out[0] = '&'; *out_len = 1; return semi + 1; }
-    if (elen == 2 && memcmp(e, "lt", 2) == 0) { out[0] = '<'; *out_len = 1; return semi + 1; }
-    if (elen == 2 && memcmp(e, "gt", 2) == 0) { out[0] = '>'; *out_len = 1; return semi + 1; }
-    if (elen == 4 && memcmp(e, "quot", 4) == 0) { out[0] = '"'; *out_len = 1; return semi + 1; }
-    if (elen == 4 && memcmp(e, "apos", 4) == 0) { out[0] = '\''; *out_len = 1; return semi + 1; }
-    if (elen == 4 && memcmp(e, "nbsp", 4) == 0) { out[0] = ' '; *out_len = 1; return semi + 1; }
-    if (elen == 5 && memcmp(e, "mdash", 5) == 0) { *out_len = encode_utf8(0x2014, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "ndash", 5) == 0) { *out_len = encode_utf8(0x2013, out); return semi + 1; }
-    if (elen == 6 && memcmp(e, "hellip", 6) == 0) { *out_len = encode_utf8(0x2026, out); return semi + 1; }
-    if (elen == 4 && memcmp(e, "copy", 4) == 0) { *out_len = encode_utf8(0x00A9, out); return semi + 1; }
-    if (elen == 3 && memcmp(e, "reg", 3) == 0) { *out_len = encode_utf8(0x00AE, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "trade", 5) == 0) { *out_len = encode_utf8(0x2122, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "laquo", 5) == 0) { *out_len = encode_utf8(0x00AB, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "raquo", 5) == 0) { *out_len = encode_utf8(0x00BB, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "lsquo", 5) == 0) { *out_len = encode_utf8(0x2018, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "rsquo", 5) == 0) { *out_len = encode_utf8(0x2019, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "ldquo", 5) == 0) { *out_len = encode_utf8(0x201C, out); return semi + 1; }
-    if (elen == 5 && memcmp(e, "rdquo", 5) == 0) { *out_len = encode_utf8(0x201D, out); return semi + 1; }
+    for (size_t k = 0; k < sizeof(NAMED_ENTITIES) / sizeof(NAMED_ENTITIES[0]); ++k) {
+        const char *name = NAMED_ENTITIES[k].name;
+        if (strlen(name) == elen && memcmp(e, name, elen) == 0) {
+            *out_len = encode_utf8(NAMED_ENTITIES[k].cp, out);
+            return semi + 1;
+        }
+    }
     out[0] = '&';
     *out_len = 1;
     return 1;
@@ -568,45 +553,56 @@ static const AttrView *find_attr(const TagAttrs *attrs, const char *name, size_t
     return NULL;
 }
 
-static void extract_code_lang(const TagAttrs *attrs, char out[32]) {
+static bool set_code_lang(const uint8_t *lang, size_t llen, char out[32]) {
+    if (llen == 0 || llen >= 31) return false;
+    for (size_t k = 0; k < llen; ++k) {
+        uint8_t c = to_lower(lang[k]);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '+')) {
+            return false;
+        }
+    }
+    for (size_t k = 0; k < llen; ++k) out[k] = (char)to_lower(lang[k]);
+    out[llen] = '\0';
+    return true;
+}
+
+static bool lang_from_class(const TagAttrs *attrs, const char *prefix, char out[32]) {
     const AttrView *cls = find_attr(attrs, "class", 5);
-    if (!cls || cls->vlen == 0) return;
+    if (!cls) return false;
+    size_t plen = strlen(prefix);
     size_t i = 0;
     while (i < cls->vlen) {
         while (i < cls->vlen && is_ws(cls->val[i])) i++;
         size_t s = i;
         while (i < cls->vlen && !is_ws(cls->val[i])) i++;
         size_t tlen = i - s;
-        const uint8_t *tok = cls->val + s;
-        const uint8_t *lang = NULL;
-        size_t llen = 0;
-        if (tlen > 9 && eq_ci(tok, 9, "language-", 9)) {
-            lang = tok + 9;
-            llen = tlen - 9;
-        } else if (tlen > 5 && eq_ci(tok, 5, "lang-", 5)) {
-            lang = tok + 5;
-            llen = tlen - 5;
-        }
-        if (lang && llen > 0 && llen < 31) {
-            bool ok = true;
-            for (size_t k = 0; k < llen; ++k) {
-                uint8_t c = lang[k];
-                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+')) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                for (size_t k = 0; k < llen; ++k) out[k] = (char)to_lower(lang[k]);
-                out[llen] = '\0';
-                return;
-            }
+        if (tlen > plen && eq_ci(cls->val + s, plen, prefix, plen) &&
+            set_code_lang(cls->val + s + plen, tlen - plen, out)) {
+            return true;
         }
     }
+    return false;
+}
+
+/* `lang` names a code language only on <pre>; elsewhere it is a natural language. */
+static void extract_code_lang(const TagAttrs *attrs, bool is_pre, char out[32]) {
+    if (lang_from_class(attrs, "language-", out) || lang_from_class(attrs, "lang-", out) ||
+        lang_from_class(attrs, "highlight-source-", out)) {
+        return;
+    }
+    const AttrView *data = find_attr(attrs, "data-lang", 9);
+    if (data && set_code_lang(data->val, data->vlen, out)) return;
+    const AttrView *lang = is_pre ? find_attr(attrs, "lang", 4) : NULL;
+    if (lang) set_code_lang(lang->val, lang->vlen, out);
 }
 
 /* --- Element Stack & Parser State --- */
+
+#define RC_MAX_PREFIX 128
+#define RC_MAX_HREF_BYTES 4096
+#define RC_MAX_URL_BYTES (64 * 1024)
+#define RC_MAX_DATA_URI_BYTES 256
 
 typedef enum FrameKind {
     FR_OTHER = 0,
@@ -615,6 +611,7 @@ typedef enum FrameKind {
     FR_TITLE,
     FR_HEADING,
     FR_BLOCK,
+    FR_P,
     FR_PRE,
     FR_CODE,
     FR_STRONG,
@@ -628,45 +625,83 @@ typedef enum FrameKind {
     FR_TABLE,
     FR_TR,
     FR_CELL,
+    FR_DL,
     FR_DT,
     FR_DD
 } FrameKind;
 
+#define FR_BIT(kind) (1u << (kind))
+
 typedef struct Frame {
     uint8_t kind;
-    uint8_t extra; /* heading level, or nofollow flag for anchor, or ordered counter low */
-    uint32_t counter;
+    uint8_t extra;      /* non-zero: this block supplied the code language hint */
+    uint8_t opened;     /* emphasis marker has been written */
+    uint32_t counter;   /* next ordered-list number */
+    size_t prefix_len;  /* line prefix length to restore on close */
+    RcBuf *target;      /* buffer owning the emphasis marker, NULL if none */
+    const uint8_t *name;
+    size_t nlen;
 } Frame;
 
 typedef struct ParserState {
     RcDoc *doc;
-    int only_main;
     Frame stack[RC_MAX_DEPTH];
     size_t sp;
+    uint16_t open_kinds[FR_DD + 1]; /* frames on the stack, per kind */
+    uint32_t open_mask;             /* FR_BIT of every kind with a non-zero count */
+    const uint8_t *tag_name;
+    size_t tag_nlen;
+    /* A chrome element that did not fit on the stack, tracked by name. */
+    const uint8_t *overflow_name;
+    size_t overflow_nlen;
+    size_t overflow_depth;
+    uint16_t pending_marks[RC_MAX_DEPTH];
+    size_t pending_mark_count;
     uint32_t skip_chrome_depth;
     uint32_t article_depth;
     uint32_t title_depth;
     uint32_t pre_depth;
     uint32_t code_depth;
     uint32_t anchor_depth;
-    uint32_t quote_depth;
     uint32_t list_depth;
     uint32_t table_depth;
     uint32_t cell_depth;
+    uint32_t strong_depth;
+    uint32_t em_depth;
+    uint32_t del_depth;
     uint32_t table_rows;
     uint32_t row_cols;
     uint32_t header_cols;
     bool pending_space;
-    bool in_strong;
-    bool in_em;
-    bool in_del;
+    bool anchor_lead_space;
+    bool anchor_has_block;
+    bool li_fresh; /* a list marker was written and no content follows it yet */
+    int pending_nl;
+    size_t blank_prefix_len;
+    char prefix[RC_MAX_PREFIX];
+    size_t prefix_len;
     char pre_lang[32];
+    char hint_lang[32];
     RcBuf pre_buf;
     RcBuf code_buf;
     RcBuf anchor_href;
     RcBuf anchor_text;
-    uint8_t anchor_nofollow;
+    RcBuf raw;
+    RcBuf url;
 } ParserState;
+
+static inline bool skipping(const ParserState *st) {
+    return st->skip_chrome_depth > 0 || st->overflow_depth > 0;
+}
+
+/* Table cells and link text must stay on one line. */
+static inline bool inline_only(const ParserState *st) {
+    return st->cell_depth > 0 || st->anchor_depth > 0;
+}
+
+static inline bool at_line_start(const RcBuf *b) {
+    return b->len == 0 || b->data[b->len - 1] == '\n';
+}
 
 static inline RcBuf *active_text_buf(ParserState *st) {
     if (st->title_depth > 0) return &st->doc->title;
@@ -676,37 +711,142 @@ static inline RcBuf *active_text_buf(ParserState *st) {
     return &st->doc->markdown;
 }
 
+/* --- Markdown Writer: newlines stay pending until content follows --- */
+
+static void md_ensure_nl(ParserState *st, int count) {
+    if (skipping(st)) return;
+    if (inline_only(st)) {
+        st->pending_space = true;
+        if (st->anchor_depth > 0) st->anchor_has_block = true;
+        return;
+    }
+    st->pending_space = false;
+    if (st->doc->markdown.len == 0 || st->li_fresh) return;
+    if (st->pending_nl == 0 || st->prefix_len < st->blank_prefix_len) {
+        st->blank_prefix_len = st->prefix_len;
+    }
+    if (count > st->pending_nl) st->pending_nl = count;
+}
+
+static void md_push_prefix(ParserState *st, size_t len, bool trim) {
+    while (trim && len > 0 && st->prefix[len - 1] == ' ') len--;
+    buf_push_bytes(&st->doc->markdown, (const uint8_t *)st->prefix, len);
+}
+
+static void md_flush_nl(ParserState *st) {
+    RcBuf *md = &st->doc->markdown;
+    if (st->pending_nl == 0) return;
+    while (md->len > 0 && md->data[md->len - 1] == ' ') md->len--;
+    int have = 0;
+    while (have < st->pending_nl && (size_t)have < md->len && md->data[md->len - 1 - have] == '\n') {
+        have++;
+    }
+    size_t blank = st->blank_prefix_len < st->prefix_len ? st->blank_prefix_len : st->prefix_len;
+    for (; have < st->pending_nl; ++have) {
+        if (have > 0) md_push_prefix(st, blank, true);
+        buf_push_byte(md, '\n');
+    }
+    st->pending_nl = 0;
+}
+
+/* Writes bytes to the Markdown output, prefixing every new line. */
+static void md_write(ParserState *st, const uint8_t *src, size_t len) {
+    RcBuf *md = &st->doc->markdown;
+    md_flush_nl(st);
+    size_t i = 0;
+    while (i < len && !md->truncated) {
+        size_t end = i;
+        while (end < len && src[end] != '\n') end++;
+        if (at_line_start(md)) md_push_prefix(st, st->prefix_len, end == i);
+        if (end < len) end++;
+        buf_push_bytes(md, src + i, end - i);
+        i = end;
+    }
+}
+
+static void md_str(ParserState *st, const char *s) {
+    md_write(st, (const uint8_t *)s, strlen(s));
+}
+
+static const char *mark_for(uint8_t kind) {
+    return kind == FR_EM ? "*" : kind == FR_DEL ? "~~" : "**";
+}
+
+/* Emits separators and deferred emphasis openers ahead of visible content. */
+static void begin_content(ParserState *st, RcBuf *dst) {
+    bool is_md = dst == &st->doc->markdown;
+    if (is_md) {
+        md_flush_nl(st);
+        if (at_line_start(dst)) md_push_prefix(st, st->prefix_len, false);
+        st->li_fresh = false;
+    }
+    if (st->pending_space) {
+        if (dst->len > 0 && dst->data[dst->len - 1] != '\n' && dst->data[dst->len - 1] != ' ') {
+            buf_push_byte(dst, ' ');
+        } else if (dst == &st->anchor_text && dst->len == 0) {
+            st->anchor_lead_space = true;
+        }
+        st->pending_space = false;
+    }
+    size_t first = st->pending_mark_count;
+    while (first > 0 && st->stack[st->pending_marks[first - 1]].target == dst) first--;
+    for (size_t k = first; k < st->pending_mark_count; ++k) {
+        Frame *f = &st->stack[st->pending_marks[k]];
+        buf_push_str(dst, mark_for(f->kind));
+        f->opened = 1;
+    }
+    st->pending_mark_count = first;
+}
+
 static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, size_t len) {
     if (st->pre_depth > 0 || st->code_depth > 0) {
         buf_push_bytes(dst, src, len);
         return;
     }
+    bool started = false;
     for (size_t i = 0; i < len && !dst->truncated; ++i) {
         uint8_t c = src[i];
         if (is_ws(c)) {
             st->pending_space = true;
             continue;
         }
-        if (st->pending_space) {
-            if (dst->len > 0 && dst->data[dst->len - 1] != '\n' && dst->data[dst->len - 1] != ' ') {
-                buf_push_byte(dst, ' ');
-            }
-            st->pending_space = false;
+        if (!started || st->pending_space) {
+            begin_content(st, dst);
+            started = true;
         }
-        if (st->cell_depth > 0 && c == '|') {
-            buf_push_str(dst, "\\|");
-        } else {
-            buf_push_byte(dst, c);
+        if ((st->cell_depth > 0 && c == '|' && dst != &st->doc->title) ||
+            (dst == &st->anchor_text && (c == '[' || c == ']' || c == '\\'))) {
+            buf_push_byte(dst, '\\');
         }
+        buf_push_byte(dst, c);
     }
 }
 
 static void emit_text(ParserState *st, const uint8_t *src, size_t len) {
-    if (st->skip_chrome_depth > 0 && st->title_depth == 0) {
+    if (skipping(st) && st->title_depth == 0) {
         return;
     }
+    emit_prose_slice(st, active_text_buf(st), src, len);
+}
+
+static void emit_break(ParserState *st) {
+    if (skipping(st)) return;
     RcBuf *dst = active_text_buf(st);
-    emit_prose_slice(st, dst, src, len);
+    if (st->pre_depth > 0 || st->code_depth > 0 || st->title_depth > 0) {
+        buf_push_byte(dst, '\n');
+    } else if (st->cell_depth > 0) {
+        st->pending_space = false;
+        begin_content(st, dst);
+        buf_push_str(dst, "<br>");
+    } else if (st->anchor_depth > 0) {
+        st->pending_space = true;
+        return;
+    } else {
+        md_flush_nl(st);
+        if (at_line_start(dst)) md_push_prefix(st, st->prefix_len, true);
+        buf_push_byte(dst, '\n');
+    }
+    st->pending_space = false;
 }
 
 static void emit_backtick_run(RcBuf *dst, size_t count) {
@@ -728,92 +868,156 @@ static size_t max_backtick_run(const uint8_t *buf, size_t len) {
     return best;
 }
 
-static void flush_pending_space(ParserState *st, RcBuf *dst) {
-    if (st->pending_space && dst->len > 0 && dst->data[dst->len - 1] != '\n' && dst->data[dst->len - 1] != ' ') {
-        buf_push_byte(dst, ' ');
+static void emit_code_span(ParserState *st, const uint8_t *src, size_t len) {
+    size_t s = 0, e = len;
+    while (s < e && is_ws(src[s])) s++;
+    while (e > s && is_ws(src[e - 1])) e--;
+    if (e <= s) return;
+    RcBuf *dst = st->anchor_depth > 0 ? &st->anchor_text : &st->doc->markdown;
+    begin_content(st, dst);
+    size_t fence = max_backtick_run(src + s, e - s) + 1;
+    bool pad = (src[s] == '`' || src[e - 1] == '`');
+    emit_backtick_run(dst, fence);
+    if (pad) buf_push_byte(dst, ' ');
+    for (size_t i = s; i < e; ++i) {
+        uint8_t c = src[i];
+        if (c == '\n' || c == '\r') c = ' ';
+        if (c == '|' && st->cell_depth > 0) buf_push_byte(dst, '\\');
+        buf_push_byte(dst, c);
     }
-    st->pending_space = false;
+    if (pad) buf_push_byte(dst, ' ');
+    emit_backtick_run(dst, fence);
+}
+
+/* Trims a capture buffer and records whether its content was cut. */
+static void seal_capture(ParserState *st, RcBuf *b) {
+    if (b->truncated) st->doc->capture_truncated = 1;
+    buf_trim_utf8_tail(b);
+}
+
+static void reset_buf(RcBuf *b) {
+    b->len = 0;
+    b->truncated = 0;
 }
 
 static void flush_pre(ParserState *st) {
-    buf_trim_utf8_tail(&st->pre_buf);
+    seal_capture(st, &st->pre_buf);
     size_t s = 0, e = st->pre_buf.len;
     while (s < e && st->pre_buf.data[s] == '\n') s++;
     while (e > s && (st->pre_buf.data[e - 1] == '\n' || st->pre_buf.data[e - 1] == '\r')) e--;
     if (e > s) {
-        size_t run = max_backtick_run(st->pre_buf.data + s, e - s);
-        size_t fence = run >= 3 ? run + 1 : 3;
-        RcBuf *md = &st->doc->markdown;
-        md_ensure_nl(md, 2);
-        emit_backtick_run(md, fence);
-        if (st->pre_lang[0] != '\0') {
+        if (inline_only(st)) {
+            st->pending_space = true;
+            emit_code_span(st, st->pre_buf.data + s, e - s);
+            st->pending_space = true;
+        } else {
+            size_t run = max_backtick_run(st->pre_buf.data + s, e - s);
+            size_t fence = run >= 3 ? run + 1 : 3;
+            RcBuf *md = &st->doc->markdown;
+            md_ensure_nl(st, 2);
+            begin_content(st, md);
+            emit_backtick_run(md, fence);
             buf_push_str(md, st->pre_lang);
+            md_str(st, "\n");
+            md_write(st, st->pre_buf.data + s, e - s);
+            md_str(st, "\n");
+            begin_content(st, md);
+            emit_backtick_run(md, fence);
+            md_ensure_nl(st, 2);
         }
-        buf_push_byte(md, '\n');
-        buf_push_bytes(md, st->pre_buf.data + s, e - s);
-        buf_push_byte(md, '\n');
-        emit_backtick_run(md, fence);
-        md_ensure_nl(md, 2);
-        st->pending_space = false;
     }
-    st->pre_buf.len = 0;
-    st->pre_buf.truncated = 0;
+    reset_buf(&st->pre_buf);
     st->pre_lang[0] = '\0';
 }
 
 static void flush_inline_code(ParserState *st) {
-    buf_trim_utf8_tail(&st->code_buf);
-    size_t s = 0, e = st->code_buf.len;
-    while (s < e && is_ws(st->code_buf.data[s])) s++;
-    while (e > s && is_ws(st->code_buf.data[e - 1])) e--;
-    if (e > s) {
-        RcBuf *dst = st->anchor_depth > 0 ? &st->anchor_text : &st->doc->markdown;
-        if (st->pending_space && dst->len > 0 && dst->data[dst->len - 1] != '\n' && dst->data[dst->len - 1] != ' ') {
-            buf_push_byte(dst, ' ');
-        }
-        st->pending_space = false;
-        size_t len = e - s;
-        size_t fence = max_backtick_run(st->code_buf.data + s, len) + 1;
-        bool pad = (st->code_buf.data[s] == '`' || st->code_buf.data[e - 1] == '`');
-        emit_backtick_run(dst, fence);
-        if (pad) buf_push_byte(dst, ' ');
-        buf_push_bytes(dst, st->code_buf.data + s, len);
-        if (pad) buf_push_byte(dst, ' ');
-        emit_backtick_run(dst, fence);
-    }
-    st->code_buf.len = 0;
-    st->code_buf.truncated = 0;
+    seal_capture(st, &st->code_buf);
+    emit_code_span(st, st->code_buf.data, st->code_buf.len);
+    reset_buf(&st->code_buf);
 }
 
 static void flush_anchor(ParserState *st) {
-    buf_trim_utf8_tail(&st->anchor_text);
+    seal_capture(st, &st->anchor_text);
     buf_trim_ascii_ws_end(&st->anchor_text);
     size_t s = 0;
     while (s < st->anchor_text.len && is_ws(st->anchor_text.data[s])) s++;
     size_t tlen = st->anchor_text.len - s;
-    RcBuf *md = &st->doc->markdown;
-    if (st->skip_chrome_depth == 0 && st->pre_depth == 0) {
-        if (st->pending_space && md->len > 0 && md->data[md->len - 1] != '\n' && md->data[md->len - 1] != ' ') {
-            buf_push_byte(md, ' ');
+    if (!skipping(st) && st->pre_depth == 0 && st->code_depth == 0) {
+        bool trail = st->pending_space;
+        bool block = st->anchor_has_block;
+        st->pending_space = st->anchor_lead_space;
+        if (tlen > 0 || st->anchor_href.len > 0) {
+            if (block) {
+                md_ensure_nl(st, 2);
+                st->pending_space = st->anchor_lead_space;
+            }
+            begin_content(st, &st->doc->markdown);
+            if (tlen > 0 && st->anchor_href.len > 0) {
+                md_str(st, "[");
+                md_write(st, st->anchor_text.data + s, tlen);
+                md_str(st, "](");
+                md_write(st, st->anchor_href.data, st->anchor_href.len);
+                md_str(st, ")");
+            } else if (tlen > 0) {
+                md_write(st, st->anchor_text.data + s, tlen);
+            } else {
+                md_write(st, st->anchor_href.data, st->anchor_href.len);
+            }
+            if (block) md_ensure_nl(st, 2);
         }
-        st->pending_space = false;
-        if (tlen > 0 && st->anchor_href.len > 0) {
-            buf_push_byte(md, '[');
-            buf_push_bytes(md, st->anchor_text.data + s, tlen);
-            buf_push_str(md, "](");
-            buf_push_bytes(md, st->anchor_href.data, st->anchor_href.len);
-            buf_push_byte(md, ')');
-        } else if (tlen > 0) {
-            buf_push_bytes(md, st->anchor_text.data + s, tlen);
-        } else if (st->anchor_href.len > 0) {
-            buf_push_bytes(md, st->anchor_href.data, st->anchor_href.len);
-        }
+        st->pending_space = st->pending_space || trail;
     }
-    st->anchor_text.len = 0;
-    st->anchor_text.truncated = 0;
-    st->anchor_href.len = 0;
-    st->anchor_href.truncated = 0;
-    st->anchor_nofollow = 0;
+    reset_buf(&st->anchor_text);
+    reset_buf(&st->anchor_href);
+    st->anchor_lead_space = false;
+    st->anchor_has_block = false;
+}
+
+/* --- URL Attributes --- */
+
+/* Decodes into `st->url`, dropping control bytes that would corrupt line-delimited output. */
+static bool clean_url(ParserState *st, const uint8_t *val, size_t len) {
+    reset_buf(&st->raw);
+    reset_buf(&st->url);
+    push_decoded_attr(&st->raw, val, len);
+    size_t s = 0, e = st->raw.len;
+    while (s < e && st->raw.data[s] <= 0x20) s++;
+    while (e > s && st->raw.data[e - 1] <= 0x20) e--;
+    for (size_t i = s; i < e; ++i) {
+        uint8_t c = st->raw.data[i];
+        if (c < 0x20 || c == 0x7F) continue;
+        if (c == ' ') buf_push_str(&st->url, "%20");
+        else buf_push_byte(&st->url, c);
+    }
+    return st->url.len > 0 && !st->raw.truncated && !st->url.truncated;
+}
+
+static bool has_scheme(const uint8_t *buf, size_t len, const char *scheme) {
+    size_t n = strlen(scheme);
+    return len >= n && eq_ci(buf, n, scheme, n);
+}
+
+static bool clean_link(ParserState *st, const uint8_t *val, size_t len) {
+    return clean_url(st, val, len) && !has_scheme(st->url.data, st->url.len, "javascript:");
+}
+
+/* Appends `<head><st->url>\n` whole or not at all, so no line is ever partial. */
+static void push_url_line(ParserState *st, RcBuf *dst, const uint8_t *head, size_t head_len) {
+    if (dst->truncated) return;
+    size_t need = head_len + st->url.len + 1;
+    if (dst->len > dst->limit || need > dst->limit - dst->len) {
+        dst->truncated = 1;
+        return;
+    }
+    buf_push_bytes(dst, head, head_len);
+    buf_push_bytes(dst, st->url.data, st->url.len);
+    buf_push_byte(dst, '\n');
+}
+
+static void set_url_once(ParserState *st, RcBuf *dst, const AttrView *href) {
+    if (dst->len == 0 && clean_link(st, href->val, href->vlen)) {
+        buf_push_bytes(dst, st->url.data, st->url.len);
+    }
 }
 
 static void parse_robots_flags(RcDoc *doc, const uint8_t *val, size_t len) {
@@ -876,27 +1080,33 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
     }
 }
 
-static void handle_link_tag(RcDoc *doc, const TagAttrs *attrs) {
+static void handle_link_tag(ParserState *st, const TagAttrs *attrs) {
+    RcDoc *doc = st->doc;
     const AttrView *rel = find_attr(attrs, "rel", 3);
     const AttrView *href = find_attr(attrs, "href", 4);
     if (!rel || !href || href->vlen == 0) return;
 
     if (contains_ci(rel->val, rel->vlen, "canonical", 9)) {
-        buf_set_once_decoded(&doc->canonical, href->val, href->vlen);
+        set_url_once(st, &doc->canonical, href);
     } else if (contains_ci(rel->val, rel->vlen, "alternate", 9)) {
         const AttrView *hl = find_attr(attrs, "hreflang", 8);
         if (hl && hl->vlen > 0) {
-            push_decoded_attr(&doc->alternates, hl->val, hl->vlen);
-            buf_push_byte(&doc->alternates, '\t');
-            push_decoded_attr(&doc->alternates, href->val, href->vlen);
-            buf_push_byte(&doc->alternates, '\n');
+            char head[64];
+            size_t n = 0;
+            for (size_t i = 0; i < hl->vlen && n + 1 < sizeof(head); ++i) {
+                if (hl->val[i] > 0x20 && hl->val[i] != 0x7F) head[n++] = (char)hl->val[i];
+            }
+            head[n++] = '\t';
+            if (clean_link(st, href->val, href->vlen)) {
+                push_url_line(st, &doc->alternates, (const uint8_t *)head, n);
+            }
         } else {
             const AttrView *ty = find_attr(attrs, "type", 4);
             if (ty && (contains_ci(ty->val, ty->vlen, "rss", 3) ||
                        contains_ci(ty->val, ty->vlen, "atom", 4) ||
-                       contains_ci(ty->val, ty->vlen, "feed+json", 9))) {
-                push_decoded_attr(&doc->feeds, href->val, href->vlen);
-                buf_push_byte(&doc->feeds, '\n');
+                       contains_ci(ty->val, ty->vlen, "feed+json", 9)) &&
+                clean_link(st, href->val, href->vlen)) {
+                push_url_line(st, &doc->feeds, NULL, 0);
             }
         }
     }
@@ -921,219 +1131,168 @@ static bool is_void_name(const uint8_t *name, size_t nlen) {
     }
 }
 
-static bool push_frame(ParserState *st, uint8_t kind, uint8_t extra, uint32_t counter) {
-    if (st->sp < RC_MAX_DEPTH) {
-        st->stack[st->sp].kind = kind;
-        st->stack[st->sp].extra = extra;
-        st->stack[st->sp].counter = counter;
-        st->sp++;
-        return true;
+static Frame *push_frame(ParserState *st, uint8_t kind) {
+    if (st->sp >= RC_MAX_DEPTH) return NULL;
+    Frame *f = &st->stack[st->sp++];
+    memset(f, 0, sizeof(*f));
+    f->kind = kind;
+    st->open_kinds[kind]++;
+    st->open_mask |= FR_BIT(kind);
+    f->prefix_len = st->prefix_len;
+    f->name = st->tag_name;
+    f->nlen = st->tag_nlen;
+    return f;
+}
+
+static void push_line_prefix(ParserState *st, const char *s, size_t n) {
+    if (n <= RC_MAX_PREFIX - st->prefix_len) {
+        memcpy(st->prefix + st->prefix_len, s, n);
+        st->prefix_len += n;
     }
-    return false;
+}
+
+static uint32_t *mark_depth(ParserState *st, uint8_t kind) {
+    return kind == FR_EM ? &st->em_depth : kind == FR_DEL ? &st->del_depth : &st->strong_depth;
+}
+
+/* Defers the opener until content arrives, so empty elements leave no markers. */
+static void open_mark(ParserState *st, uint8_t kind) {
+    Frame *f = push_frame(st, kind);
+    if (!f || skipping(st) || st->pre_depth > 0 || st->code_depth > 0 || st->title_depth > 0) return;
+    uint32_t *depth = mark_depth(st, kind);
+    if (*depth > 0) return;
+    ++*depth;
+    f->target = active_text_buf(st);
+    st->pending_marks[st->pending_mark_count++] = (uint16_t)(st->sp - 1);
+}
+
+/* `f` was just popped, so `st->sp` is its former index. */
+static bool close_mark(ParserState *st, const Frame *f) {
+    if (!f->target) return false;
+    uint32_t *depth = mark_depth(st, f->kind);
+    if (*depth > 0) --*depth;
+    if (!f->opened) {
+        if (st->pending_mark_count > 0 &&
+            st->pending_marks[st->pending_mark_count - 1] == st->sp) {
+            st->pending_mark_count--;
+        }
+        return false;
+    }
+    buf_push_str(f->target, mark_for(f->kind));
+    return true;
+}
+
+static void close_row(ParserState *st) {
+    if (st->table_depth != 1 || skipping(st) || st->row_cols == 0) return;
+    md_str(st, " |");
+    md_ensure_nl(st, 1);
+    if (st->table_rows == 0) {
+        st->header_cols = st->row_cols;
+        md_str(st, "|");
+        for (uint32_t c = 0; c < st->header_cols; ++c) {
+            md_str(st, " --- |");
+        }
+        md_ensure_nl(st, 1);
+    }
+    st->table_rows++;
+    st->row_cols = 0;
 }
 
 static void close_frame(ParserState *st, Frame f) {
-    RcBuf *md = &st->doc->markdown;
     switch (f.kind) {
     case FR_SKIP_CHROME:
         if (st->skip_chrome_depth > 0) st->skip_chrome_depth--;
         break;
     case FR_ARTICLE:
         if (st->article_depth > 0) st->article_depth--;
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 2);
+        md_ensure_nl(st, 2);
         break;
     case FR_TITLE:
         if (st->title_depth > 0) st->title_depth--;
         break;
     case FR_HEADING:
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 2);
-        st->pending_space = false;
+    case FR_P:
+        md_ensure_nl(st, 2);
         break;
     case FR_BLOCK:
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 2);
-        st->pending_space = false;
+        md_ensure_nl(st, 2);
+        if (f.extra) st->hint_lang[0] = '\0';
         break;
     case FR_PRE:
-        if (st->pre_depth > 0) {
-            st->pre_depth--;
-            if (st->pre_depth == 0 && st->skip_chrome_depth == 0) {
+        if (st->pre_depth > 0 && --st->pre_depth == 0) {
+            if (!skipping(st)) {
                 flush_pre(st);
-            } else if (st->pre_depth == 0) {
-                st->pre_buf.len = 0;
+            } else {
+                reset_buf(&st->pre_buf);
                 st->pre_lang[0] = '\0';
             }
         }
         break;
     case FR_CODE:
-        if (st->code_depth > 0) {
-            st->code_depth--;
-            if (st->pre_depth == 0 && st->code_depth == 0 && st->skip_chrome_depth == 0) {
-                flush_inline_code(st);
-            }
+        if (st->code_depth > 0 && --st->code_depth == 0 && st->pre_depth == 0 && !skipping(st)) {
+            flush_inline_code(st);
         }
         break;
     case FR_STRONG:
-        if (st->skip_chrome_depth == 0 && st->pre_depth == 0 && st->code_depth == 0) {
-            buf_push_str(active_text_buf(st), "**");
-        }
-        break;
     case FR_EM:
-        if (st->skip_chrome_depth == 0 && st->pre_depth == 0 && st->code_depth == 0) {
-            buf_push_byte(active_text_buf(st), '*');
-        }
-        break;
     case FR_DEL:
-        if (st->skip_chrome_depth == 0 && st->pre_depth == 0 && st->code_depth == 0) {
-            buf_push_str(active_text_buf(st), "~~");
-        }
+        close_mark(st, &f);
         break;
     case FR_UL:
     case FR_OL:
         if (st->list_depth > 0) st->list_depth--;
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, st->list_depth == 0 ? 2 : 1);
-        st->pending_space = false;
+        st->li_fresh = false;
+        md_ensure_nl(st, st->list_depth == 0 ? 2 : 1);
         break;
     case FR_LI:
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 1);
-        st->pending_space = false;
+        st->prefix_len = f.prefix_len;
+        st->li_fresh = false;
+        md_ensure_nl(st, 1);
+        /* Keep sibling items tight even when this one ended with a paragraph. */
+        if (!skipping(st) && !inline_only(st) && st->pending_nl > 1) st->pending_nl = 1;
         break;
     case FR_QUOTE:
-        if (st->quote_depth > 0) st->quote_depth--;
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 2);
-        st->pending_space = false;
+        st->prefix_len = f.prefix_len;
+        md_ensure_nl(st, 2);
         break;
     case FR_ANCHOR:
-        if (st->anchor_depth > 0) {
-            st->anchor_depth--;
-            if (st->anchor_depth == 0) flush_anchor(st);
-        }
+        if (st->anchor_depth > 0 && --st->anchor_depth == 0) flush_anchor(st);
         break;
     case FR_TABLE:
+        close_row(st);
         if (st->table_depth > 0) st->table_depth--;
         if (st->table_depth == 0) {
             st->table_rows = 0;
             st->row_cols = 0;
             st->header_cols = 0;
-            if (st->skip_chrome_depth == 0) md_ensure_nl(md, 2);
+            md_ensure_nl(st, 2);
         }
-        st->pending_space = false;
         break;
     case FR_TR:
-        if (st->table_depth == 1 && st->skip_chrome_depth == 0 && st->row_cols > 0) {
-            buf_push_str(md, " |");
-            md_ensure_nl(md, 1);
-            if (st->table_rows == 0) {
-                st->header_cols = st->row_cols;
-                buf_push_byte(md, '|');
-                for (uint32_t c = 0; c < st->header_cols; ++c) {
-                    buf_push_str(md, " --- |");
-                }
-                md_ensure_nl(md, 1);
-            }
-            st->table_rows++;
-            st->row_cols = 0;
-        }
+        close_row(st);
         break;
     case FR_CELL:
         if (st->cell_depth > 0) st->cell_depth--;
         break;
     case FR_DT:
-        if (st->skip_chrome_depth == 0) buf_push_str(md, "**: ");
+        if (close_mark(st, &f)) {
+            buf_push_byte(f.target, ':');
+            st->pending_space = true;
+        }
         break;
     case FR_DD:
-        if (st->skip_chrome_depth == 0) md_ensure_nl(md, 1);
+        md_ensure_nl(st, 1);
         break;
     default:
         break;
     }
 }
 
-static uint32_t next_ol_number(ParserState *st) {
-    for (size_t i = st->sp; i > 0; --i) {
-        if (st->stack[i - 1].kind == FR_OL) {
-            return st->stack[i - 1].counter++;
-        }
-        if (st->stack[i - 1].kind == FR_UL) {
-            return 0;
-        }
-    }
-    return 0;
-}
-
-static void record_link(ParserState *st, const TagAttrs *attrs) {
-    const AttrView *href = find_attr(attrs, "href", 4);
-    if (!href || href->vlen == 0) {
-        return;
-    }
-    const AttrView *rel = find_attr(attrs, "rel", 3);
-    uint8_t nf = (rel && (contains_ci(rel->val, rel->vlen, "nofollow", 8) ||
-                          contains_ci(rel->val, rel->vlen, "ugc", 3))) ? 1 : 0;
-    buf_push_byte(&st->doc->links, nf ? '1' : '0');
-    buf_push_byte(&st->doc->links, '\t');
-    push_decoded_attr(&st->doc->links, href->val, href->vlen);
-    buf_push_byte(&st->doc->links, '\n');
-
-    if (st->anchor_depth == 0) {
-        st->anchor_href.len = 0;
-        st->anchor_href.truncated = 0;
-        push_decoded_attr(&st->anchor_href, href->val, href->vlen);
-        st->anchor_nofollow = nf;
-    }
-}
-
-static void emit_list_prefix(ParserState *st) {
-    RcBuf *md = &st->doc->markdown;
-    md_ensure_nl(md, 1);
-    int indent = st->list_depth > 1 ? (st->list_depth - 1) * 2 : 0;
-    for (int k = 0; k < indent; ++k) buf_push_byte(md, ' ');
-    uint32_t num = next_ol_number(st);
-    if (num > 0) {
-        char tmp[16];
-        int n = 0;
-        uint32_t v = num;
-        char rev[16];
-        while (v > 0 && n < 15) {
-            rev[n++] = (char)('0' + (v % 10));
-            v /= 10;
-        }
-        for (int k = 0; k < n; ++k) tmp[k] = rev[n - 1 - k];
-        tmp[n++] = '.';
-        tmp[n++] = ' ';
-        buf_push_bytes(md, (const uint8_t *)tmp, (size_t)n);
-    } else {
-        buf_push_str(md, "- ");
-    }
-    st->pending_space = false;
-}
-
-static void emit_image(ParserState *st, const TagAttrs *attrs) {
-    if (st->skip_chrome_depth > 0) return;
-    const AttrView *src = find_attr(attrs, "src", 3);
-    if (!src || src->vlen == 0) return;
-    RcBuf *dst = active_text_buf(st);
-    if (st->pending_space && dst->len > 0 && dst->data[dst->len - 1] != '\n' && dst->data[dst->len - 1] != ' ') {
-        buf_push_byte(dst, ' ');
-    }
-    st->pending_space = false;
-    buf_push_str(dst, "![");
-    const AttrView *alt = find_attr(attrs, "alt", 3);
-    if (alt && alt->vlen > 0) {
-        for (size_t i = 0; i < alt->vlen; ++i) {
-            uint8_t c = alt->val[i];
-            if (c == '\n' || c == '\r') c = ' ';
-            if (c == '[' || c == ']') buf_push_byte(dst, '\\');
-            buf_push_byte(dst, c);
-        }
-    }
-    buf_push_str(dst, "](");
-    push_decoded_attr(dst, src->val, src->vlen);
-    buf_push_byte(dst, ')');
-}
-
+/* Returns FR_OTHER for elements that close by tag name. */
 static uint8_t classify_close(const uint8_t *name, size_t nlen) {
     if (nlen == 1) {
         uint8_t c = to_lower(name[0]);
-        if (c == 'p') return FR_BLOCK;
+        if (c == 'p') return FR_P;
         if (c == 'a') return FR_ANCHOR;
         if (c == 'b') return FR_STRONG;
         if (c == 'i') return FR_EM;
@@ -1146,23 +1305,21 @@ static uint8_t classify_close(const uint8_t *name, size_t nlen) {
         if (eq_ci(name, 2, "em", 2)) return FR_EM;
         if (eq_ci(name, 2, "tr", 2)) return FR_TR;
         if (eq_ci(name, 2, "td", 2) || eq_ci(name, 2, "th", 2)) return FR_CELL;
+        if (eq_ci(name, 2, "dl", 2)) return FR_DL;
         if (eq_ci(name, 2, "dt", 2)) return FR_DT;
         if (eq_ci(name, 2, "dd", 2)) return FR_DD;
     } else if (nlen == 3) {
         if (eq_ci(name, 3, "div", 3)) return FR_BLOCK;
         if (eq_ci(name, 3, "pre", 3)) return FR_PRE;
         if (eq_ci(name, 3, "del", 3)) return FR_DEL;
-        if (eq_ci(name, 3, "nav", 3)) return FR_SKIP_CHROME;
     } else if (nlen == 4) {
         if (eq_ci(name, 4, "code", 4)) return FR_CODE;
         if (eq_ci(name, 4, "main", 4)) return FR_BLOCK;
     } else if (nlen == 5) {
         if (eq_ci(name, 5, "title", 5)) return FR_TITLE;
-        if (eq_ci(name, 5, "aside", 5)) return FR_SKIP_CHROME;
         if (eq_ci(name, 5, "table", 5)) return FR_TABLE;
     } else if (nlen == 6) {
         if (eq_ci(name, 6, "strong", 6)) return FR_STRONG;
-        if (eq_ci(name, 6, "footer", 6) || eq_ci(name, 6, "header", 6)) return FR_SKIP_CHROME;
     } else if (nlen == 7) {
         if (eq_ci(name, 7, "article", 7)) return FR_ARTICLE;
         if (eq_ci(name, 7, "section", 7)) return FR_BLOCK;
@@ -1170,6 +1327,189 @@ static uint8_t classify_close(const uint8_t *name, size_t nlen) {
         return FR_QUOTE;
     }
     return FR_OTHER;
+}
+
+static bool same_name(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        if (to_lower(a[i]) != to_lower(b[i])) return false;
+    }
+    return true;
+}
+
+/* Pops frames down to and including 1-based position `k`. */
+static void pop_to(ParserState *st, size_t k) {
+    while (st->sp >= k) {
+        --st->sp;
+        uint8_t kind = st->stack[st->sp].kind;
+        if (--st->open_kinds[kind] == 0) st->open_mask &= ~FR_BIT(kind);
+        close_frame(st, st->stack[st->sp]);
+    }
+}
+
+/* Closes the nearest `want` element unless a `barrier` element is reached first. */
+static void implicit_close(ParserState *st, uint32_t want, uint32_t barrier) {
+    if (!(st->open_mask & (want | FR_BIT(FR_SKIP_CHROME)))) return;
+    for (size_t k = st->sp; k > 0; --k) {
+        const Frame *f = &st->stack[k - 1];
+        uint32_t bit = FR_BIT(f->kind);
+        /* A hidden element still ends where its visible form would. */
+        if ((bit & want) || (f->kind == FR_SKIP_CHROME &&
+                             (FR_BIT(classify_close(f->name, f->nlen)) & want))) {
+            pop_to(st, k);
+            return;
+        }
+        if (bit & barrier) return;
+    }
+}
+
+static void implicit_end_tags(ParserState *st, const uint8_t *name, size_t nlen) {
+    const uint32_t table = FR_BIT(FR_TABLE) | FR_BIT(FR_SKIP_CHROME);
+    bool heading = nlen == 2 && to_lower(name[0]) == 'h' && name[1] >= '1' && name[1] <= '6';
+    if (heading || eq_ci(name, nlen, "p", 1) || eq_ci(name, nlen, "div", 3) ||
+        eq_ci(name, nlen, "section", 7) || eq_ci(name, nlen, "ul", 2) ||
+        eq_ci(name, nlen, "ol", 2) || eq_ci(name, nlen, "li", 2) || eq_ci(name, nlen, "dl", 2) ||
+        eq_ci(name, nlen, "pre", 3) || eq_ci(name, nlen, "table", 5) ||
+        eq_ci(name, nlen, "blockquote", 10)) {
+        implicit_close(st, FR_BIT(FR_P),
+                       table | FR_BIT(FR_CELL) | FR_BIT(FR_TR) | FR_BIT(FR_ANCHOR) |
+                           FR_BIT(FR_QUOTE) | FR_BIT(FR_LI));
+    }
+    if (eq_ci(name, nlen, "li", 2)) {
+        implicit_close(st, FR_BIT(FR_LI),
+                       table | FR_BIT(FR_CELL) | FR_BIT(FR_UL) | FR_BIT(FR_OL));
+    } else if (eq_ci(name, nlen, "td", 2) || eq_ci(name, nlen, "th", 2)) {
+        implicit_close(st, FR_BIT(FR_CELL), table | FR_BIT(FR_TR));
+    } else if (eq_ci(name, nlen, "tr", 2)) {
+        implicit_close(st, FR_BIT(FR_TR), table);
+    } else if (eq_ci(name, nlen, "dt", 2) || eq_ci(name, nlen, "dd", 2)) {
+        implicit_close(st, FR_BIT(FR_DT) | FR_BIT(FR_DD), table | FR_BIT(FR_CELL) | FR_BIT(FR_DL));
+    }
+}
+
+static void record_link(ParserState *st, const TagAttrs *attrs, bool set_anchor) {
+    const AttrView *href = find_attr(attrs, "href", 4);
+    if (!href || href->vlen == 0 || !clean_link(st, href->val, href->vlen)) {
+        return;
+    }
+    const AttrView *rel = find_attr(attrs, "rel", 3);
+    bool nf = rel && (contains_ci(rel->val, rel->vlen, "nofollow", 8) ||
+                      contains_ci(rel->val, rel->vlen, "ugc", 3));
+    push_url_line(st, &st->doc->links, (const uint8_t *)(nf ? "1\t" : "0\t"), 2);
+
+    if (set_anchor && st->url.len <= RC_MAX_HREF_BYTES) {
+        reset_buf(&st->anchor_href);
+        for (size_t i = 0; i < st->url.len; ++i) {
+            if (st->url.data[i] == '|' && st->cell_depth > 0) buf_push_str(&st->anchor_href, "%7C");
+            else buf_push_byte(&st->anchor_href, st->url.data[i]);
+        }
+    }
+}
+
+static void open_list_item(ParserState *st) {
+    if (skipping(st) || inline_only(st)) {
+        st->pending_space = true;
+        push_frame(st, FR_LI);
+        return;
+    }
+    Frame *list = NULL;
+    for (size_t i = st->sp; i > 0; --i) {
+        if (st->stack[i - 1].kind == FR_OL || st->stack[i - 1].kind == FR_UL) {
+            list = &st->stack[i - 1];
+            break;
+        }
+    }
+    char marker[16] = "- ";
+    size_t n = 2;
+    if (list && list->kind == FR_OL) {
+        uint32_t v = list->counter++;
+        char rev[12];
+        size_t digits = 0;
+        do {
+            rev[digits++] = (char)('0' + (v % 10));
+            v /= 10;
+        } while (v > 0 && digits < sizeof(rev));
+        n = 0;
+        while (digits > 0) marker[n++] = rev[--digits];
+        marker[n++] = '.';
+        marker[n++] = ' ';
+    }
+    st->li_fresh = false;
+    md_ensure_nl(st, 1);
+    begin_content(st, &st->doc->markdown);
+    buf_push_bytes(&st->doc->markdown, (const uint8_t *)marker, n);
+    st->li_fresh = true;
+    if (push_frame(st, FR_LI)) push_line_prefix(st, "                ", n);
+}
+
+static bool usable_image_src(const AttrView *a) {
+    return a && a->vlen > 0 && !has_scheme(a->val, a->vlen, "data:");
+}
+
+static void emit_image(ParserState *st, const TagAttrs *attrs) {
+    if (skipping(st) || st->title_depth > 0 || st->code_depth > 0) return;
+    const AttrView *src = find_attr(attrs, "src", 3);
+    if (!usable_image_src(src)) {
+        const AttrView *lazy = find_attr(attrs, "data-src", 8);
+        if (!usable_image_src(lazy)) lazy = find_attr(attrs, "data-original", 13);
+        if (usable_image_src(lazy)) src = lazy;
+    }
+    if (!src || !clean_link(st, src->val, src->vlen)) return;
+    if (has_scheme(st->url.data, st->url.len, "data:") && st->url.len > RC_MAX_DATA_URI_BYTES) return;
+
+    RcBuf *dst = active_text_buf(st);
+    begin_content(st, dst);
+    buf_push_str(dst, "![");
+    const AttrView *alt = find_attr(attrs, "alt", 3);
+    if (alt && alt->vlen > 0) {
+        reset_buf(&st->raw);
+        push_decoded_attr(&st->raw, alt->val, alt->vlen);
+        for (size_t i = 0; i < st->raw.len; ++i) {
+            uint8_t c = st->raw.data[i];
+            if (is_ws(c)) c = ' ';
+            if (c == '[' || c == ']' || c == '\\' || (c == '|' && st->cell_depth > 0)) {
+                buf_push_byte(dst, '\\');
+            }
+            buf_push_byte(dst, c);
+        }
+    }
+    buf_push_str(dst, "](");
+    for (size_t i = 0; i < st->url.len; ++i) {
+        if (st->url.data[i] == '|' && st->cell_depth > 0) buf_push_str(dst, "%7C");
+        else buf_push_byte(dst, st->url.data[i]);
+    }
+    buf_push_byte(dst, ')');
+}
+
+static void handle_close_tag(ParserState *st, const uint8_t *name, size_t nlen) {
+    uint8_t want = classify_close(name, nlen);
+    bool blocked = false; /* a structural boundary was crossed */
+    for (size_t k = st->sp; k > 0; --k) {
+        const Frame *f = &st->stack[k - 1];
+        bool named = (f->kind == FR_SKIP_CHROME ||
+                      (!blocked && want == FR_OTHER && f->kind == FR_OTHER)) &&
+                     same_name(f->name, f->nlen, name, nlen);
+        if (named || (!blocked && want != FR_OTHER && f->kind == want)) {
+            pop_to(st, k);
+            return;
+        }
+        /* Stray closes must not unwind past these, but hidden regions may still end. */
+        if ((f->kind == FR_TABLE && want != FR_TABLE) ||
+            (want == FR_LI && (f->kind == FR_UL || f->kind == FR_OL)) ||
+            (want == FR_OTHER && (f->kind == FR_CELL || f->kind == FR_LI ||
+                                  f->kind == FR_BLOCK || f->kind == FR_P))) {
+            blocked = true;
+        }
+    }
+}
+
+static void free_scratch(ParserState *st) {
+    buf_free(&st->pre_buf);
+    buf_free(&st->code_buf);
+    buf_free(&st->anchor_href);
+    buf_free(&st->anchor_text);
+    buf_free(&st->raw);
+    buf_free(&st->url);
 }
 
 int rc_doc_parse_html(const uint8_t *html, size_t len,
@@ -1196,11 +1536,12 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
     ParserState st;
     memset(&st, 0, sizeof(st));
     st.doc = out;
-    st.only_main = only_main;
     buf_init(&st.pre_buf, 0, RC_MAX_PRE_BYTES);
     buf_init(&st.code_buf, 0, RC_MAX_INLINE_BYTES);
-    buf_init(&st.anchor_href, 0, 4096);
+    buf_init(&st.anchor_href, 0, 3 * RC_MAX_HREF_BYTES);
     buf_init(&st.anchor_text, 0, RC_MAX_INLINE_BYTES);
+    buf_init(&st.raw, 0, RC_MAX_URL_BYTES);
+    buf_init(&st.url, 0, RC_MAX_URL_BYTES);
 
     TagAttrs attrs;
     size_t i = 0;
@@ -1272,48 +1613,16 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         }
         if (attrs.overflow) {
             out->max_tag_attrs = RC_MAX_ATTRS + 1;
-            buf_free(&st.pre_buf);
-            buf_free(&st.code_buf);
-            buf_free(&st.anchor_href);
-            buf_free(&st.anchor_text);
+            free_scratch(&st);
             rc_doc_free(out);
             return -1;
         }
         size_t after = (gt < len && html[gt] == '>') ? (gt + 1) : len;
         const uint8_t *name = html + ns;
+        bool self_close = gt > ne && gt < len && html[gt - 1] == '/';
 
-        if (is_close) {
-            uint8_t want = classify_close(name, nlen);
-            if (want == FR_SKIP_CHROME && st.sp > 0) {
-                /* Only pop matching skip frame, or header inside article. */
-                for (size_t k = st.sp; k > 0; --k) {
-                    if (st.stack[k - 1].kind == FR_SKIP_CHROME) {
-                        while (st.sp >= k) {
-                            close_frame(&st, st.stack[--st.sp]);
-                        }
-                        break;
-                    }
-                }
-            } else if (want != FR_OTHER) {
-                for (size_t k = st.sp; k > 0; --k) {
-                    if (st.stack[k - 1].kind == want) {
-                        while (st.sp >= k) {
-                            close_frame(&st, st.stack[--st.sp]);
-                        }
-                        break;
-                    }
-                    /* Don't unwind past pre/table boundaries on stray inline closes. */
-                    if (st.stack[k - 1].kind == FR_TABLE && want != FR_TABLE) break;
-                }
-            }
-            i = after;
-            continue;
-        }
-
-        /* Opening tag */
-        if (nlen == 6 && eq_ci(name, 6, "script", 6)) {
+        if (!is_close && nlen == 6 && eq_ci(name, 6, "script", 6)) {
             out->script_count++;
-            bool self_close = (gt > ne && html[gt - 1] == '/');
             if (!self_close) {
                 size_t cend = after;
                 size_t next_i = find_raw_close(html, len, after, "script", 6, &cend);
@@ -1332,13 +1641,13 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             i = after;
             continue;
         }
-        if ((nlen == 5 && eq_ci(name, 5, "style", 5)) ||
-            (nlen == 8 && eq_ci(name, 8, "noscript", 8)) ||
-            (nlen == 8 && eq_ci(name, 8, "template", 8)) ||
-            (nlen == 3 && eq_ci(name, 3, "svg", 3)) ||
-            (nlen == 6 && eq_ci(name, 6, "iframe", 6)) ||
-            (nlen == 6 && eq_ci(name, 6, "canvas", 6))) {
-            bool self_close = (gt > ne && html[gt - 1] == '/');
+        if (!is_close &&
+            ((nlen == 5 && eq_ci(name, 5, "style", 5)) ||
+             (nlen == 8 && eq_ci(name, 8, "noscript", 8)) ||
+             (nlen == 8 && eq_ci(name, 8, "template", 8)) ||
+             (nlen == 3 && eq_ci(name, 3, "svg", 3)) ||
+             (nlen == 6 && eq_ci(name, 6, "iframe", 6)) ||
+             (nlen == 6 && eq_ci(name, 6, "canvas", 6)))) {
             if (!self_close) {
                 char low[16];
                 size_t cl = nlen < 15 ? nlen : 15;
@@ -1351,6 +1660,25 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             continue;
         }
 
+        if (st.overflow_depth > 0) {
+            if (same_name(name, nlen, st.overflow_name, st.overflow_nlen)) {
+                if (is_close) st.overflow_depth--;
+                else st.overflow_depth++;
+            } else if (!is_close && eq_ci(name, nlen, "a", 1)) {
+                out->anchor_count++;
+                record_link(&st, &attrs, false);
+            }
+            i = after;
+            continue;
+        }
+
+        if (is_close) {
+            handle_close_tag(&st, name, nlen);
+            i = after;
+            continue;
+        }
+
+        /* Opening tag */
         if (nlen == 4 && eq_ci(name, 4, "html", 4)) {
             const AttrView *lang = find_attr(&attrs, "lang", 4);
             if (lang) buf_set_once_decoded(&out->language, lang->val, lang->vlen);
@@ -1359,7 +1687,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         }
         if (nlen == 4 && eq_ci(name, 4, "base", 4)) {
             const AttrView *href = find_attr(&attrs, "href", 4);
-            if (href) buf_set_once_decoded(&out->base_href, href->val, href->vlen);
+            if (href) set_url_once(&st, &out->base_href, href);
             i = after;
             continue;
         }
@@ -1369,24 +1697,24 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             continue;
         }
         if (nlen == 4 && eq_ci(name, 4, "link", 4)) {
-            handle_link_tag(out, &attrs);
+            handle_link_tag(&st, &attrs);
             i = after;
             continue;
         }
         if (nlen == 2 && eq_ci(name, 2, "br", 2)) {
-            if (st.skip_chrome_depth == 0) {
-                buf_push_byte(active_text_buf(&st), '\n');
-                st.pending_space = false;
-            }
+            emit_break(&st);
             i = after;
             continue;
         }
         if (nlen == 2 && eq_ci(name, 2, "hr", 2)) {
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, 2);
-                buf_push_str(&out->markdown, "---");
-                md_ensure_nl(&out->markdown, 2);
-                st.pending_space = false;
+            implicit_close(&st, FR_BIT(FR_P), FR_BIT(FR_TABLE) | FR_BIT(FR_CELL) | FR_BIT(FR_ANCHOR));
+            if (!skipping(&st)) {
+                md_ensure_nl(&st, 2);
+                if (!inline_only(&st)) {
+                    begin_content(&st, &out->markdown);
+                    buf_push_str(&out->markdown, "---");
+                    md_ensure_nl(&st, 2);
+                }
             }
             i = after;
             continue;
@@ -1411,174 +1739,173 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             }
         }
 
+        st.tag_name = name;
+        st.tag_nlen = nlen;
+        implicit_end_tags(&st, name, nlen);
+
         bool aria_hidden = false;
         const AttrView *ah = find_attr(&attrs, "aria-hidden", 11);
         if (ah && eq_ci(ah->val, ah->vlen, "true", 4)) aria_hidden = true;
 
-        if (st.only_main && (aria_hidden ||
-                             eq_ci(name, nlen, "nav", 3) ||
-                             eq_ci(name, nlen, "footer", 6) ||
-                             eq_ci(name, nlen, "aside", 5) ||
-                             (eq_ci(name, nlen, "header", 6) && st.article_depth == 0))) {
-            if (push_frame(&st, FR_SKIP_CHROME, 0, 0)) st.skip_chrome_depth++;
+        if (only_main && (aria_hidden ||
+                          eq_ci(name, nlen, "nav", 3) ||
+                          eq_ci(name, nlen, "footer", 6) ||
+                          eq_ci(name, nlen, "aside", 5) ||
+                          (eq_ci(name, nlen, "header", 6) && st.article_depth == 0))) {
+            if (push_frame(&st, FR_SKIP_CHROME)) {
+                st.skip_chrome_depth++;
+            } else {
+                st.overflow_name = name;
+                st.overflow_nlen = nlen;
+                st.overflow_depth = 1;
+            }
             i = after;
             continue;
         }
 
         if (nlen == 5 && eq_ci(name, 5, "title", 5)) {
-            if (push_frame(&st, FR_TITLE, 0, 0)) st.title_depth++;
+            if (push_frame(&st, FR_TITLE)) st.title_depth++;
         } else if (nlen == 4 && eq_ci(name, 4, "main", 4)) {
             out->has_main_tag = 1;
-            push_frame(&st, FR_BLOCK, 0, 0);
+            push_frame(&st, FR_BLOCK);
         } else if (nlen == 7 && eq_ci(name, 7, "article", 7)) {
             out->has_main_tag = 1;
-            if (push_frame(&st, FR_ARTICLE, 0, 0)) st.article_depth++;
+            if (push_frame(&st, FR_ARTICLE)) st.article_depth++;
         } else if (nlen == 2 && to_lower(name[0]) == 'h' && name[1] >= '1' && name[1] <= '6') {
-            uint8_t lvl = (uint8_t)(name[1] - '0');
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, 2);
-                for (uint8_t h = 0; h < lvl; ++h) buf_push_byte(&out->markdown, '#');
-                buf_push_byte(&out->markdown, ' ');
-                st.pending_space = false;
+            if (!skipping(&st)) {
+                md_ensure_nl(&st, 2);
+                if (!inline_only(&st)) {
+                    static const char HASHES[] = "######";
+                    begin_content(&st, &out->markdown);
+                    buf_push_bytes(&out->markdown, (const uint8_t *)HASHES, (size_t)(name[1] - '0'));
+                    buf_push_byte(&out->markdown, ' ');
+                }
             }
-            push_frame(&st, FR_HEADING, lvl, 0);
-        } else if ((nlen == 1 && to_lower(name[0]) == 'p') ||
-                   eq_ci(name, nlen, "div", 3) ||
-                   eq_ci(name, nlen, "section", 7)) {
-            if (st.skip_chrome_depth == 0 && nlen == 1) {
-                md_ensure_nl(&out->markdown, 2);
-                st.pending_space = false;
-            }
-            push_frame(&st, FR_BLOCK, 0, 0);
+            push_frame(&st, FR_HEADING);
+        } else if (nlen == 1 && to_lower(name[0]) == 'p') {
+            md_ensure_nl(&st, 2);
+            push_frame(&st, FR_P);
+        } else if (eq_ci(name, nlen, "div", 3) || eq_ci(name, nlen, "section", 7)) {
+            Frame *f = push_frame(&st, FR_BLOCK);
+            if (f && lang_from_class(&attrs, "highlight-source-", st.hint_lang)) f->extra = 1;
         } else if (eq_ci(name, nlen, "pre", 3)) {
-            if (push_frame(&st, FR_PRE, 0, 0)) {
+            if (push_frame(&st, FR_PRE)) {
                 if (st.pre_depth == 0) {
-                    st.pre_buf.len = 0;
-                    st.pre_buf.truncated = 0;
-                    st.pre_lang[0] = '\0';
-                    extract_code_lang(&attrs, st.pre_lang);
+                    reset_buf(&st.pre_buf);
+                    memcpy(st.pre_lang, st.hint_lang, sizeof(st.pre_lang));
+                    extract_code_lang(&attrs, true, st.pre_lang);
                 }
                 st.pre_depth++;
             }
         } else if (eq_ci(name, nlen, "code", 4)) {
-            if (push_frame(&st, FR_CODE, 0, 0)) {
+            if (push_frame(&st, FR_CODE)) {
                 if (st.pre_depth > 0 && st.pre_lang[0] == '\0') {
-                    extract_code_lang(&attrs, st.pre_lang);
+                    extract_code_lang(&attrs, false, st.pre_lang);
                 } else if (st.pre_depth == 0 && st.code_depth == 0) {
-                    st.code_buf.len = 0;
-                    st.code_buf.truncated = 0;
+                    reset_buf(&st.code_buf);
                 }
                 st.code_depth++;
             }
         } else if (eq_ci(name, nlen, "strong", 6) || (nlen == 1 && to_lower(name[0]) == 'b')) {
-            if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0) {
-                RcBuf *d = active_text_buf(&st);
-                flush_pending_space(&st, d);
-                buf_push_str(d, "**");
-            }
-            push_frame(&st, FR_STRONG, 0, 0);
+            open_mark(&st, FR_STRONG);
         } else if (eq_ci(name, nlen, "em", 2) || (nlen == 1 && to_lower(name[0]) == 'i')) {
-            if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0) {
-                RcBuf *d = active_text_buf(&st);
-                flush_pending_space(&st, d);
-                buf_push_byte(d, '*');
-            }
-            push_frame(&st, FR_EM, 0, 0);
+            open_mark(&st, FR_EM);
         } else if (eq_ci(name, nlen, "del", 3) || (nlen == 1 && to_lower(name[0]) == 's')) {
-            if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0) {
-                RcBuf *d = active_text_buf(&st);
-                flush_pending_space(&st, d);
-                buf_push_str(d, "~~");
-            }
-            push_frame(&st, FR_DEL, 0, 0);
+            open_mark(&st, FR_DEL);
         } else if (eq_ci(name, nlen, "ul", 2)) {
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, st.list_depth == 0 ? 2 : 1);
-            }
-            if (push_frame(&st, FR_UL, 0, 0)) st.list_depth++;
+            md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
+            if (push_frame(&st, FR_UL)) st.list_depth++;
         } else if (eq_ci(name, nlen, "ol", 2)) {
             uint32_t start_num = 1;
             const AttrView *sv = find_attr(&attrs, "start", 5);
-            if (sv && sv->vlen > 0) {
+            if (sv) {
                 uint32_t parsed = 0;
-                for (size_t k = 0; k < sv->vlen && sv->val[k] >= '0' && sv->val[k] <= '9'; ++k) {
-                    parsed = parsed * 10 + (uint32_t)(sv->val[k] - '0');
+                size_t k = 0;
+                while (k < sv->vlen && sv->val[k] >= '0' && sv->val[k] <= '9' && parsed < 100000) {
+                    parsed = parsed * 10 + (uint32_t)(sv->val[k++] - '0');
                 }
-                if (parsed > 0 && parsed < 100000) start_num = parsed;
+                if (k > 0 && parsed < 100000) start_num = parsed;
             }
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, st.list_depth == 0 ? 2 : 1);
+            md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
+            Frame *f = push_frame(&st, FR_OL);
+            if (f) {
+                f->counter = start_num;
+                st.list_depth++;
             }
-            if (push_frame(&st, FR_OL, 0, start_num)) st.list_depth++;
         } else if (eq_ci(name, nlen, "li", 2)) {
-            if (st.skip_chrome_depth == 0) emit_list_prefix(&st);
-            push_frame(&st, FR_LI, 0, 0);
+            open_list_item(&st);
         } else if (eq_ci(name, nlen, "blockquote", 10)) {
-            if (push_frame(&st, FR_QUOTE, 0, 0)) st.quote_depth++;
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, 2);
-                buf_push_str(&out->markdown, "> ");
-                st.pending_space = false;
-            }
+            md_ensure_nl(&st, 2);
+            if (push_frame(&st, FR_QUOTE)) push_line_prefix(&st, "> ", 2);
         } else if (nlen == 1 && to_lower(name[0]) == 'a') {
             out->anchor_count++;
-            if (st.skip_chrome_depth == 0 && st.pre_depth == 0 && st.code_depth == 0 && st.anchor_depth == 0) {
-                flush_pending_space(&st, &out->markdown);
+            bool outermost = st.anchor_depth == 0;
+            if (outermost && st.pre_depth == 0 && st.code_depth == 0) {
+                reset_buf(&st.anchor_text);
+                reset_buf(&st.anchor_href);
+                st.anchor_lead_space = st.pending_space;
+                st.anchor_has_block = false;
+                st.pending_space = false;
             }
-            if (push_frame(&st, FR_ANCHOR, 0, 0)) {
-                record_link(&st, &attrs);
-                st.anchor_depth++;
-            }
+            record_link(&st, &attrs, outermost);
+            if (push_frame(&st, FR_ANCHOR)) st.anchor_depth++;
         } else if (eq_ci(name, nlen, "table", 5)) {
-            if (push_frame(&st, FR_TABLE, 0, 0)) {
+            md_ensure_nl(&st, 2);
+            if (push_frame(&st, FR_TABLE)) {
                 st.table_depth++;
                 if (st.table_depth == 1) {
                     st.table_rows = 0;
                     st.row_cols = 0;
                     st.header_cols = 0;
-                    if (st.skip_chrome_depth == 0) md_ensure_nl(&out->markdown, 2);
                 }
             }
         } else if (eq_ci(name, nlen, "tr", 2)) {
             if (st.table_depth == 1) {
                 st.row_cols = 0;
             }
-            push_frame(&st, FR_TR, 0, 0);
+            push_frame(&st, FR_TR);
         } else if (eq_ci(name, nlen, "td", 2) || eq_ci(name, nlen, "th", 2)) {
-            if (st.table_depth == 1 && st.skip_chrome_depth == 0) {
-                buf_push_str(&out->markdown, st.row_cols == 0 ? "| " : " | ");
+            if (st.table_depth == 1 && !skipping(&st) && !inline_only(&st)) {
+                if (st.row_cols == 0) md_ensure_nl(&st, 1);
+                md_str(&st, st.row_cols == 0 ? "| " : " | ");
                 st.row_cols++;
                 st.pending_space = false;
             }
-            if (push_frame(&st, FR_CELL, 0, 0)) st.cell_depth++;
+            if (push_frame(&st, FR_CELL) && st.table_depth > 0) st.cell_depth++;
+        } else if (eq_ci(name, nlen, "dl", 2)) {
+            push_frame(&st, FR_DL);
         } else if (eq_ci(name, nlen, "dt", 2)) {
-            if (st.skip_chrome_depth == 0) {
-                md_ensure_nl(&out->markdown, 1);
-                buf_push_str(&out->markdown, "**");
-                st.pending_space = false;
+            md_ensure_nl(&st, 1);
+            Frame *f = push_frame(&st, FR_DT);
+            if (f && !skipping(&st) && st.strong_depth == 0 && st.pre_depth == 0 &&
+                st.code_depth == 0 && st.title_depth == 0) {
+                st.strong_depth++;
+                f->target = active_text_buf(&st);
+                st.pending_marks[st.pending_mark_count++] = (uint16_t)(st.sp - 1);
             }
-            push_frame(&st, FR_DT, 0, 0);
         } else if (eq_ci(name, nlen, "dd", 2)) {
-            push_frame(&st, FR_DD, 0, 0);
-        } else {
-            push_frame(&st, FR_OTHER, 0, 0);
+            push_frame(&st, FR_DD);
+        } else if (!self_close) {
+            push_frame(&st, FR_OTHER);
         }
 
         i = after;
     }
 
-    while (st.sp > 0) {
-        close_frame(&st, st.stack[--st.sp]);
+    pop_to(&st, 1);
+    RcBuf *outputs[] = {
+        &out->markdown, &out->title,     &out->description,  &out->canonical,
+        &out->base_href, &out->language, &out->author,       &out->published,
+        &out->modified,  &out->image,    &out->robots,       &out->meta_refresh,
+        &out->links,     &out->json_ld,  &out->feeds,        &out->alternates,
+    };
+    for (size_t k = 0; k < sizeof(outputs) / sizeof(outputs[0]); ++k) {
+        buf_trim_utf8_tail(outputs[k]);
     }
-    buf_trim_utf8_tail(&out->markdown);
     buf_trim_ascii_ws_end(&out->markdown);
-    buf_trim_utf8_tail(&out->title);
     buf_trim_ascii_ws_end(&out->title);
 
-    buf_free(&st.pre_buf);
-    buf_free(&st.code_buf);
-    buf_free(&st.anchor_href);
-    buf_free(&st.anchor_text);
+    free_scratch(&st);
     return 0;
 }
 
