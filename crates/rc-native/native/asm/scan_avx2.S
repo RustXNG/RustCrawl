@@ -243,26 +243,25 @@ rc_asm_find_text_break:
     cmpq    $64, %rsi
     jb      .Ltb_vec32
 
+    # Aligned so its speed does not depend on where the linker places the function.
+    .p2align 6
 .Ltb_loop64:
     vmovdqu (%rdi, %r8), %ymm3
+    vmovdqu 32(%rdi, %r8), %ymm6
     vpcmpeqb %ymm0, %ymm3, %ymm4
     vpcmpeqb %ymm1, %ymm3, %ymm5
+    vpcmpeqb %ymm2, %ymm3, %ymm3
     vpor    %ymm5, %ymm4, %ymm4
-    vpcmpeqb %ymm2, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpmovmskb %ymm4, %eax
+    vpor    %ymm3, %ymm4, %ymm4
+    vpcmpeqb %ymm0, %ymm6, %ymm7
+    vpcmpeqb %ymm1, %ymm6, %ymm5
+    vpcmpeqb %ymm2, %ymm6, %ymm6
+    vpor    %ymm5, %ymm7, %ymm7
+    vpor    %ymm6, %ymm7, %ymm7
+    vpor    %ymm7, %ymm4, %ymm5
+    vpmovmskb %ymm5, %eax
     testl   %eax, %eax
-    jnz     .Ltb_hit
-
-    vmovdqu 32(%rdi, %r8), %ymm3
-    vpcmpeqb %ymm0, %ymm3, %ymm4
-    vpcmpeqb %ymm1, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpcmpeqb %ymm2, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpmovmskb %ymm4, %eax
-    testl   %eax, %eax
-    jnz     .Ltb_hit32
+    jnz     .Ltb_hit64
 
     addq    $64, %r8
     movq    %rsi, %r9
@@ -312,6 +311,11 @@ rc_asm_find_text_break:
     vzeroupper
     ret
 
+.Ltb_hit64:
+    vpmovmskb %ymm4, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit
+    vpmovmskb %ymm7, %eax
 .Ltb_hit32:
     addq    $32, %r8
 .Ltb_hit:

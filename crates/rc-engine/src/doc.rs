@@ -180,6 +180,125 @@ fn is_tracking_param_fast(name: &str) -> bool {
         || name.eq_ignore_ascii_case("_hsenc")
 }
 
+/// Bytes that `Url` keeps verbatim in both the path and the query.
+const URL_VERBATIM: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 128 {
+        table[b] = (b as u8).is_ascii_alphanumeric();
+        b += 1;
+    }
+    let extra = b"-_~/.:()+,!=@;$&*";
+    let mut i = 0;
+    while i < extra.len() {
+        table[extra[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// Strips the fragment when `t` is a path and query that `Url` would leave unchanged.
+fn normalized_path_query(t: &str) -> Option<&str> {
+    let bytes = t.as_bytes();
+    let mut query = None;
+    let mut end = bytes.len();
+    let mut prev = b'/';
+    for (i, &b) in bytes.iter().enumerate() {
+        if URL_VERBATIM[b as usize] {
+            // Dot segments need real path resolution.
+            if b == b'.' && prev == b'/' && query.is_none() {
+                return None;
+            }
+        } else if b == b'#' {
+            end = i;
+            break;
+        } else if b == b'?' {
+            query.get_or_insert(i + 1);
+        } else if b != b'%'
+            || query.is_some()
+            || bytes
+                .get(i + 1..i + 3)
+                .is_none_or(|hex| hex.eq_ignore_ascii_case(b"2e"))
+        {
+            return None;
+        }
+        prev = b;
+    }
+    let tracked = query.is_some_and(|q| {
+        t[q..end]
+            .split('&')
+            .any(|pair| is_tracking_param_fast(pair.split('=').next().unwrap_or(pair)))
+    });
+    (!tracked).then(|| &t[..end])
+}
+
+/// Length of a lowercase DNS host that `Url` would leave unchanged, ending at a `/`.
+fn normalized_host_len(rest: &str) -> Option<usize> {
+    let len = rest.find('/')?;
+    let host = &rest[..len];
+    let plain = host.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && !label.contains("--")
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    // A last label that starts with a letter rules out IPv4 forms.
+    let named = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| l.as_bytes().first().is_some_and(u8::is_ascii_lowercase));
+    (plain && named && len <= 253).then_some(len)
+}
+
+/// Resolves links whose normal form is a plain concatenation; `None` defers to `Url`.
+fn resolve_verbatim(base: &Url, t: &str) -> Option<String> {
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = t.strip_prefix(scheme) {
+            let host = normalized_host_len(rest)?;
+            let tail = normalized_path_query(&rest[host..])?;
+            return Some(t[..scheme.len() + host + tail.len()].to_string());
+        }
+    }
+    if !matches!(base.scheme(), "http" | "https")
+        || !base.has_host()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return None;
+    }
+    let origin = &base[..url::Position::BeforePath];
+    let (dir, rest) = if t.starts_with('/') {
+        if t.starts_with("//") {
+            return None;
+        }
+        ("", t)
+    } else {
+        let path = base.path();
+        let mut dir = &path[..=path.rfind('/')?];
+        let mut rest = t;
+        while let Some(up) = rest.strip_prefix("../") {
+            rest = up;
+            let parent = &dir[..dir.len() - 1];
+            dir = parent.rfind('/').map_or("/", |i| &dir[..=i]);
+        }
+        // A first segment with a colon could be a scheme.
+        let first = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if !first.starts_with(|c: char| c.is_ascii_alphanumeric()) || first.contains(':') {
+            return None;
+        }
+        (dir, rest)
+    };
+    let tail = normalized_path_query(rest)?;
+    let mut out = String::with_capacity(origin.len() + dir.len() + tail.len());
+    out.push_str(origin);
+    out.push_str(dir);
+    out.push_str(tail);
+    Some(out)
+}
+
 fn resolve_href_fast(base: &Url, raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty()
@@ -191,25 +310,10 @@ fn resolve_href_fast(base: &Url, raw: &str) -> Option<String> {
     {
         return None;
     }
+    resolve_verbatim(base, t).or_else(|| resolve_with_url(base, t))
+}
 
-    // Fast-path clean root-relative ASCII paths to skip `Url::join` and re-parsing.
-    if t.starts_with('/')
-        && !t.starts_with("//")
-        && matches!(base.scheme(), "http" | "https")
-        && base.has_host()
-        && base.username().is_empty()
-        && base.password().is_none()
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~' | b'/' | b'.'))
-        && !t.contains("/.")
-    {
-        let origin = &base[..url::Position::BeforePath];
-        let mut out = String::with_capacity(origin.len() + t.len());
-        out.push_str(origin);
-        out.push_str(t);
-        return Some(out);
-    }
-
+fn resolve_with_url(base: &Url, t: &str) -> Option<String> {
     let mut url = base.join(t).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -940,12 +1044,15 @@ fn csv_to_markdown(body: &str, delim: char, max_bytes: usize) -> (String, bool) 
 fn count_utf8_classes(text: &str) -> (usize, usize) {
     let mut ascii = 0usize;
     let mut non_ascii = 0usize;
-    for &b in text.as_bytes() {
-        if b < 0x80 {
-            ascii += 1;
-        } else if b >= 0xC0 {
-            non_ascii += 1;
+    // Byte-wide counters vectorize; 255-byte blocks keep them from overflowing.
+    for block in text.as_bytes().chunks(255) {
+        let (mut a, mut n) = (0u8, 0u8);
+        for &b in block {
+            a += u8::from(b < 0x80);
+            n += u8::from(b >= 0xC0);
         }
+        ascii += usize::from(a);
+        non_ascii += usize::from(n);
     }
     (ascii, non_ascii)
 }
@@ -957,6 +1064,15 @@ fn tokens_from_counts(ascii: usize, non_ascii: usize) -> usize {
 pub fn estimate_tokens(text: &str) -> usize {
     let (ascii, non_ascii) = count_utf8_classes(text);
     tokens_from_counts(ascii, non_ascii).max(usize::from(!text.trim().is_empty()))
+}
+
+/// Same as `str::trim`, skipping the Unicode walk when both ends are visible ASCII.
+fn trim_line(s: &str) -> &str {
+    match s.as_bytes() {
+        [] => s,
+        [first, .., last] if first.is_ascii_graphic() && last.is_ascii_graphic() => s,
+        _ => s.trim(),
+    }
 }
 
 fn heading_level(trimmed: &str) -> Option<usize> {
@@ -1262,11 +1378,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             return None;
         }
         let start = *p;
-        let rel = bytes[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .unwrap_or(bytes.len() - start);
-        let end = start + rel;
+        let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |rel| start + rel);
         *p = (end + 1).min(bytes.len());
         let line = &markdown[start..end];
         Some(line.strip_suffix('\r').unwrap_or(line))
@@ -1277,7 +1389,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
         let Some(line) = next_line(&mut pos) else {
             break;
         };
-        let t = line.trim();
+        let t = trim_line(line);
         if t.is_empty() {
             continue;
         }
@@ -1314,7 +1426,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
                     break;
                 };
                 end = pos;
-                let close = next.trim();
+                let close = trim_line(next);
                 if close.len() >= width && close.bytes().all(|b| b == marker) {
                     close_start = Some(save);
                     break;
@@ -1348,7 +1460,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             let Some(next) = next_line(&mut pos) else {
                 break;
             };
-            let nt = next.trim();
+            let nt = trim_line(next);
             if nt.is_empty()
                 || nt.starts_with("```")
                 || nt.starts_with("~~~")
@@ -1644,6 +1756,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn verbatim_links_match_url_norm_on_generated_hrefs() {
+        const PARTS: &[&str] = &[
+            "https://",
+            "http://",
+            "HTTPS://",
+            "//",
+            "/",
+            "../",
+            "./",
+            "..",
+            ".",
+            "a",
+            "B",
+            "0x7f",
+            "127.1",
+            "example.com",
+            "Example.org",
+            "xn--p1ai",
+            "a--b.com",
+            "-a.com",
+            "a-.com",
+            "a..b",
+            "com.",
+            ":80",
+            ":443",
+            ":",
+            "@",
+            "user",
+            "?",
+            "#",
+            "&",
+            "=",
+            "utm_source",
+            "fbclid",
+            "%2e",
+            "%2E",
+            "%20",
+            "%",
+            "%zz",
+            "x",
+            "'",
+            "\"",
+            "<",
+            "|",
+            "^",
+            "`",
+            "{",
+            "\\",
+            " ",
+            "\t",
+            "~",
+            "$",
+            "*",
+            "+",
+            ",",
+            ";",
+            "!",
+            "(",
+            ")",
+            "_",
+            "é",
+            "日本",
+        ];
+        let bases = [
+            "https://example.com/dir/page.html?x=1#top",
+            "http://example.com:8080/a/b/",
+            "https://example.com",
+            "https://user:pw@example.com/a/",
+            "https://example.com/a//b//",
+            "file:///tmp/x",
+        ]
+        .map(|b| Url::parse(b).unwrap());
+        let mut state = 0x2026_1227_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut verbatim = 0;
+        for _ in 0..50_000 {
+            let len = 1 + next(7);
+            let href: String = (0..len).map(|_| PARTS[next(PARTS.len())]).collect();
+            for base in &bases {
+                assert_eq!(
+                    resolve_href_fast(base, &href),
+                    crate::url_norm::resolve_href(base, &href),
+                    "mismatch for base={base} href={href:?}"
+                );
+                verbatim += usize::from(resolve_verbatim(base, href.trim()).is_some());
+            }
+        }
+        assert!(verbatim > 5_000, "fast path barely exercised: {verbatim}");
     }
 
     #[test]

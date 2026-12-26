@@ -186,16 +186,16 @@ mod ffi {
     }
 
     pub(crate) fn buf_as_str(b: &RcBuf) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(buf_as_bytes(b))
-    }
-
-    pub(crate) fn buf_to_string(b: &RcBuf) -> String {
         let bytes = buf_as_bytes(b);
         // Whole-slice validation is cheaper than the chunked lossy walk for valid output.
         std::str::from_utf8(bytes).map_or_else(
-            |_| String::from_utf8_lossy(bytes).into_owned(),
-            str::to_owned,
+            |_| String::from_utf8_lossy(bytes),
+            std::borrow::Cow::Borrowed,
         )
+    }
+
+    pub(crate) fn buf_to_string(b: &RcBuf) -> String {
+        buf_as_str(b).into_owned()
     }
 
     unsafe extern "C" {
@@ -562,11 +562,18 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
     const SEED: u64 = 0x51A7_A540;
     const MAX_TOKEN: usize = 64;
     let is_sep = |b: u8| b <= 0x20 || b",.;:!?()[]{}\"'/\\|<>=+*".contains(&b);
-    let mut acc = [0i64; 64];
-    let mut features = 0usize;
+    // Bit-sliced counters: plane `k` holds bit `k` of all 64 per-bit counts.
+    let mut planes = [0u64; 48];
+    let mut features = 0u64;
     let mut add_hash = |h: u64| {
-        for (bit, slot) in acc.iter_mut().enumerate() {
-            *slot += if (h >> bit) & 1 == 1 { 1 } else { -1 };
+        let mut carry = h;
+        for plane in &mut planes {
+            if carry == 0 {
+                break;
+            }
+            let next = *plane & carry;
+            *plane ^= carry;
+            carry = next;
         }
         features += 1;
     };
@@ -610,9 +617,13 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
     if features == 0 {
         return scalar_xxh64(buf, 0);
     }
-    acc.iter()
-        .enumerate()
-        .fold(0, |out, (bit, &v)| out | (u64::from(v > 0) << bit))
+    (0..64).fold(0, |out, bit| {
+        let ones = planes
+            .iter()
+            .enumerate()
+            .fold(0u64, |n, (k, plane)| n | (((plane >> bit) & 1) << k));
+        out | (u64::from(ones > features / 2) << bit)
+    })
 }
 
 fn scalar_xxh64(buf: &[u8], seed: u64) -> u64 {
@@ -1375,6 +1386,149 @@ mod tests {
         for doc in ["", "a", "ab", &ascii, &cjk, &mixed] {
             let b = doc.as_bytes();
             assert_eq!(simhash64(b), scalar_simhash64(b), "len={}", b.len());
+        }
+    }
+
+    #[test]
+    fn simhash64_matches_scalar_on_generated_text() {
+        const PARTS: &[&str] = &[
+            " ",
+            "\n",
+            ",",
+            "a",
+            "Z",
+            "ab",
+            "Rust",
+            "tokenizer",
+            "ABCDEFGHIJKLMNO",
+            "abcdefghijklmnop",
+            "0123456789abcdef0123456789abcdef",
+            "é",
+            "日",
+            "本語",
+            "日本語の文章",
+            "\u{1F980}",
+            "@",
+            "`",
+            "~",
+            "[",
+            "{",
+            "x_y-z",
+            "\0",
+            "\u{7f}",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for round in 0..1_500 {
+            let mut text = String::new();
+            let target = next(if round % 10 == 0 { 9_000 } else { 200 });
+            while text.len() < target {
+                text.push_str(PARTS[next(PARTS.len())]);
+            }
+            assert_eq!(
+                simhash64(text.as_bytes()),
+                scalar_simhash64(text.as_bytes()),
+                "{text:?}"
+            );
+        }
+        // Items longer than the tokenizer window, at and around its edges.
+        for unit in ["a", "日", "ab ", "日本 "] {
+            for bytes in [2_030, 2_047, 2_048, 2_049, 2_064, 4_096, 5_000, 70_000] {
+                for lead in ["", ".", "xy "] {
+                    let text = format!("{lead}{}", unit.repeat(bytes / unit.len() + 1));
+                    let cut = &text.as_bytes()[..bytes];
+                    assert_eq!(
+                        simhash64(cut),
+                        scalar_simhash64(cut),
+                        "{unit:?} {bytes} {lead:?}"
+                    );
+                }
+            }
+        }
+        // Enough features to cross the 16,384-feature flush.
+        let long = "alpha beta GAMMA 日本語 ".repeat(20_000);
+        assert_eq!(
+            simhash64(long.as_bytes()),
+            scalar_simhash64(long.as_bytes())
+        );
+    }
+
+    #[test]
+    fn whitespace_folding_and_escapes_hold_across_block_edges() {
+        const PARTS: &[&str] = &[
+            " ",
+            "  ",
+            "\n",
+            "\t \r\n",
+            "\u{b}",
+            "\u{c}",
+            "word",
+            "a",
+            "|",
+            "[x]",
+            "\\",
+            "&amp;",
+            "&nbsp;",
+            "日本語",
+            "a long run without any break at all",
+        ];
+        fn folded(text: &str, escaped: &[char]) -> String {
+            let words: Vec<&str> = text
+                .split([' ', '\t', '\n', '\r', '\u{c}'])
+                .filter(|w| !w.is_empty())
+                .collect();
+            let mut out = String::new();
+            for c in words.join(" ").chars() {
+                if escaped.contains(&c) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        }
+        let mut state = 0x51A7_A540_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..4_000 {
+            let body: String = (0..1 + next(40))
+                .map(|_| PARTS[next(PARTS.len())])
+                .collect();
+            let text = body.replace("&amp;", "&").replace("&nbsp;", " ");
+            let plain = folded(&text, &[]);
+            if plain.is_empty() {
+                continue;
+            }
+            assert_eq!(md(&body), plain, "{body:?}");
+            assert_eq!(md(&format!("<p>{body}</p>")), plain, "{body:?}");
+            assert_eq!(
+                md(&format!("<table><tr><td>{body}</td></tr></table>")),
+                format!("| {} |\n| --- |", folded(&text, &['|'])),
+                "{body:?}"
+            );
+            assert_eq!(
+                md(&format!("<p><a href=/x>{body}</a></p>")),
+                format!("[{}](/x)", folded(&text, &['[', ']', '\\'])),
+                "{body:?}"
+            );
+            assert_eq!(
+                md(&format!(
+                    "<table><tr><td><a href=/x>{body}</a></td></tr></table>"
+                )),
+                format!(
+                    "| [{}](/x) |\n| --- |",
+                    folded(&text, &['|', '[', ']', '\\'])
+                ),
+                "{body:?}"
+            );
         }
     }
 
