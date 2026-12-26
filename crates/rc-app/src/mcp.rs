@@ -575,19 +575,26 @@ async fn fetch_one_doc(
             x_robots,
             link,
             ..
-        } => parse_html_document(
-            &resp.url,
-            &body,
-            ParseOpts {
-                mode,
-                only_main,
-                max_bytes,
-                include_chunks: chunks,
-                x_robots_tag: x_robots.as_deref(),
-                link_header: link.as_deref(),
-            },
-        )
-        .map_err(|e| e.to_string()),
+        } => {
+            let final_url = resp.url;
+            tokio::task::spawn_blocking(move || {
+                parse_html_document(
+                    &final_url,
+                    &body,
+                    ParseOpts {
+                        mode,
+                        only_main,
+                        max_bytes,
+                        include_chunks: chunks,
+                        x_robots_tag: x_robots.as_deref(),
+                        link_header: link.as_deref(),
+                    },
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|_| "html parser task panicked".to_string())?
+        }
         Payload::Text { body, content_type } => tokio::task::spawn_blocking(move || {
             render_text_document(&resp.url, &content_type, &body, max_bytes)
         })

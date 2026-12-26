@@ -23,7 +23,10 @@ pub use doc::{
 pub use error::{Error, ErrorCode, Result};
 pub use filter::filter_html_tags;
 pub use llm::{LlmConfig, extract_with_llm};
-pub use net::{FetchClient, FetchConfig, FetchHeaders, Payload, Response, validate_public_url};
+pub use net::{
+    FetchClient, FetchConfig, FetchHeaders, IpNet, Payload, Response, validate_public_url,
+    validate_public_url_with_cidrs,
+};
 pub use pdf::{extract_pdf_document, is_pdf};
 pub use render::render_spa_html;
 pub use robots::Robots;

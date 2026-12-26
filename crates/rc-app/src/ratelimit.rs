@@ -1,4 +1,4 @@
-//! Multi-key SHA-256 constant-time auth and bounded sliding-window rate limiting.
+//! Multi-key SHA-256 constant-time auth and bounded fixed-window rate limiting.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

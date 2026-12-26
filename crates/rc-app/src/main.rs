@@ -25,17 +25,20 @@ fn usage() {
         "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
 \n\
 USAGE:\n\
-  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--no-robots]\n\
-  rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--no-robots]\n\
-  rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page]\n\
-  rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text]\n\
-  rustcrawl discover <url> [--limit N] [--filter KEYWORD]\n\
-  rustcrawl watch <url> [--watch-file FILE]\n\
+  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl discover <url> [--limit N] [--filter KEYWORD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl watch <url> [--watch-file FILE] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl update [--check] [--from REPO_DIR]\n\
   rustcrawl bench\n\
 \n\
 ENV:\n\
-  RUSTCRAWL_TOKEN         Optional Bearer token for HTTP endpoints\n\
+  RUSTCRAWL_PROXY                Optional egress proxy URL (http/https/socks5/socks5h)\n\
+  RUSTCRAWL_ALLOW_PRIVATE_PROXY  Set to 1/true to delegate destination IP checks to the configured proxy\n\
+  RUSTCRAWL_ALLOWED_CIDRS        Optional comma-separated trusted CIDRs (e.g. 198.18.0.0/15)\n\
+  RUSTCRAWL_TOKEN                Optional Bearer token for HTTP endpoints\n\
   RUSTCRAWL_KEYS          Optional comma-separated Bearer API keys\n\
   RUSTCRAWL_RATE_LIMIT    Optional requests/minute per API key or IP\n\
   RUSTCRAWL_RUNS_FILE     Optional path for persistent async run history\n\
@@ -94,14 +97,79 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     None
 }
 
+fn flags(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            if let Some(v) = it.next() {
+                out.push(v.clone());
+            }
+        } else if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn fetch_config_from_args(args: &[String]) -> FetchConfig {
+    let proxy = flag(args, "--proxy")
+        .or_else(|| std::env::var("RUSTCRAWL_PROXY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allow_private_proxy = args.iter().any(|a| a == "--allow-private-proxy")
+        || env_truthy("RUSTCRAWL_ALLOW_PRIVATE_PROXY");
+    let mut raw_cidrs = flags(args, "--allow-cidr");
+    if let Ok(env_cidrs) = std::env::var("RUSTCRAWL_ALLOWED_CIDRS") {
+        for part in env_cidrs.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw_cidrs.push(trimmed.to_string());
+            }
+        }
+    }
+    let mut allowed_cidrs = Vec::with_capacity(raw_cidrs.len());
+    for raw in raw_cidrs {
+        match raw.parse::<rc_engine::IpNet>() {
+            Ok(net) => allowed_cidrs.push(net),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    FetchConfig {
+        respect_robots: !args.iter().any(|a| a == "--no-robots"),
+        proxy,
+        allow_private_proxy,
+        allowed_cidrs,
+        ..Default::default()
+    }
+}
+
+fn build_client(args: &[String]) -> FetchClient {
+    match FetchClient::new(fetch_config_from_args(args)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 async fn cmd_mcp(args: &[String]) {
     let watch_file = flag(args, "--watch-file").map(PathBuf::from);
     let rustxng_url = flag(args, "--rustxng-url").or_else(|| std::env::var("RUSTXNG_URL").ok());
-    let client = FetchClient::new(FetchConfig {
-        respect_robots: !args.iter().any(|a| a == "--no-robots"),
-        ..Default::default()
-    })
-    .expect("HTTP client init failed");
+    let client = build_client(args);
     if let Err(e) = mcp::run_stdio(client, WatchStore::new(watch_file), rustxng_url).await {
         eprintln!("mcp error: {e}");
         std::process::exit(1);
@@ -123,11 +191,7 @@ async fn cmd_serve(args: &[String]) {
     let auth = ratelimit::ApiAuth::from_env();
     let limiter = ratelimit::RateLimiter::from_env();
     let llm = rc_engine::LlmConfig::from_env();
-    let client = FetchClient::new(FetchConfig {
-        respect_robots: !args.iter().any(|a| a == "--no-robots"),
-        ..Default::default()
-    })
-    .expect("HTTP client init failed");
+    let client = build_client(args);
 
     let bind_host = bind.ip().to_string();
     if !auth.is_enabled() && !bind.ip().is_loopback() {
@@ -170,7 +234,7 @@ async fn cmd_fetch(args: &[String]) {
     };
     let only_main = !args.iter().any(|a| a == "--full-page");
     let chunks = args.iter().any(|a| a == "--chunks");
-    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let client = build_client(args);
     let resp = match client.get(url, &FetchHeaders::default(), None, None).await {
         Ok(r) => r,
         Err(e) => {
@@ -238,7 +302,7 @@ async fn cmd_crawl(args: &[String]) {
         mode,
         ..Default::default()
     };
-    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let client = build_client(args);
     let (tx, mut rx) = mpsc::channel::<PageResult>(64);
     let seed = url.clone();
     let handle = tokio::spawn(async move {
@@ -268,7 +332,7 @@ async fn cmd_discover(args: &[String]) {
         filter: flag(args, "--filter"),
         ..Default::default()
     };
-    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let client = build_client(args);
     match discover_site(&client, url, &opts).await {
         Ok(report) => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
         Err(e) => {
@@ -284,7 +348,7 @@ async fn cmd_watch(args: &[String]) {
         std::process::exit(2);
     };
     let store = WatchStore::new(flag(args, "--watch-file").map(PathBuf::from));
-    let client = FetchClient::new(FetchConfig::default()).expect("client init failed");
+    let client = build_client(args);
     let resp = match client.get(url, &FetchHeaders::default(), None, None).await {
         Ok(r) => r,
         Err(e) => {
