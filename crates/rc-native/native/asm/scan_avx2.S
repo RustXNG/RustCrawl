@@ -82,6 +82,8 @@ rc_asm_find_html_delim:
     xorq    %r8, %r8
     testq   %rsi, %rsi
     jz      .Lhd_done
+    cmpq    $32, %rsi
+    jb      .Lhd_tail
 
     movl    $0x3c, %eax
     vmovd   %eax, %xmm0
@@ -94,12 +96,10 @@ rc_asm_find_html_delim:
     vpbroadcastb %xmm2, %ymm2
     vpxor   %ymm3, %ymm3, %ymm3
 
-.Lhd_loop32:
-    movq    %rsi, %r9
-    subq    %r8, %r9
-    cmpq    $32, %r9
-    jb      .Lhd_tail_prep
+    cmpq    $64, %rsi
+    jb      .Lhd_vec32
 
+.Lhd_loop64:
     vmovdqu (%rdi, %r8), %ymm4
     vpcmpeqb %ymm0, %ymm4, %ymm5
     vpcmpeqb %ymm1, %ymm4, %ymm6
@@ -112,13 +112,77 @@ rc_asm_find_html_delim:
     testl   %eax, %eax
     jnz     .Lhd_hit
 
-    addq    $32, %r8
-    jmp     .Lhd_loop32
+    vmovdqu 32(%rdi, %r8), %ymm4
+    vpcmpeqb %ymm0, %ymm4, %ymm5
+    vpcmpeqb %ymm1, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm3, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit32
 
-.Lhd_tail_prep:
-    vzeroupper
+    addq    $64, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $64, %r9
+    jae     .Lhd_loop64
+
+.Lhd_vec32:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $32, %r9
+    jb      .Lhd_overlap32
+
+    vmovdqu (%rdi, %r8), %ymm4
+    vpcmpeqb %ymm0, %ymm4, %ymm5
+    vpcmpeqb %ymm1, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm3, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit
+    addq    $32, %r8
+
+.Lhd_overlap32:
     cmpq    %rsi, %r8
-    jae     .Lhd_done
+    jae     .Lhd_done_vzero
+
+    vmovdqu -32(%rdi, %rsi), %ymm4
+    vpcmpeqb %ymm0, %ymm4, %ymm5
+    vpcmpeqb %ymm1, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpcmpeqb %ymm3, %ymm4, %ymm6
+    vpor    %ymm6, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit_overlap
+
+.Lhd_done_vzero:
+    movq    %rsi, %rax
+    vzeroupper
+    ret
+
+.Lhd_hit_overlap:
+    tzcntl  %eax, %eax
+    leaq    -32(%rsi, %rax), %rax
+    vzeroupper
+    ret
+
+.Lhd_hit32:
+    addq    $32, %r8
+.Lhd_hit:
+    tzcntl  %eax, %eax
+    addq    %r8, %rax
+    vzeroupper
+    ret
 
 .Lhd_tail:
     movzbl  (%rdi, %r8), %eax
@@ -137,12 +201,6 @@ rc_asm_find_html_delim:
 .Lhd_done:
     movq    %r8, %rax
     ret
-
-.Lhd_hit:
-    tzcntl  %eax, %eax
-    addq    %r8, %rax
-    vzeroupper
-    ret
     .size rc_asm_find_html_delim, .-rc_asm_find_html_delim
 
     .p2align 5
@@ -154,6 +212,8 @@ rc_asm_find_text_break:
     xorq    %r8, %r8
     testq   %rsi, %rsi
     jz      .Ltb_done
+    cmpq    $32, %rsi
+    jb      .Ltb_tail
 
     movl    $0x3c, %eax
     vmovd   %eax, %xmm0
@@ -163,12 +223,10 @@ rc_asm_find_text_break:
     vpbroadcastb %xmm1, %ymm1
     vpxor   %ymm2, %ymm2, %ymm2
 
-.Ltb_loop32:
-    movq    %rsi, %r9
-    subq    %r8, %r9
-    cmpq    $32, %r9
-    jb      .Ltb_tail_prep
+    cmpq    $64, %rsi
+    jb      .Ltb_vec32
 
+.Ltb_loop64:
     vmovdqu (%rdi, %r8), %ymm3
     vpcmpeqb %ymm0, %ymm3, %ymm4
     vpcmpeqb %ymm1, %ymm3, %ymm5
@@ -179,13 +237,71 @@ rc_asm_find_text_break:
     testl   %eax, %eax
     jnz     .Ltb_hit
 
-    addq    $32, %r8
-    jmp     .Ltb_loop32
+    vmovdqu 32(%rdi, %r8), %ymm3
+    vpcmpeqb %ymm0, %ymm3, %ymm4
+    vpcmpeqb %ymm1, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpcmpeqb %ymm2, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpmovmskb %ymm4, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit32
 
-.Ltb_tail_prep:
-    vzeroupper
+    addq    $64, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $64, %r9
+    jae     .Ltb_loop64
+
+.Ltb_vec32:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $32, %r9
+    jb      .Ltb_overlap32
+
+    vmovdqu (%rdi, %r8), %ymm3
+    vpcmpeqb %ymm0, %ymm3, %ymm4
+    vpcmpeqb %ymm1, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpcmpeqb %ymm2, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpmovmskb %ymm4, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit
+    addq    $32, %r8
+
+.Ltb_overlap32:
     cmpq    %rsi, %r8
-    jae     .Ltb_done
+    jae     .Ltb_done_vzero
+
+    vmovdqu -32(%rdi, %rsi), %ymm3
+    vpcmpeqb %ymm0, %ymm3, %ymm4
+    vpcmpeqb %ymm1, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpcmpeqb %ymm2, %ymm3, %ymm5
+    vpor    %ymm5, %ymm4, %ymm4
+    vpmovmskb %ymm4, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit_overlap
+
+.Ltb_done_vzero:
+    movq    %rsi, %rax
+    vzeroupper
+    ret
+
+.Ltb_hit_overlap:
+    tzcntl  %eax, %eax
+    leaq    -32(%rsi, %rax), %rax
+    vzeroupper
+    ret
+
+.Ltb_hit32:
+    addq    $32, %r8
+.Ltb_hit:
+    tzcntl  %eax, %eax
+    addq    %r8, %rax
+    vzeroupper
+    ret
 
 .Ltb_tail:
     movzbl  (%rdi, %r8), %eax
@@ -202,13 +318,165 @@ rc_asm_find_text_break:
 .Ltb_done:
     movq    %r8, %rax
     ret
+    .size rc_asm_find_text_break, .-rc_asm_find_text_break
 
-.Ltb_hit:
+    .p2align 5
+/* size_t rc_asm_find_prose_special(const uint8_t *buf, size_t len)
+ * Finds first byte in {' ', '\n', '\t', '\r', '\f', '|'}. */
+    .globl rc_asm_find_prose_special
+    .type rc_asm_find_prose_special, @function
+rc_asm_find_prose_special:
+    xorq    %r8, %r8
+    testq   %rsi, %rsi
+    jz      .Lps_done
+    cmpq    $32, %rsi
+    jb      .Lps_tail
+
+    movl    $0x20, %eax
+    vmovd   %eax, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+    movl    $0x0a, %eax
+    vmovd   %eax, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+    movl    $0x09, %eax
+    vmovd   %eax, %xmm2
+    vpbroadcastb %xmm2, %ymm2
+    movl    $0x0d, %eax
+    vmovd   %eax, %xmm3
+    vpbroadcastb %xmm3, %ymm3
+    movl    $0x0c, %eax
+    vmovd   %eax, %xmm4
+    vpbroadcastb %xmm4, %ymm4
+    movl    $0x7c, %eax
+    vmovd   %eax, %xmm5
+    vpbroadcastb %xmm5, %ymm5
+
+    cmpq    $64, %rsi
+    jb      .Lps_vec32
+
+.Lps_loop64:
+    vmovdqu (%rdi, %r8), %ymm6
+    vpcmpeqb %ymm0, %ymm6, %ymm8
+    vpcmpeqb %ymm1, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm2, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm3, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm4, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm5, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpmovmskb %ymm8, %eax
+    testl   %eax, %eax
+    jnz     .Lps_hit
+
+    vmovdqu 32(%rdi, %r8), %ymm7
+    vpcmpeqb %ymm0, %ymm7, %ymm8
+    vpcmpeqb %ymm1, %ymm7, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm2, %ymm7, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm3, %ymm7, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm4, %ymm7, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm5, %ymm7, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpmovmskb %ymm8, %eax
+    testl   %eax, %eax
+    jnz     .Lps_hit32
+
+    addq    $64, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $64, %r9
+    jae     .Lps_loop64
+
+.Lps_vec32:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $32, %r9
+    jb      .Lps_overlap32
+
+    vmovdqu (%rdi, %r8), %ymm6
+    vpcmpeqb %ymm0, %ymm6, %ymm8
+    vpcmpeqb %ymm1, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm2, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm3, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm4, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm5, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpmovmskb %ymm8, %eax
+    testl   %eax, %eax
+    jnz     .Lps_hit
+    addq    $32, %r8
+
+.Lps_overlap32:
+    cmpq    %rsi, %r8
+    jae     .Lps_done_vzero
+
+    vmovdqu -32(%rdi, %rsi), %ymm6
+    vpcmpeqb %ymm0, %ymm6, %ymm8
+    vpcmpeqb %ymm1, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm2, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm3, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm4, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpcmpeqb %ymm5, %ymm6, %ymm9
+    vpor    %ymm9, %ymm8, %ymm8
+    vpmovmskb %ymm8, %eax
+    testl   %eax, %eax
+    jnz     .Lps_hit_overlap
+
+.Lps_done_vzero:
+    movq    %rsi, %rax
+    vzeroupper
+    ret
+
+.Lps_hit_overlap:
+    tzcntl  %eax, %eax
+    leaq    -32(%rsi, %rax), %rax
+    vzeroupper
+    ret
+
+.Lps_hit32:
+    addq    $32, %r8
+.Lps_hit:
     tzcntl  %eax, %eax
     addq    %r8, %rax
     vzeroupper
     ret
-    .size rc_asm_find_text_break, .-rc_asm_find_text_break
+
+.Lps_tail:
+    movzbl  (%rdi, %r8), %eax
+    cmpl    $0x20, %eax
+    je      .Lps_done
+    cmpl    $0x0a, %eax
+    je      .Lps_done
+    cmpl    $0x09, %eax
+    je      .Lps_done
+    cmpl    $0x0d, %eax
+    je      .Lps_done
+    cmpl    $0x0c, %eax
+    je      .Lps_done
+    cmpl    $0x7c, %eax
+    je      .Lps_done
+    incq    %r8
+    cmpq    %rsi, %r8
+    jb      .Lps_tail
+
+.Lps_done:
+    movq    %r8, %rax
+    ret
+    .size rc_asm_find_prose_special, .-rc_asm_find_prose_special
 
     .p2align 5
 /* void rc_asm_ascii_lower(const uint8_t *src, size_t len, uint8_t *dst) */
@@ -217,6 +485,8 @@ rc_asm_find_text_break:
 rc_asm_ascii_lower:
     testq   %rsi, %rsi
     jz      .Lal_done
+    cmpq    $32, %rsi
+    jb      .Lal_tail
 
     movl    $0x40, %eax
     vmovd   %eax, %xmm0
@@ -227,28 +497,64 @@ rc_asm_ascii_lower:
     movl    $0x20, %eax
     vmovd   %eax, %xmm2
     vpbroadcastb %xmm2, %ymm2
+    xorq    %r8, %r8
 
-    cmpq    $32, %rsi
-    jb      .Lal_tail_prep
+    cmpq    $64, %rsi
+    jb      .Lal_vec32
 
-.Lal_loop32:
-    vmovdqu (%rdi), %ymm3
+.Lal_loop64:
+    vmovdqu (%rdi, %r8), %ymm3
     vpcmpgtb %ymm0, %ymm3, %ymm4
     vpcmpgtb %ymm3, %ymm1, %ymm5
     vpand   %ymm5, %ymm4, %ymm4
     vpand   %ymm2, %ymm4, %ymm4
     vpor    %ymm4, %ymm3, %ymm3
-    vmovdqu %ymm3, (%rdx)
-    addq    $32, %rdi
-    addq    $32, %rdx
-    subq    $32, %rsi
-    cmpq    $32, %rsi
-    jae     .Lal_loop32
+    vmovdqu %ymm3, (%rdx, %r8)
 
-.Lal_tail_prep:
+    vmovdqu 32(%rdi, %r8), %ymm6
+    vpcmpgtb %ymm0, %ymm6, %ymm4
+    vpcmpgtb %ymm6, %ymm1, %ymm5
+    vpand   %ymm5, %ymm4, %ymm4
+    vpand   %ymm2, %ymm4, %ymm4
+    vpor    %ymm4, %ymm6, %ymm6
+    vmovdqu %ymm6, 32(%rdx, %r8)
+
+    addq    $64, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $64, %r9
+    jae     .Lal_loop64
+
+.Lal_vec32:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $32, %r9
+    jb      .Lal_overlap32
+
+    vmovdqu (%rdi, %r8), %ymm3
+    vpcmpgtb %ymm0, %ymm3, %ymm4
+    vpcmpgtb %ymm3, %ymm1, %ymm5
+    vpand   %ymm5, %ymm4, %ymm4
+    vpand   %ymm2, %ymm4, %ymm4
+    vpor    %ymm4, %ymm3, %ymm3
+    vmovdqu %ymm3, (%rdx, %r8)
+    addq    $32, %r8
+
+.Lal_overlap32:
+    cmpq    %rsi, %r8
+    jae     .Lal_done_vzero
+
+    vmovdqu -32(%rdi, %rsi), %ymm3
+    vpcmpgtb %ymm0, %ymm3, %ymm4
+    vpcmpgtb %ymm3, %ymm1, %ymm5
+    vpand   %ymm5, %ymm4, %ymm4
+    vpand   %ymm2, %ymm4, %ymm4
+    vpor    %ymm4, %ymm3, %ymm3
+    vmovdqu %ymm3, -32(%rdx, %rsi)
+
+.Lal_done_vzero:
     vzeroupper
-    testq   %rsi, %rsi
-    jz      .Lal_done
+    ret
 
 .Lal_tail:
     movzbl  (%rdi), %eax

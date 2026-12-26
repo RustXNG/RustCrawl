@@ -39,9 +39,19 @@ static inline bool is_ws(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
+/* 256-entry LUT for tag/attribute name characters: [A-Za-z0-9_:-]. */
+static const uint8_t NAME_CHAR_LUT[256] = {
+    /* 0x00..0x1F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    /* 0x20..0x2F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,1,0,0,
+    /* 0x30..0x3F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0,
+    /* 0x40..0x4F */ 0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x50..0x5F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,1,
+    /* 0x60..0x6F */ 0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x70..0x7F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0,
+};
+
 static inline bool is_name_char(uint8_t c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '-' || c == ':' || c == '_';
+    return NAME_CHAR_LUT[c] != 0;
 }
 
 static inline bool eq_ci(const uint8_t *a, size_t alen, const char *lit, size_t llen) {
@@ -259,12 +269,23 @@ uint64_t rc_c_xxh64(const uint8_t *buf, size_t len, uint64_t seed) {
     return h;
 }
 
+/* 256-entry LUT for SimHash word separators. */
+static const uint8_t WORD_SEP_LUT[256] = {
+    /* 0x00..0x1F */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    /* 0x20..0x2F: ' ' ! " ( ) * + , . / */
+                     1,1,1,0,0,0,0,1, 1,1,1,1,1,0,1,1,
+    /* 0x30..0x3F: : ; < = > ? */
+                     0,0,0,0,0,0,0,0, 0,0,1,1,1,1,1,1,
+    /* 0x40..0x4F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    /* 0x50..0x5F: [ \ ] */
+                     0,0,0,0,0,0,0,0, 0,0,0,1,1,1,0,0,
+    /* 0x60..0x6F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    /* 0x70..0x7F: { | } */
+                     0,0,0,0,0,0,0,0, 0,0,0,1,1,1,0,0,
+};
+
 static inline bool is_word_sep(uint8_t c) {
-    return c <= 0x20 || c == ',' || c == '.' || c == ';' || c == ':' ||
-           c == '!' || c == '?' || c == '(' || c == ')' || c == '[' ||
-           c == ']' || c == '{' || c == '}' || c == '"' || c == '\'' ||
-           c == '/' || c == '\\' || c == '|' || c == '<' || c == '>' ||
-           c == '=' || c == '+' || c == '*';
+    return WORD_SEP_LUT[c] != 0;
 }
 
 uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
@@ -282,7 +303,12 @@ uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
             if (run >= 3) {
                 size_t step = run > 6 ? 3 : 1;
                 for (size_t j = start; j + 3 <= i; j += step) {
-                    uint64_t h = rc_c_xxh64(buf + j, 3, 0x51A7A540ULL);
+                    uint64_t x = ((uint64_t)buf[j] | ((uint64_t)buf[j + 1] << 8) |
+                                  ((uint64_t)buf[j + 2] << 16)) ^ 0x51A7A540ULL;
+                    x += 0x9E3779B97F4A7C15ULL;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+                    uint64_t h = x ^ (x >> 31);
                     for (int b = 0; b < 64; ++b) {
                         acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
                     }
@@ -804,21 +830,52 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
         return;
     }
     bool started = false;
-    for (size_t i = 0; i < len && !dst->truncated; ++i) {
+    if (dst == &st->anchor_text) {
+        for (size_t i = 0; i < len && !dst->truncated; ++i) {
+            uint8_t c = src[i];
+            if (is_ws(c)) {
+                st->pending_space = true;
+                continue;
+            }
+            if (!started || st->pending_space) {
+                begin_content(st, dst);
+                started = true;
+            }
+            if ((st->cell_depth > 0 && c == '|') || c == '[' || c == ']' || c == '\\') {
+                buf_push_byte(dst, '\\');
+            }
+            buf_push_byte(dst, c);
+        }
+        return;
+    }
+    size_t i = 0;
+    while (i < len && !dst->truncated) {
+        size_t run = rc_asm_find_prose_special(src + i, len - i);
+        if (run > 0) {
+            if (!started || st->pending_space) {
+                begin_content(st, dst);
+                started = true;
+            }
+            buf_push_bytes(dst, src + i, run);
+            i += run;
+            if (i >= len || dst->truncated) {
+                break;
+            }
+        }
         uint8_t c = src[i];
         if (is_ws(c)) {
             st->pending_space = true;
-            continue;
+        } else {
+            if (!started || st->pending_space) {
+                begin_content(st, dst);
+                started = true;
+            }
+            if (st->cell_depth > 0 && dst != &st->doc->title) {
+                buf_push_byte(dst, '\\');
+            }
+            buf_push_byte(dst, c);
         }
-        if (!started || st->pending_space) {
-            begin_content(st, dst);
-            started = true;
-        }
-        if ((st->cell_depth > 0 && c == '|' && dst != &st->doc->title) ||
-            (dst == &st->anchor_text && (c == '[' || c == ']' || c == '\\'))) {
-            buf_push_byte(dst, '\\');
-        }
-        buf_push_byte(dst, c);
+        ++i;
     }
 }
 
@@ -1679,57 +1736,78 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         }
 
         /* Opening tag */
-        if (nlen == 4 && eq_ci(name, 4, "html", 4)) {
-            const AttrView *lang = find_attr(&attrs, "lang", 4);
-            if (lang) buf_set_once_decoded(&out->language, lang->val, lang->vlen);
-            i = after;
-            continue;
-        }
-        if (nlen == 4 && eq_ci(name, 4, "base", 4)) {
-            const AttrView *href = find_attr(&attrs, "href", 4);
-            if (href) set_url_once(&st, &out->base_href, href);
-            i = after;
-            continue;
-        }
-        if (nlen == 4 && eq_ci(name, 4, "meta", 4)) {
-            handle_meta_tag(out, &attrs);
-            i = after;
-            continue;
-        }
-        if (nlen == 4 && eq_ci(name, 4, "link", 4)) {
-            handle_link_tag(&st, &attrs);
-            i = after;
-            continue;
-        }
-        if (nlen == 2 && eq_ci(name, 2, "br", 2)) {
-            emit_break(&st);
-            i = after;
-            continue;
-        }
-        if (nlen == 2 && eq_ci(name, 2, "hr", 2)) {
-            implicit_close(&st, FR_BIT(FR_P), FR_BIT(FR_TABLE) | FR_BIT(FR_CELL) | FR_BIT(FR_ANCHOR));
-            if (!skipping(&st)) {
-                md_ensure_nl(&st, 2);
-                if (!inline_only(&st)) {
-                    begin_content(&st, &out->markdown);
-                    buf_push_str(&out->markdown, "---");
-                    md_ensure_nl(&st, 2);
-                }
+        uint32_t tag_key = ((uint32_t)nlen << 8) | (uint32_t)to_lower(name[0]);
+        bool early_done = true;
+        switch (tag_key) {
+        case (4U << 8) | 'h':
+            if (eq_ci(name, 4, "html", 4)) {
+                const AttrView *lang = find_attr(&attrs, "lang", 4);
+                if (lang) buf_set_once_decoded(&out->language, lang->val, lang->vlen);
+            } else {
+                early_done = false;
             }
-            i = after;
-            continue;
+            break;
+        case (4U << 8) | 'b':
+            if (eq_ci(name, 4, "base", 4)) {
+                const AttrView *href = find_attr(&attrs, "href", 4);
+                if (href) set_url_once(&st, &out->base_href, href);
+            } else {
+                early_done = false;
+            }
+            break;
+        case (4U << 8) | 'm':
+            if (eq_ci(name, 4, "meta", 4)) {
+                handle_meta_tag(out, &attrs);
+            } else {
+                early_done = false;
+            }
+            break;
+        case (4U << 8) | 'l':
+            if (eq_ci(name, 4, "link", 4)) {
+                handle_link_tag(&st, &attrs);
+            } else {
+                early_done = false;
+            }
+            break;
+        case (2U << 8) | 'b':
+            if (eq_ci(name, 2, "br", 2)) {
+                emit_break(&st);
+            } else {
+                early_done = false;
+            }
+            break;
+        case (2U << 8) | 'h':
+            if (eq_ci(name, 2, "hr", 2)) {
+                implicit_close(&st, FR_BIT(FR_P), FR_BIT(FR_TABLE) | FR_BIT(FR_CELL) | FR_BIT(FR_ANCHOR));
+                if (!skipping(&st)) {
+                    md_ensure_nl(&st, 2);
+                    if (!inline_only(&st)) {
+                        begin_content(&st, &out->markdown);
+                        buf_push_str(&out->markdown, "---");
+                        md_ensure_nl(&st, 2);
+                    }
+                }
+            } else {
+                early_done = false;
+            }
+            break;
+        case (3U << 8) | 'i':
+            if (eq_ci(name, 3, "img", 3)) {
+                emit_image(&st, &attrs);
+            } else {
+                early_done = false;
+            }
+            break;
+        default:
+            early_done = is_void_name(name, nlen);
+            break;
         }
-        if (nlen == 3 && eq_ci(name, 3, "img", 3)) {
-            emit_image(&st, &attrs);
-            i = after;
-            continue;
-        }
-        if (is_void_name(name, nlen)) {
+        if (early_done) {
             i = after;
             continue;
         }
 
-        if (nlen == 3 && eq_ci(name, 3, "div", 3)) {
+        if (tag_key == ((3U << 8) | 'd') && eq_ci(name, 3, "div", 3)) {
             const AttrView *id = find_attr(&attrs, "id", 2);
             if (id && (eq_ci(id->val, id->vlen, "__next", 6) ||
                        eq_ci(id->val, id->vlen, "__nuxt", 6) ||
@@ -1743,149 +1821,252 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         st.tag_nlen = nlen;
         implicit_end_tags(&st, name, nlen);
 
-        bool aria_hidden = false;
-        const AttrView *ah = find_attr(&attrs, "aria-hidden", 11);
-        if (ah && eq_ci(ah->val, ah->vlen, "true", 4)) aria_hidden = true;
-
-        if (only_main && (aria_hidden ||
-                          eq_ci(name, nlen, "nav", 3) ||
-                          eq_ci(name, nlen, "footer", 6) ||
-                          eq_ci(name, nlen, "aside", 5) ||
-                          (eq_ci(name, nlen, "header", 6) && st.article_depth == 0))) {
-            if (push_frame(&st, FR_SKIP_CHROME)) {
-                st.skip_chrome_depth++;
-            } else {
-                st.overflow_name = name;
-                st.overflow_nlen = nlen;
-                st.overflow_depth = 1;
+        if (only_main) {
+            bool aria_hidden = false;
+            const AttrView *ah = find_attr(&attrs, "aria-hidden", 11);
+            if (ah && eq_ci(ah->val, ah->vlen, "true", 4)) aria_hidden = true;
+            if (aria_hidden ||
+                eq_ci(name, nlen, "nav", 3) ||
+                eq_ci(name, nlen, "footer", 6) ||
+                eq_ci(name, nlen, "aside", 5) ||
+                (eq_ci(name, nlen, "header", 6) && st.article_depth == 0)) {
+                if (push_frame(&st, FR_SKIP_CHROME)) {
+                    st.skip_chrome_depth++;
+                } else {
+                    st.overflow_name = name;
+                    st.overflow_nlen = nlen;
+                    st.overflow_depth = 1;
+                }
+                i = after;
+                continue;
             }
-            i = after;
-            continue;
         }
 
-        if (nlen == 5 && eq_ci(name, 5, "title", 5)) {
-            if (push_frame(&st, FR_TITLE)) st.title_depth++;
-        } else if (nlen == 4 && eq_ci(name, 4, "main", 4)) {
-            out->has_main_tag = 1;
-            push_frame(&st, FR_BLOCK);
-        } else if (nlen == 7 && eq_ci(name, 7, "article", 7)) {
-            out->has_main_tag = 1;
-            if (push_frame(&st, FR_ARTICLE)) st.article_depth++;
-        } else if (nlen == 2 && to_lower(name[0]) == 'h' && name[1] >= '1' && name[1] <= '6') {
-            if (!skipping(&st)) {
+        bool handled = true;
+        switch (tag_key) {
+        case (5U << 8) | 't':
+            if (eq_ci(name, 5, "title", 5)) {
+                if (push_frame(&st, FR_TITLE)) st.title_depth++;
+            } else if (eq_ci(name, 5, "table", 5)) {
                 md_ensure_nl(&st, 2);
-                if (!inline_only(&st)) {
-                    static const char HASHES[] = "######";
-                    begin_content(&st, &out->markdown);
-                    buf_push_bytes(&out->markdown, (const uint8_t *)HASHES, (size_t)(name[1] - '0'));
-                    buf_push_byte(&out->markdown, ' ');
+                if (push_frame(&st, FR_TABLE)) {
+                    st.table_depth++;
+                    if (st.table_depth == 1) {
+                        st.table_rows = 0;
+                        st.row_cols = 0;
+                        st.header_cols = 0;
+                    }
                 }
+            } else {
+                handled = false;
             }
-            push_frame(&st, FR_HEADING);
-        } else if (nlen == 1 && to_lower(name[0]) == 'p') {
+            break;
+        case (4U << 8) | 'm':
+            if (eq_ci(name, 4, "main", 4)) {
+                out->has_main_tag = 1;
+                push_frame(&st, FR_BLOCK);
+            } else {
+                handled = false;
+            }
+            break;
+        case (7U << 8) | 'a':
+            if (eq_ci(name, 7, "article", 7)) {
+                out->has_main_tag = 1;
+                if (push_frame(&st, FR_ARTICLE)) st.article_depth++;
+            } else {
+                handled = false;
+            }
+            break;
+        case (2U << 8) | 'h':
+            if (name[1] >= '1' && name[1] <= '6') {
+                if (!skipping(&st)) {
+                    md_ensure_nl(&st, 2);
+                    if (!inline_only(&st)) {
+                        static const char HASHES[] = "######";
+                        begin_content(&st, &out->markdown);
+                        buf_push_bytes(&out->markdown, (const uint8_t *)HASHES, (size_t)(name[1] - '0'));
+                        buf_push_byte(&out->markdown, ' ');
+                    }
+                }
+                push_frame(&st, FR_HEADING);
+            } else {
+                handled = false;
+            }
+            break;
+        case (1U << 8) | 'p':
             md_ensure_nl(&st, 2);
             push_frame(&st, FR_P);
-        } else if (eq_ci(name, nlen, "div", 3) || eq_ci(name, nlen, "section", 7)) {
-            Frame *f = push_frame(&st, FR_BLOCK);
-            if (f && lang_from_class(&attrs, "highlight-source-", st.hint_lang)) f->extra = 1;
-        } else if (eq_ci(name, nlen, "pre", 3)) {
-            if (push_frame(&st, FR_PRE)) {
-                if (st.pre_depth == 0) {
-                    reset_buf(&st.pre_buf);
-                    memcpy(st.pre_lang, st.hint_lang, sizeof(st.pre_lang));
-                    extract_code_lang(&attrs, true, st.pre_lang);
-                }
-                st.pre_depth++;
+            break;
+        case (3U << 8) | 'd':
+            if (eq_ci(name, 3, "div", 3)) {
+                Frame *f = push_frame(&st, FR_BLOCK);
+                if (f && lang_from_class(&attrs, "highlight-source-", st.hint_lang)) f->extra = 1;
+            } else if (eq_ci(name, 3, "del", 3)) {
+                open_mark(&st, FR_DEL);
+            } else {
+                handled = false;
             }
-        } else if (eq_ci(name, nlen, "code", 4)) {
-            if (push_frame(&st, FR_CODE)) {
-                if (st.pre_depth > 0 && st.pre_lang[0] == '\0') {
-                    extract_code_lang(&attrs, false, st.pre_lang);
-                } else if (st.pre_depth == 0 && st.code_depth == 0) {
-                    reset_buf(&st.code_buf);
-                }
-                st.code_depth++;
+            break;
+        case (7U << 8) | 's':
+            if (eq_ci(name, 7, "section", 7)) {
+                Frame *f = push_frame(&st, FR_BLOCK);
+                if (f && lang_from_class(&attrs, "highlight-source-", st.hint_lang)) f->extra = 1;
+            } else {
+                handled = false;
             }
-        } else if (eq_ci(name, nlen, "strong", 6) || (nlen == 1 && to_lower(name[0]) == 'b')) {
+            break;
+        case (3U << 8) | 'p':
+            if (eq_ci(name, 3, "pre", 3)) {
+                if (push_frame(&st, FR_PRE)) {
+                    if (st.pre_depth == 0) {
+                        reset_buf(&st.pre_buf);
+                        memcpy(st.pre_lang, st.hint_lang, sizeof(st.pre_lang));
+                        extract_code_lang(&attrs, true, st.pre_lang);
+                    }
+                    st.pre_depth++;
+                }
+            } else {
+                handled = false;
+            }
+            break;
+        case (4U << 8) | 'c':
+            if (eq_ci(name, 4, "code", 4)) {
+                if (push_frame(&st, FR_CODE)) {
+                    if (st.pre_depth > 0 && st.pre_lang[0] == '\0') {
+                        extract_code_lang(&attrs, false, st.pre_lang);
+                    } else if (st.pre_depth == 0 && st.code_depth == 0) {
+                        reset_buf(&st.code_buf);
+                    }
+                    st.code_depth++;
+                }
+            } else {
+                handled = false;
+            }
+            break;
+        case (6U << 8) | 's':
+            if (eq_ci(name, 6, "strong", 6)) {
+                open_mark(&st, FR_STRONG);
+            } else {
+                handled = false;
+            }
+            break;
+        case (1U << 8) | 'b':
             open_mark(&st, FR_STRONG);
-        } else if (eq_ci(name, nlen, "em", 2) || (nlen == 1 && to_lower(name[0]) == 'i')) {
+            break;
+        case (2U << 8) | 'e':
+            if (eq_ci(name, 2, "em", 2)) {
+                open_mark(&st, FR_EM);
+            } else {
+                handled = false;
+            }
+            break;
+        case (1U << 8) | 'i':
             open_mark(&st, FR_EM);
-        } else if (eq_ci(name, nlen, "del", 3) || (nlen == 1 && to_lower(name[0]) == 's')) {
+            break;
+        case (1U << 8) | 's':
             open_mark(&st, FR_DEL);
-        } else if (eq_ci(name, nlen, "ul", 2)) {
-            md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
-            if (push_frame(&st, FR_UL)) st.list_depth++;
-        } else if (eq_ci(name, nlen, "ol", 2)) {
-            uint32_t start_num = 1;
-            const AttrView *sv = find_attr(&attrs, "start", 5);
-            if (sv) {
-                uint32_t parsed = 0;
-                size_t k = 0;
-                while (k < sv->vlen && sv->val[k] >= '0' && sv->val[k] <= '9' && parsed < 100000) {
-                    parsed = parsed * 10 + (uint32_t)(sv->val[k++] - '0');
+            break;
+        case (2U << 8) | 'u':
+            if (eq_ci(name, 2, "ul", 2)) {
+                md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
+                if (push_frame(&st, FR_UL)) st.list_depth++;
+            } else {
+                handled = false;
+            }
+            break;
+        case (2U << 8) | 'o':
+            if (eq_ci(name, 2, "ol", 2)) {
+                uint32_t start_num = 1;
+                const AttrView *sv = find_attr(&attrs, "start", 5);
+                if (sv) {
+                    uint32_t parsed = 0;
+                    size_t k = 0;
+                    while (k < sv->vlen && sv->val[k] >= '0' && sv->val[k] <= '9' && parsed < 100000) {
+                        parsed = parsed * 10 + (uint32_t)(sv->val[k++] - '0');
+                    }
+                    if (k > 0 && parsed < 100000) start_num = parsed;
                 }
-                if (k > 0 && parsed < 100000) start_num = parsed;
+                md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
+                Frame *f = push_frame(&st, FR_OL);
+                if (f) {
+                    f->counter = start_num;
+                    st.list_depth++;
+                }
+            } else {
+                handled = false;
             }
-            md_ensure_nl(&st, st.list_depth == 0 ? 2 : 1);
-            Frame *f = push_frame(&st, FR_OL);
-            if (f) {
-                f->counter = start_num;
-                st.list_depth++;
+            break;
+        case (2U << 8) | 'l':
+            if (eq_ci(name, 2, "li", 2)) {
+                open_list_item(&st);
+            } else {
+                handled = false;
             }
-        } else if (eq_ci(name, nlen, "li", 2)) {
-            open_list_item(&st);
-        } else if (eq_ci(name, nlen, "blockquote", 10)) {
-            md_ensure_nl(&st, 2);
-            if (push_frame(&st, FR_QUOTE)) push_line_prefix(&st, "> ", 2);
-        } else if (nlen == 1 && to_lower(name[0]) == 'a') {
+            break;
+        case (10U << 8) | 'b':
+            if (eq_ci(name, 10, "blockquote", 10)) {
+                md_ensure_nl(&st, 2);
+                if (push_frame(&st, FR_QUOTE)) push_line_prefix(&st, "> ", 2);
+            } else {
+                handled = false;
+            }
+            break;
+        case (1U << 8) | 'a':
             out->anchor_count++;
-            bool outermost = st.anchor_depth == 0;
-            if (outermost && st.pre_depth == 0 && st.code_depth == 0) {
-                reset_buf(&st.anchor_text);
-                reset_buf(&st.anchor_href);
-                st.anchor_lead_space = st.pending_space;
-                st.anchor_has_block = false;
-                st.pending_space = false;
-            }
-            record_link(&st, &attrs, outermost);
-            if (push_frame(&st, FR_ANCHOR)) st.anchor_depth++;
-        } else if (eq_ci(name, nlen, "table", 5)) {
-            md_ensure_nl(&st, 2);
-            if (push_frame(&st, FR_TABLE)) {
-                st.table_depth++;
-                if (st.table_depth == 1) {
-                    st.table_rows = 0;
-                    st.row_cols = 0;
-                    st.header_cols = 0;
+            {
+                bool outermost = st.anchor_depth == 0;
+                if (outermost && st.pre_depth == 0 && st.code_depth == 0) {
+                    reset_buf(&st.anchor_text);
+                    reset_buf(&st.anchor_href);
+                    st.anchor_lead_space = st.pending_space;
+                    st.anchor_has_block = false;
+                    st.pending_space = false;
                 }
+                record_link(&st, &attrs, outermost);
+                if (push_frame(&st, FR_ANCHOR)) st.anchor_depth++;
             }
-        } else if (eq_ci(name, nlen, "tr", 2)) {
-            if (st.table_depth == 1) {
-                st.row_cols = 0;
+            break;
+        case (2U << 8) | 't':
+            if (eq_ci(name, 2, "tr", 2)) {
+                if (st.table_depth == 1) {
+                    st.row_cols = 0;
+                }
+                push_frame(&st, FR_TR);
+            } else if (eq_ci(name, 2, "td", 2) || eq_ci(name, 2, "th", 2)) {
+                if (st.table_depth == 1 && !skipping(&st) && !inline_only(&st)) {
+                    if (st.row_cols == 0) md_ensure_nl(&st, 1);
+                    md_str(&st, st.row_cols == 0 ? "| " : " | ");
+                    st.row_cols++;
+                    st.pending_space = false;
+                }
+                if (push_frame(&st, FR_CELL) && st.table_depth > 0) st.cell_depth++;
+            } else {
+                handled = false;
             }
-            push_frame(&st, FR_TR);
-        } else if (eq_ci(name, nlen, "td", 2) || eq_ci(name, nlen, "th", 2)) {
-            if (st.table_depth == 1 && !skipping(&st) && !inline_only(&st)) {
-                if (st.row_cols == 0) md_ensure_nl(&st, 1);
-                md_str(&st, st.row_cols == 0 ? "| " : " | ");
-                st.row_cols++;
-                st.pending_space = false;
+            break;
+        case (2U << 8) | 'd':
+            if (eq_ci(name, 2, "dl", 2)) {
+                push_frame(&st, FR_DL);
+            } else if (eq_ci(name, 2, "dt", 2)) {
+                md_ensure_nl(&st, 1);
+                Frame *f = push_frame(&st, FR_DT);
+                if (f && !skipping(&st) && st.strong_depth == 0 && st.pre_depth == 0 &&
+                    st.code_depth == 0 && st.title_depth == 0) {
+                    st.strong_depth++;
+                    f->target = active_text_buf(&st);
+                    st.pending_marks[st.pending_mark_count++] = (uint16_t)(st.sp - 1);
+                }
+            } else if (eq_ci(name, 2, "dd", 2)) {
+                push_frame(&st, FR_DD);
+            } else {
+                handled = false;
             }
-            if (push_frame(&st, FR_CELL) && st.table_depth > 0) st.cell_depth++;
-        } else if (eq_ci(name, nlen, "dl", 2)) {
-            push_frame(&st, FR_DL);
-        } else if (eq_ci(name, nlen, "dt", 2)) {
-            md_ensure_nl(&st, 1);
-            Frame *f = push_frame(&st, FR_DT);
-            if (f && !skipping(&st) && st.strong_depth == 0 && st.pre_depth == 0 &&
-                st.code_depth == 0 && st.title_depth == 0) {
-                st.strong_depth++;
-                f->target = active_text_buf(&st);
-                st.pending_marks[st.pending_mark_count++] = (uint16_t)(st.sp - 1);
-            }
-        } else if (eq_ci(name, nlen, "dd", 2)) {
-            push_frame(&st, FR_DD);
-        } else if (!self_close) {
+            break;
+        default:
+            handled = false;
+            break;
+        }
+        if (!handled && !self_close) {
             push_frame(&st, FR_OTHER);
         }
 

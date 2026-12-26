@@ -179,6 +179,7 @@ mod ffi {
         pub(crate) fn rc_asm_find_byte(buf: *const u8, len: usize, needle: u8) -> usize;
         pub(crate) fn rc_asm_find_html_delim(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_find_text_break(buf: *const u8, len: usize) -> usize;
+        pub(crate) fn rc_asm_find_prose_special(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_ascii_lower(src: *const u8, len: usize, dst: *mut u8);
         pub(crate) fn rc_asm_popcnt_xor64(a: u64, b: u64) -> u32;
         pub(crate) fn rc_asm_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
@@ -322,9 +323,9 @@ pub fn strip_html_fast(html: &str, max_bytes: usize) -> (String, bool) {
     #[cfg(rc_has_native_kernels)]
     if native_active() {
         let cap = max_bytes.min(html.len().saturating_add(16));
-        let mut dst = vec![0u8; cap];
+        let mut dst = Vec::with_capacity(cap);
         let mut out_len = 0usize;
-        // SAFETY: `dst` holds `cap` writable bytes and `out_len` is valid.
+        // SAFETY: `dst` has `cap` writable spare bytes and `out_len` is valid.
         let rc = unsafe {
             ffi::rc_c_strip_html_fast(
                 html.as_ptr(),
@@ -334,7 +335,9 @@ pub fn strip_html_fast(html: &str, max_bytes: usize) -> (String, bool) {
                 &mut out_len,
             )
         };
-        dst.truncate(out_len.min(cap));
+        let written = out_len.min(cap);
+        // SAFETY: `rc_c_strip_html_fast` initialized `0..written` in `dst`.
+        unsafe { dst.set_len(written) };
         let text = String::from_utf8(dst)
             .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
         return (text, rc != 0);
@@ -374,6 +377,28 @@ pub fn find_text_break(buf: &[u8]) -> usize {
     buf.iter()
         .position(|&b| matches!(b, b'<' | b'&' | 0))
         .unwrap_or(buf.len())
+}
+
+#[inline]
+pub fn find_prose_special(buf: &[u8]) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_asm_find_prose_special(buf.as_ptr(), buf.len()) };
+    }
+    scalar::find_prose_special(buf)
+}
+
+#[inline]
+pub fn ascii_lower_into(src: &[u8], dst: &mut [u8]) {
+    assert!(dst.len() >= src.len(), "dst buffer smaller than src");
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `src` is valid for `src.len()` bytes and `dst` is valid for `src.len()` writable bytes.
+        unsafe { ffi::rc_asm_ascii_lower(src.as_ptr(), src.len(), dst.as_mut_ptr()) };
+        return;
+    }
+    scalar::ascii_lower(src, &mut dst[..src.len()]);
 }
 
 #[inline]
@@ -456,6 +481,11 @@ pub mod scalar {
             .position(|&b| matches!(b, b'<' | b'&' | 0))
             .unwrap_or(buf.len())
     }
+    pub fn find_prose_special(buf: &[u8]) -> usize {
+        buf.iter()
+            .position(|&b| matches!(b, b' ' | b'\n' | b'\t' | b'\r' | b'\x0c' | b'|'))
+            .unwrap_or(buf.len())
+    }
     pub fn ascii_lower(src: &[u8], dst: &mut [u8]) {
         for (o, &b) in dst.iter_mut().zip(src.iter()) {
             *o = if b.is_ascii_uppercase() { b | 0x20 } else { b };
@@ -479,8 +509,7 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
     let is_sep = |b: u8| b <= 0x20 || b",.;:!?()[]{}\"'/\\|<>=+*".contains(&b);
     let mut acc = [0i64; 64];
     let mut features = 0usize;
-    let mut add = |feature: &[u8]| {
-        let h = scalar_xxh64(feature, SEED);
+    let mut add_hash = |h: u64| {
         for (bit, slot) in acc.iter_mut().enumerate() {
             *slot += if (h >> bit) & 1 == 1 { 1 } else { -1 };
         }
@@ -496,7 +525,16 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
             let run = &buf[start..i];
             // Longer CJK runs advance one 3-byte character at a time.
             let step = if run.len() > 6 { 3 } else { 1 };
-            run.windows(3).step_by(step).for_each(&mut add);
+            for trigram in run.windows(3).step_by(step) {
+                let x = (u64::from(trigram[0])
+                    | (u64::from(trigram[1]) << 8)
+                    | (u64::from(trigram[2]) << 16))
+                    ^ SEED;
+                let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                add_hash(x ^ (x >> 31));
+            }
         } else if is_sep(buf[i]) {
             i += 1;
         } else {
@@ -505,7 +543,7 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
             }
             let token = buf[start..i.min(start + MAX_TOKEN)].to_ascii_lowercase();
             if token.len() >= 2 {
-                add(&token);
+                add_hash(scalar_xxh64(&token, SEED));
             }
         }
     }
@@ -1091,5 +1129,47 @@ mod tests {
         let y: Vec<f32> = (0..97).map(|i| (i as f32 * 0.2).cos()).collect();
         assert!((dot_f32(&x, &y) - scalar::dot_f32(&x, &y)).abs() < 1e-4);
         assert!((norm2_f32(&x) - scalar::dot_f32(&x, &x)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn find_prose_special_and_unrolled_kernels_match_scalar() {
+        let targets = *b" \n\t\r\x0c|";
+        for len in 0usize..=128 {
+            let clean = vec![b'a'; len];
+            assert_eq!(find_prose_special(&clean), len, "clean len={len}");
+            assert_eq!(find_html_delim(&clean), len, "delim clean len={len}");
+            assert_eq!(find_text_break(&clean), len, "break clean len={len}");
+
+            let mut upper = vec![b'A'; len];
+            for (idx, b) in upper.iter_mut().enumerate() {
+                *b = if idx % 3 == 0 {
+                    b'A' + (idx % 26) as u8
+                } else {
+                    b'0' + (idx % 10) as u8
+                };
+            }
+            let mut dst = vec![0u8; len];
+            ascii_lower_into(&upper, &mut dst);
+            assert_eq!(
+                dst,
+                upper.to_ascii_lowercase(),
+                "ascii_lower_into len={len}"
+            );
+
+            for &t in &targets {
+                for pos in [0, 1, 15, 16, 31, 32, 33, 63, 64, 65, len.saturating_sub(1)] {
+                    if pos >= len {
+                        continue;
+                    }
+                    let mut buf = vec![b'x'; len];
+                    buf[pos] = t;
+                    assert_eq!(
+                        find_prose_special(&buf),
+                        scalar::find_prose_special(&buf),
+                        "len={len} pos={pos} target={t:#x}"
+                    );
+                }
+            }
+        }
     }
 }
