@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026.12.27
+
+### Native Engine & Performance (`rustcrawl-native`)
+- Enabled the Markdown fast path inside table cells with upfront buffer reservation and inline `|` escaping, added contiguous non-whitespace run copying (`copy_run`), batched safe byte runs in URL/link/image emission, and replaced attribute-name branch loops with `ATTR_NAME_STOP_LUT`
+- Added `-falign-functions=64` in `build.rs`, inlined `hamming64` in Rust, gated `ascii_lower_*` FFI on slices >= 64 bytes, added a `std::str::from_utf8` fast path in `buf_to_string`, and replaced per-token heap allocation in `scalar_simhash64` with a stack buffer
+- Added a full-parity pure-Rust fallback module (`fallback.rs`) for non-native builds
+
+### Crawler, Extraction & Resilience (`rustcrawl-engine`)
+- Optimized `RunStore` and `WatchStore`: `Arc`-shared items and snapshots, lock-free size counting and LCS diffing, coalesced `spawn_blocking` persistence, and `RunStore::run_total()`
+- Added a bounded 30s-TTL validated DNS cache in `PolicyResolver`, preallocated `read_capped` buffers from `content_length`, and moved valid UTF-8 bodies without copying in `decode_body`
+- Sliced text bodies to the byte budget before copying and fence computation in `render_text_document`, reused tracked token counts in `chunk_markdown`, eliminated tracking-param and keyword allocations, and parsed sitemap URLs once
+- Hardened fetch, crawl, watch, extraction, PDF, filter, and robots paths
+
+### Server, CLI, Firecrawl & MCP (`rustcrawl`)
+- Parallelized MCP HTTP JSON-RPC batches and Firecrawl `/v1/extract` (capped at 8 concurrent, preserving input order)
+- Eliminated per-request `String` allocation on existing rate-limit buckets, throttled full-table `retain` sweeps, aligned no-token `--trust-proxy-headers` XFF hop selection, offloaded watch recording to `spawn_blocking`, and built NDJSON lines in a single buffer
+- Hardened `rustcrawl update`, Docker release workflow, and benchmark harness
+
 ## 2026.12.26
 
 ### Native Engine & Performance (`rustcrawl-native`)
