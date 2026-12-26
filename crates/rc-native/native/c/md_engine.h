@@ -62,6 +62,8 @@ void rc_asm_ascii_lower(const uint8_t *src, size_t len, uint8_t *dst);
 uint32_t rc_asm_popcnt_xor64(uint64_t a, uint64_t b);
 float rc_asm_dot_f32(const float *a, const float *b, size_t n);
 float rc_asm_norm2_f32(const float *a, size_t n);
+uint64_t rc_asm_xxh64(const uint8_t *buf, size_t len, uint64_t seed);
+void rc_asm_simhash_acc64(int32_t acc[64], uint64_t h);
 
 /* C11 routines from md_engine.c */
 uint64_t rc_c_xxh64(const uint8_t *buf, size_t len, uint64_t seed);

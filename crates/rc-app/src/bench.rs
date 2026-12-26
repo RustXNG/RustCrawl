@@ -172,7 +172,24 @@ fn run_inner() -> io::Result<()> {
     writeln!(
         out,
         "{:<28} {:>10.2} {:>10.2} {:>10.3}",
-        "xxh64 (C11)", s.median_gb_s, s.median_us, s.iqr_us
+        "xxh64 (ASM x86_64)", s.median_gb_s, s.median_us, s.iqr_us
+    )?;
+
+    let s = measure(bytes.len(), 2000, || {
+        black_box(rc_native::scalar::simhash64(black_box(bytes)));
+    });
+    writeln!(
+        out,
+        "{:<28} {:>10.2} {:>10.2} {:>10.3}",
+        "simhash64 (Rust scalar)", s.median_gb_s, s.median_us, s.iqr_us
+    )?;
+    let s = measure(bytes.len(), 2000, || {
+        black_box(rc_native::simhash64(black_box(bytes)));
+    });
+    writeln!(
+        out,
+        "{:<28} {:>10.2} {:>10.2} {:>10.3}",
+        "simhash64 (C11+AVX2)", s.median_gb_s, s.median_us, s.iqr_us
     )?;
 
     writeln!(

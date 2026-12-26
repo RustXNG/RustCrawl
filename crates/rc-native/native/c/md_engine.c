@@ -15,28 +15,19 @@
 #define RC_MAX_PRE_BYTES (256 * 1024)
 #define RC_MAX_INLINE_BYTES (16 * 1024)
 
-static inline uint64_t read_le64(const uint8_t *p) {
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline uint32_t read_le32(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline uint64_t rotl64(uint64_t x, int r) {
-    return (x << r) | (x >> (64 - r));
-}
-
 static inline uint8_t to_lower(uint8_t c) {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 0x20) : c;
 }
 
+/* 256-entry LUT for HTML ASCII whitespace: {' ', '\t', '\n', '\r', '\f'}. */
+static const uint8_t WS_LUT[256] = {
+    /* 0x00..0x0F */ 0,0,0,0,0,0,0,0, 0,1,1,0,1,1,0,0,
+    /* 0x10..0x1F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    /* 0x20..0x2F */ 1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+};
+
 static inline bool is_ws(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    return WS_LUT[c] != 0;
 }
 
 /* 256-entry LUT for tag/attribute name characters: [A-Za-z0-9_:-]. */
@@ -204,69 +195,8 @@ static void buf_set_once_decoded(RcBuf *dst, const uint8_t *src, size_t len) {
 
 /* --- XXH64 + SimHash64 --- */
 
-static const uint64_t XXH_P1 = 0x9E3779B185EBCA87ULL;
-static const uint64_t XXH_P2 = 0xC2B2AE3D27D4EB4FULL;
-static const uint64_t XXH_P3 = 0x165667B19E3779F9ULL;
-static const uint64_t XXH_P4 = 0x85EBCA77C2B2AE63ULL;
-static const uint64_t XXH_P5 = 0x27D4EB2F165667C5ULL;
-
-static inline uint64_t xxh_round(uint64_t acc, uint64_t input) {
-    acc += input * XXH_P2;
-    acc = rotl64(acc, 31);
-    acc *= XXH_P1;
-    return acc;
-}
-
-static inline uint64_t xxh_merge(uint64_t acc, uint64_t val) {
-    acc ^= xxh_round(0, val);
-    return acc * XXH_P1 + XXH_P4;
-}
-
 uint64_t rc_c_xxh64(const uint8_t *buf, size_t len, uint64_t seed) {
-    size_t i = 0;
-    uint64_t h;
-    if (len >= 32) {
-        uint64_t v1 = seed + XXH_P1 + XXH_P2;
-        uint64_t v2 = seed + XXH_P2;
-        uint64_t v3 = seed;
-        uint64_t v4 = seed - XXH_P1;
-        while (i + 32 <= len) {
-            v1 = xxh_round(v1, read_le64(buf + i));
-            v2 = xxh_round(v2, read_le64(buf + i + 8));
-            v3 = xxh_round(v3, read_le64(buf + i + 16));
-            v4 = xxh_round(v4, read_le64(buf + i + 24));
-            i += 32;
-        }
-        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
-        h = xxh_merge(h, v1);
-        h = xxh_merge(h, v2);
-        h = xxh_merge(h, v3);
-        h = xxh_merge(h, v4);
-    } else {
-        h = seed + XXH_P5;
-    }
-    h += (uint64_t)len;
-    while (i + 8 <= len) {
-        h ^= xxh_round(0, read_le64(buf + i));
-        h = rotl64(h, 27) * XXH_P1 + XXH_P4;
-        i += 8;
-    }
-    if (i + 4 <= len) {
-        h ^= (uint64_t)read_le32(buf + i) * XXH_P1;
-        h = rotl64(h, 23) * XXH_P2 + XXH_P3;
-        i += 4;
-    }
-    while (i < len) {
-        h ^= (uint64_t)buf[i] * XXH_P5;
-        h = rotl64(h, 11) * XXH_P1;
-        i++;
-    }
-    h ^= h >> 33;
-    h *= XXH_P2;
-    h ^= h >> 29;
-    h *= XXH_P3;
-    h ^= h >> 32;
-    return h;
+    return rc_asm_xxh64(buf, len, seed);
 }
 
 /* 256-entry LUT for SimHash word separators. */
@@ -289,7 +219,7 @@ static inline bool is_word_sep(uint8_t c) {
 }
 
 uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
-    int64_t acc[64];
+    _Alignas(32) int32_t acc[64];
     memset(acc, 0, sizeof(acc));
     uint64_t features = 0;
     size_t i = 0;
@@ -308,10 +238,7 @@ uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
                     x += 0x9E3779B97F4A7C15ULL;
                     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
                     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-                    uint64_t h = x ^ (x >> 31);
-                    for (int b = 0; b < 64; ++b) {
-                        acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
-                    }
+                    rc_asm_simhash_acc64(acc, x ^ (x >> 31));
                     ++features;
                 }
             }
@@ -330,15 +257,12 @@ uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
             ++i;
         }
         if (tlen >= 2) {
-            uint64_t h = rc_c_xxh64(tok, tlen, 0x51A7A540ULL);
-            for (int b = 0; b < 64; ++b) {
-                acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
-            }
+            rc_asm_simhash_acc64(acc, rc_asm_xxh64(tok, tlen, 0x51A7A540ULL));
             ++features;
         }
     }
     if (features == 0) {
-        return rc_c_xxh64(buf, len, 0);
+        return rc_asm_xxh64(buf, len, 0);
     }
     uint64_t out = 0;
     for (int b = 0; b < 64; ++b) {
@@ -671,7 +595,6 @@ typedef struct Frame {
 
 typedef struct ParserState {
     RcDoc *doc;
-    Frame stack[RC_MAX_DEPTH];
     size_t sp;
     uint16_t open_kinds[FR_DD + 1]; /* frames on the stack, per kind */
     uint32_t open_mask;             /* FR_BIT of every kind with a non-zero count */
@@ -681,7 +604,6 @@ typedef struct ParserState {
     const uint8_t *overflow_name;
     size_t overflow_nlen;
     size_t overflow_depth;
-    uint16_t pending_marks[RC_MAX_DEPTH];
     size_t pending_mark_count;
     uint32_t skip_chrome_depth;
     uint32_t article_depth;
@@ -714,6 +636,9 @@ typedef struct ParserState {
     RcBuf anchor_text;
     RcBuf raw;
     RcBuf url;
+    /* Placed last so initialization memset skips the ~21 KiB stack arrays. */
+    Frame stack[RC_MAX_DEPTH];
+    uint16_t pending_marks[RC_MAX_DEPTH];
 } ParserState;
 
 static inline bool skipping(const ParserState *st) {
@@ -779,6 +704,10 @@ static void md_flush_nl(ParserState *st) {
 static void md_write(ParserState *st, const uint8_t *src, size_t len) {
     RcBuf *md = &st->doc->markdown;
     md_flush_nl(st);
+    if (st->prefix_len == 0) {
+        buf_push_bytes(md, src, len);
+        return;
+    }
     size_t i = 0;
     while (i < len && !md->truncated) {
         size_t end = i;
@@ -829,53 +758,117 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
         buf_push_bytes(dst, src, len);
         return;
     }
-    bool started = false;
     if (dst == &st->anchor_text) {
-        for (size_t i = 0; i < len && !dst->truncated; ++i) {
+        size_t i = 0;
+        while (i < len && WS_LUT[src[i]]) {
+            st->pending_space = true;
+            ++i;
+        }
+        if (i >= len || dst->truncated) {
+            return;
+        }
+        begin_content(st, dst);
+        if (dst->truncated) {
+            return;
+        }
+        size_t rem = len - i;
+        bool esc_pipe = st->cell_depth > 0;
+        if (dst->len + 2 * rem <= dst->limit && buf_reserve(dst, 2 * rem)) {
+            uint8_t *out = dst->data + dst->len;
+            const uint8_t *p = src + i;
+            const uint8_t *end = src + len;
+            while (p < end) {
+                uint8_t c = *p++;
+                if (!WS_LUT[c]) {
+                    if ((esc_pipe && c == '|') || c == '[' || c == ']' || c == '\\') {
+                        *out++ = '\\';
+                    }
+                    *out++ = c;
+                } else {
+                    while (p < end && WS_LUT[*p]) {
+                        ++p;
+                    }
+                    if (p < end) {
+                        *out++ = ' ';
+                    } else {
+                        st->pending_space = true;
+                    }
+                }
+            }
+            dst->len = (size_t)(out - dst->data);
+            return;
+        }
+        for (; i < len && !dst->truncated; ++i) {
             uint8_t c = src[i];
-            if (is_ws(c)) {
+            if (WS_LUT[c]) {
                 st->pending_space = true;
-                continue;
+            } else {
+                if (st->pending_space) {
+                    begin_content(st, dst);
+                    if (dst->truncated) break;
+                }
+                if ((esc_pipe && c == '|') || c == '[' || c == ']' || c == '\\') {
+                    buf_push_byte(dst, '\\');
+                }
+                buf_push_byte(dst, c);
             }
-            if (!started || st->pending_space) {
-                begin_content(st, dst);
-                started = true;
-            }
-            if ((st->cell_depth > 0 && c == '|') || c == '[' || c == ']' || c == '\\') {
-                buf_push_byte(dst, '\\');
-            }
-            buf_push_byte(dst, c);
         }
         return;
     }
+
     size_t i = 0;
-    while (i < len && !dst->truncated) {
-        size_t run = rc_asm_find_prose_special(src + i, len - i);
-        if (run > 0) {
-            if (!started || st->pending_space) {
-                begin_content(st, dst);
-                started = true;
-            }
-            buf_push_bytes(dst, src + i, run);
-            i += run;
-            if (i >= len || dst->truncated) {
-                break;
+    while (i < len && WS_LUT[src[i]]) {
+        st->pending_space = true;
+        ++i;
+    }
+    if (i >= len || dst->truncated) {
+        return;
+    }
+
+    begin_content(st, dst);
+    if (dst->truncated) {
+        return;
+    }
+
+    size_t rem = len - i;
+    bool escape_pipe = (st->cell_depth > 0 && dst != &st->doc->title);
+    if (!escape_pipe && dst->len + rem + 2 <= dst->limit && buf_reserve(dst, rem + 2)) {
+        uint8_t *out = dst->data + dst->len;
+        const uint8_t *p = src + i;
+        const uint8_t *end = src + len;
+        while (p < end) {
+            uint8_t c = *p++;
+            if (!WS_LUT[c]) {
+                *out++ = c;
+            } else {
+                while (p < end && WS_LUT[*p]) {
+                    ++p;
+                }
+                if (p < end) {
+                    *out++ = ' ';
+                } else {
+                    st->pending_space = true;
+                }
             }
         }
+        dst->len = (size_t)(out - dst->data);
+        return;
+    }
+
+    for (; i < len && !dst->truncated; ++i) {
         uint8_t c = src[i];
-        if (is_ws(c)) {
+        if (WS_LUT[c]) {
             st->pending_space = true;
         } else {
-            if (!started || st->pending_space) {
+            if (st->pending_space) {
                 begin_content(st, dst);
-                started = true;
+                if (dst->truncated) break;
             }
-            if (st->cell_depth > 0 && dst != &st->doc->title) {
+            if (escape_pipe && c == '|') {
                 buf_push_byte(dst, '\\');
             }
             buf_push_byte(dst, c);
         }
-        ++i;
     }
 }
 
@@ -1573,25 +1566,27 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                       int only_main, size_t max_md_bytes, RcDoc *out) {
     memset(out, 0, sizeof(*out));
     size_t md_limit = max_md_bytes > 0 ? max_md_bytes : (4 * 1024 * 1024);
-    buf_init(&out->markdown, len < 4096 ? len + 64 : 4096, md_limit);
-    buf_init(&out->title, 128, RC_MAX_META_BYTES);
-    buf_init(&out->description, 256, RC_MAX_META_BYTES);
-    buf_init(&out->canonical, 128, RC_MAX_META_BYTES);
-    buf_init(&out->base_href, 128, RC_MAX_META_BYTES);
-    buf_init(&out->language, 16, 128);
-    buf_init(&out->author, 64, RC_MAX_META_BYTES);
-    buf_init(&out->published, 64, 256);
-    buf_init(&out->modified, 64, 256);
-    buf_init(&out->image, 128, RC_MAX_META_BYTES);
-    buf_init(&out->robots, 64, 256);
-    buf_init(&out->meta_refresh, 128, RC_MAX_META_BYTES);
-    buf_init(&out->links, 1024, RC_MAX_LINKS_BYTES);
-    buf_init(&out->json_ld, 512, RC_MAX_JSONLD_BYTES);
+    size_t md_init = len / 2 + 256;
+    if (md_init > md_limit) md_init = md_limit;
+    buf_init(&out->markdown, md_init, md_limit);
+    buf_init(&out->title, 0, RC_MAX_META_BYTES);
+    buf_init(&out->description, 0, RC_MAX_META_BYTES);
+    buf_init(&out->canonical, 0, RC_MAX_META_BYTES);
+    buf_init(&out->base_href, 0, RC_MAX_META_BYTES);
+    buf_init(&out->language, 0, 128);
+    buf_init(&out->author, 0, RC_MAX_META_BYTES);
+    buf_init(&out->published, 0, 256);
+    buf_init(&out->modified, 0, 256);
+    buf_init(&out->image, 0, RC_MAX_META_BYTES);
+    buf_init(&out->robots, 0, 256);
+    buf_init(&out->meta_refresh, 0, RC_MAX_META_BYTES);
+    buf_init(&out->links, 0, RC_MAX_LINKS_BYTES);
+    buf_init(&out->json_ld, 0, RC_MAX_JSONLD_BYTES);
     buf_init(&out->feeds, 0, RC_MAX_META_BYTES);
     buf_init(&out->alternates, 0, RC_MAX_META_BYTES);
 
     ParserState st;
-    memset(&st, 0, sizeof(st));
+    memset(&st, 0, offsetof(ParserState, stack));
     st.doc = out;
     buf_init(&st.pre_buf, 0, RC_MAX_PRE_BYTES);
     buf_init(&st.code_buf, 0, RC_MAX_INLINE_BYTES);
@@ -1664,19 +1659,39 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             continue;
         }
         out->tag_count++;
-        size_t gt = scan_tag_attrs(html, len, ne, &attrs);
-        if (attrs.count > out->max_tag_attrs) {
-            out->max_tag_attrs = attrs.count;
-        }
-        if (attrs.overflow) {
-            out->max_tag_attrs = RC_MAX_ATTRS + 1;
-            free_scratch(&st);
-            rc_doc_free(out);
-            return -1;
-        }
-        size_t after = (gt < len && html[gt] == '>') ? (gt + 1) : len;
         const uint8_t *name = html + ns;
-        bool self_close = gt > ne && gt < len && html[gt - 1] == '/';
+        if (is_close && ne < len && html[ne] == '>') {
+            if (st.overflow_depth > 0) {
+                if (same_name(name, nlen, st.overflow_name, st.overflow_nlen)) {
+                    st.overflow_depth--;
+                }
+            } else {
+                handle_close_tag(&st, name, nlen);
+            }
+            i = ne + 1;
+            continue;
+        }
+        size_t after;
+        bool self_close;
+        if (!is_close && ne < len && html[ne] == '>') {
+            attrs.count = 0;
+            attrs.overflow = false;
+            after = ne + 1;
+            self_close = false;
+        } else {
+            size_t gt = scan_tag_attrs(html, len, ne, &attrs);
+            if (attrs.count > out->max_tag_attrs) {
+                out->max_tag_attrs = attrs.count;
+            }
+            if (attrs.overflow) {
+                out->max_tag_attrs = RC_MAX_ATTRS + 1;
+                free_scratch(&st);
+                rc_doc_free(out);
+                return -1;
+            }
+            after = (gt < len && html[gt] == '>') ? (gt + 1) : len;
+            self_close = gt > ne && gt < len && html[gt - 1] == '/';
+        }
 
         if (!is_close && nlen == 6 && eq_ci(name, 6, "script", 6)) {
             out->script_count++;
@@ -2118,36 +2133,69 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
     while (i < src_len && !out.truncated) {
         size_t rel = rc_asm_find_text_break(src + i, src_len - i);
         if (rel > 0) {
-            for (size_t k = 0; k < rel && !out.truncated; ++k) {
-                uint8_t c = src[i + k];
-                if (is_ws(c)) {
-                    if (c == '\n') {
-                        if (pending_nl < 2) pending_nl++;
-                    } else {
-                        pending_space = true;
-                    }
-                    continue;
-                }
-                if (out.len > 0) {
-                    if (out.len >= out.cap) {
-                        out.truncated = 1;
-                        break;
-                    }
-                    if (pending_nl > 0) {
-                        out.data[out.len++] = '\n';
-                        if (pending_nl > 1 && out.len < out.cap) {
-                            out.data[out.len++] = '\n';
+            if (out.cap - out.len >= rel + 2) {
+                const uint8_t *p = src + i;
+                const uint8_t *end = p + rel;
+                uint8_t *dst_p = out.data + out.len;
+                uint8_t *dst_start = out.data;
+                while (p < end) {
+                    uint8_t c = *p;
+                    if (WS_LUT[c]) {
+                        ++p;
+                        if (c == '\n') {
+                            if (pending_nl < 2) pending_nl++;
+                        } else {
+                            pending_space = true;
                         }
-                        if (out.len >= out.cap) { out.truncated = 1; break; }
-                    } else if (pending_space) {
-                        out.data[out.len++] = ' ';
-                        if (out.len >= out.cap) { out.truncated = 1; break; }
+                        continue;
                     }
+                    if (dst_p > dst_start) {
+                        if (pending_nl > 0) {
+                            *dst_p++ = '\n';
+                            if (pending_nl > 1) *dst_p++ = '\n';
+                        } else if (pending_space) {
+                            *dst_p++ = ' ';
+                        }
+                    }
+                    pending_nl = 0;
+                    pending_space = false;
+                    do {
+                        *dst_p++ = *p++;
+                    } while (p < end && !WS_LUT[*p]);
                 }
-                pending_nl = 0;
-                pending_space = false;
-                if (out.len >= out.cap) { out.truncated = 1; break; }
-                out.data[out.len++] = c;
+                out.len = (size_t)(dst_p - dst_start);
+            } else {
+                for (size_t k = 0; k < rel && !out.truncated; ++k) {
+                    uint8_t c = src[i + k];
+                    if (WS_LUT[c]) {
+                        if (c == '\n') {
+                            if (pending_nl < 2) pending_nl++;
+                        } else {
+                            pending_space = true;
+                        }
+                        continue;
+                    }
+                    if (out.len > 0) {
+                        if (out.len >= out.cap) {
+                            out.truncated = 1;
+                            break;
+                        }
+                        if (pending_nl > 0) {
+                            out.data[out.len++] = '\n';
+                            if (pending_nl > 1 && out.len < out.cap) {
+                                out.data[out.len++] = '\n';
+                            }
+                            if (out.len >= out.cap) { out.truncated = 1; break; }
+                        } else if (pending_space) {
+                            out.data[out.len++] = ' ';
+                            if (out.len >= out.cap) { out.truncated = 1; break; }
+                        }
+                    }
+                    pending_nl = 0;
+                    pending_space = false;
+                    if (out.len >= out.cap) { out.truncated = 1; break; }
+                    out.data[out.len++] = c;
+                }
             }
             i += rel;
             if (i >= src_len || out.truncated) break;
@@ -2188,8 +2236,9 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             size_t ne = ns;
             while (ne < src_len && is_name_char(src[ne])) ne++;
             size_t nlen = ne - ns;
-            size_t gt = ne;
-            while (gt < src_len && src[gt] != '>') gt++;
+            size_t gt = (ne < src_len && src[ne] == '>')
+                ? ne
+                : ne + rc_asm_find_byte(src + ne, src_len - ne, '>');
             size_t after = gt < src_len ? gt + 1 : src_len;
             if (!is_close && nlen > 0 &&
                 (eq_ci(src + ns, nlen, "script", 6) ||
