@@ -64,5 +64,6 @@ payload = json.loads(sys.argv[1])
 expected = sys.argv[2]
 assert payload.get("status") == "ok", f"unexpected status: {payload!r}"
 assert payload.get("version") == expected, f"version mismatch: {payload.get('version')!r} != {expected!r}"
+assert payload.get("native_active") is True, f"expected native_active=True, got: {payload.get('native_active')!r}"
 print(f"smoke ok: version={expected} native_active={payload.get('native_active')}")
 PY

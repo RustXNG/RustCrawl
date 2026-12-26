@@ -8,6 +8,7 @@
 - [ ] `cargo test --locked --workspace`
 - [ ] `cargo test --locked -p rustcrawl-native --no-default-features`
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings`
+- [ ] `cargo deny --locked check`
 - [ ] ASan + UBSan check (if modifying `crates/rc-native/native/`)
 - [ ] Benchmark output attached with CPU model (if modifying hot paths)
 

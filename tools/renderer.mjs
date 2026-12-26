@@ -5,6 +5,7 @@
 
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
+import { pathToFileURL } from 'node:url';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const TIMEOUT_MS = 12_000;
@@ -119,18 +120,31 @@ async function main() {
     process.stderr.write('playwright package not installed; run `npm install playwright`\n');
     process.exit(3);
   }
-  const browser = await playwright.chromium.launch({ headless: true });
+  const proxyServer =
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy;
+  const browser = await playwright.chromium.launch({
+    headless: true,
+    ...(proxyServer ? { proxy: { server: proxyServer } } : {}),
+  });
   try {
-    const ctx = await browser.newContext({ javaScriptEnabled: true });
-    const page = await ctx.newPage();
-    page.on('websocket', (ws) => ws.close());
-    await page.route('**/*', async (route) => {
+    const ctx = await browser.newContext({
+      javaScriptEnabled: true,
+      serviceWorkers: 'block',
+    });
+    await ctx.route('**/*', async (route) => {
       if (await isPublicUrl(route.request().url())) {
         await route.continue();
       } else {
         await route.abort();
       }
     });
+    const page = await ctx.newPage();
+    page.on('websocket', (ws) => ws.close());
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS });
     await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
     const html = await page.content();
@@ -145,7 +159,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     process.stderr.write(`${err?.message || err}\n`);
     process.exit(1);

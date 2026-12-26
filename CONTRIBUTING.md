@@ -14,6 +14,7 @@ cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo test --locked -p rustcrawl-native --no-default-features
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo deny --locked check
 ```
 
 For changes under `crates/rc-native/native/`, also run the ASan + UBSan step in `.github/workflows/ci.yml`.
