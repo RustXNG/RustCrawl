@@ -14,6 +14,9 @@ pub fn is_tracking_param(name: &str) -> bool {
                 | b"yclid"
                 | b"ref_src"
                 | b"igshid"
+                | b"_ga"
+                | b"mkt_tok"
+                | b"_hsenc"
         )
 }
 
@@ -27,7 +30,7 @@ pub fn normalize(raw: &str) -> Option<String> {
     url.set_fragment(None);
     let _ = url.set_username("");
     let _ = url.set_password(None);
-    if url.query().is_some() {
+    if url.query_pairs().any(|(k, _)| is_tracking_param(&k)) {
         let kept: Vec<(String, String)> = url
             .query_pairs()
             .filter(|(k, _)| !is_tracking_param(k))
@@ -77,4 +80,22 @@ pub fn resolve_href(base: &Url, raw: &str) -> Option<String> {
     }
     let joined = base.join(t).ok()?;
     normalize(joined.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_raw_query_unless_removing_tracking() {
+        for url in [
+            "https://example.org/?a=%20%2f&bare&x=~",
+            "https://example.org/?",
+        ] {
+            assert_eq!(normalize(url).as_deref(), Some(url));
+        }
+        assert_eq!(
+            normalize("https://example.org/?_GA=a&mkt_tok=b&_hsenc=c&keep=d").unwrap(),
+            "https://example.org/?keep=d"
+        );
+    }
 }

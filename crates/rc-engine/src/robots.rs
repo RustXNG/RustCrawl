@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-const MAX_RULES: usize = 1024;
-const MAX_PATTERN_LEN: usize = 256;
 const MAX_MATCH_STEPS: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -74,7 +72,7 @@ impl Robots {
                 }
                 "allow" | "disallow" => {
                     saw_rule = true;
-                    if val.is_empty() || val.len() > MAX_PATTERN_LEN {
+                    if val.is_empty() {
                         continue;
                     }
                     let rule = Rule {
@@ -82,8 +80,8 @@ impl Robots {
                         allow: field == "allow",
                     };
                     match group {
-                        Group::Spec if spec_rules.len() < MAX_RULES => spec_rules.push(rule),
-                        Group::Wild if wild_rules.len() < MAX_RULES => wild_rules.push(rule),
+                        Group::Spec => spec_rules.push(rule),
+                        Group::Wild => wild_rules.push(rule),
                         _ => {}
                     }
                 }
@@ -133,7 +131,7 @@ impl Robots {
         let mut best_len = 0;
         let mut best_allow = true;
         for r in &self.rules {
-            if wildcard_match(&r.pattern, &norm) {
+            if wildcard_match(&r.pattern, &norm, !r.allow) {
                 let len = r.pattern.len();
                 if len > best_len || (len == best_len && r.allow) {
                     best_len = len;
@@ -183,7 +181,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+fn wildcard_match(pattern: &str, text: &str, on_exhaustion: bool) -> bool {
     let anchored = pattern.ends_with('$');
     let p = if anchored {
         &pattern[..pattern.len() - 1]
@@ -199,7 +197,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     while ti < t.len() {
         steps += 1;
         if steps > MAX_MATCH_STEPS {
-            return false;
+            return on_exhaustion;
         }
         if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
@@ -247,5 +245,29 @@ mod tests {
         let path = format!("/{}", "a".repeat(4000));
         let _ = parsed.is_allowed(&path);
         assert!(t0.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn exhausted_matches_only_restrict_access() {
+        let path = format!("/{}", "a".repeat(5000));
+        for rules in ["Disallow: /*b$", "Disallow: /\nAllow: /*b$"] {
+            assert!(
+                !Robots::parse(&format!("User-agent: *\n{rules}"), "rustcrawl").is_allowed(&path)
+            );
+        }
+    }
+    #[test]
+    fn keeps_long_and_late_rules() {
+        let path = format!("/{}", "a".repeat(300));
+        let r = Robots::parse(
+            &format!(
+                "User-agent: *\nDisallow: {path}\n{}Disallow: /late",
+                "Disallow: /other\n".repeat(1024)
+            ),
+            "rustcrawl",
+        );
+        assert!(!r.is_allowed(&path));
+        assert!(!r.is_allowed("/late"));
+        assert!(r.is_allowed(&path[..256]));
     }
 }

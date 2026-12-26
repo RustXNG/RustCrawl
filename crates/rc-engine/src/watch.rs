@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
@@ -51,6 +52,7 @@ const MAX_LCS_LINES: usize = 256;
 pub struct WatchStore {
     inner: Arc<RwLock<BTreeMap<String, StoredSnapshot>>>,
     path: Option<PathBuf>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl Default for WatchStore {
@@ -61,18 +63,27 @@ impl Default for WatchStore {
 
 impl WatchStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
+        let mut writable = true;
         let initial = match persist_path.as_deref() {
             Some(p) if p.exists() => match std::fs::read(p) {
                 Ok(b) => match serde_json::from_slice::<BTreeMap<String, StoredSnapshot>>(&b) {
                     Ok(m) => m,
                     Err(e) => {
-                        tracing::warn!(
-                            "watch file parse failed (starting empty without overwriting until write): {e}"
-                        );
+                        let mut backup = p.as_os_str().to_owned();
+                        backup.push(format!(
+                            ".corrupt-{}",
+                            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                        ));
+                        tracing::warn!("watch file parse failed: {e}");
+                        if let Err(err) = std::fs::rename(p, backup) {
+                            writable = false;
+                            tracing::warn!("watch backup failed, disabling persistence: {err}");
+                        }
                         BTreeMap::new()
                     }
                 },
                 Err(e) => {
+                    writable = false;
                     tracing::warn!("watch file read failed: {e}");
                     BTreeMap::new()
                 }
@@ -81,7 +92,8 @@ impl WatchStore {
         };
         Self {
             inner: Arc::new(RwLock::new(initial)),
-            path: persist_path,
+            path: persist_path.filter(|_| writable),
+            pending: Arc::default(),
         }
     }
 
@@ -203,20 +215,31 @@ impl WatchStore {
                 text: preview,
             },
         );
-        let to_save = self
-            .path
-            .as_ref()
-            .and_then(|p| serde_json::to_vec(&*map).ok().map(|b| (p.clone(), b)));
         drop(map);
-        if let Some((path, data)) = to_save {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(move || {
-                    if let Err(e) = save_atomic_bytes(&path, &data) {
-                        tracing::warn!("watch persist failed: {e}");
+        if let Some(path) = self.path.clone()
+            && self.pending.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            let store = self.clone();
+            let persist = move || loop {
+                // Only the first writer starts a worker. Changes during I/O trigger another pass.
+                let batch = store.pending.load(Ordering::Acquire);
+                let snapshot = store.inner.read().expect("watch lock poisoned").clone();
+                match serde_json::to_vec(&snapshot) {
+                    Ok(data) => {
+                        if let Err(e) = save_atomic_bytes(&path, &data) {
+                            tracing::warn!("watch persist failed: {e}");
+                        }
                     }
-                });
-            } else if let Err(e) = save_atomic_bytes(&path, &data) {
-                tracing::warn!("watch persist failed: {e}");
+                    Err(e) => tracing::warn!("watch serialization failed: {e}"),
+                }
+                if store.pending.fetch_sub(batch, Ordering::AcqRel) == batch {
+                    break;
+                }
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(persist);
+            } else {
+                persist();
             }
         }
         entry
@@ -331,5 +354,49 @@ mod tests {
         let r2 = store.record("https://example.com", true, "h2", "s2", "NEW\na\nb\nc\nd");
         assert_eq!(r2.status, DiffStatus::Changed);
         assert_eq!(r2.diff.as_deref(), Some("+ NEW"));
+    }
+
+    #[test]
+    fn quarantines_corruption_and_persists_latest_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-watch-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.json");
+        std::fs::write(&path, b"{bad").unwrap();
+        let store = WatchStore::new(Some(path.clone()));
+        assert!(!path.exists());
+        let backup = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        assert!(
+            backup
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("store.json.corrupt-")
+        );
+        assert_eq!(std::fs::read(backup.path()).unwrap(), b"{bad");
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for i in 0..100 {
+                    store.record_with_validators(
+                        "page",
+                        true,
+                        "h",
+                        "s",
+                        "text",
+                        Some(i.to_string()),
+                        None,
+                    );
+                }
+            });
+        let loaded = WatchStore::new(Some(path.clone()));
+        assert_eq!(loaded.validators("page", true).0.as_deref(), Some("99"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(backup.path()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

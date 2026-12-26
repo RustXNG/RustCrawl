@@ -47,7 +47,7 @@ impl Selector {
 
     fn matches(&self, tag: &str, id_val: Option<&str>, class_val: Option<&str>) -> bool {
         if let Some(t) = &self.tag
-            && t != tag
+            && !t.eq_ignore_ascii_case(tag)
         {
             return false;
         }
@@ -89,8 +89,8 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
     let mut out = String::with_capacity(len.min(1024 * 1024));
 
     #[derive(Clone)]
-    struct Frame {
-        tag: String,
+    struct Frame<'a> {
+        tag: &'a str,
         inc: bool,
         exc: bool,
         head: bool,
@@ -159,7 +159,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
             continue;
         }
 
-        let tag_lower = html[ns..ne].to_ascii_lowercase();
+        let tag = &html[ns..ne];
         let gt = find_tag_end(bytes, ne);
         let end = if gt < len { gt + 1 } else { len };
         let tag_slice = &html[i..end];
@@ -167,7 +167,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         if is_close {
             let was_emitting = emitting(inc_depth, exc_depth, head_depth);
             let mut matched = false;
-            if let Some(pos) = stack.iter().rposition(|f| f.tag == tag_lower) {
+            if let Some(pos) = stack.iter().rposition(|f| f.tag.eq_ignore_ascii_case(tag)) {
                 matched = true;
                 while stack.len() > pos {
                     let f = stack.pop().unwrap();
@@ -182,25 +182,21 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
                     }
                 }
             }
-            if matched && (was_emitting || emitting(inc_depth, exc_depth, head_depth)) {
+            if matched && was_emitting {
                 out.push_str(tag_slice);
             }
             i = end;
             continue;
         }
 
-        let is_void = is_void_tag(&tag_lower) || (gt > ne && bytes[gt - 1] == b'/');
+        let is_void = is_void_tag(tag) || (gt > ne && bytes[gt - 1] == b'/');
         let attr_str = &html[ne..gt.min(len)];
         let id_val = extract_attr(attr_str, "id");
         let class_val = extract_attr(attr_str, "class");
 
-        let hit_inc = includes
-            .iter()
-            .any(|s| s.matches(&tag_lower, id_val, class_val));
-        let hit_exc = excludes
-            .iter()
-            .any(|s| s.matches(&tag_lower, id_val, class_val));
-        let hit_head = tag_lower == "head";
+        let hit_inc = includes.iter().any(|s| s.matches(tag, id_val, class_val));
+        let hit_exc = excludes.iter().any(|s| s.matches(tag, id_val, class_val));
+        let hit_head = tag.eq_ignore_ascii_case("head");
 
         if is_void {
             if !hit_exc && (emitting(inc_depth, exc_depth, head_depth) || hit_inc) {
@@ -222,7 +218,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
                 head_depth += 1;
             }
             stack.push(Frame {
-                tag: tag_lower.clone(),
+                tag,
                 inc: hit_inc,
                 exc: hit_exc,
                 head: hit_head,
@@ -234,14 +230,17 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         i = end;
 
         // Skip raw-text elements safely until their closing tag.
-        if matches!(tag_lower.as_str(), "script" | "style" | "noscript") {
-            let close_pat = format!("</{tag_lower}");
+        if let Some(pat) = ["</script", "</style", "</noscript"]
+            .into_iter()
+            .find(|p| tag.eq_ignore_ascii_case(&p[2..]))
+        {
             let mut scan = i;
             let mut found_end = len;
             while let Some(rel_lt) = bytes[scan..].iter().position(|&b| b == b'<') {
                 let p = scan + rel_lt;
-                if p + close_pat.len() <= len
-                    && html[p..p + close_pat.len()].eq_ignore_ascii_case(&close_pat)
+                if bytes
+                    .get(p..p + pat.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()))
                 {
                     found_end = p;
                     break;
@@ -295,7 +294,7 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
         }
         if i >= len || bytes[i] != b'=' {
             if i == ks {
-                i += 1;
+                i += attrs[i..].chars().next().unwrap().len_utf8();
             }
             continue;
         }
@@ -333,23 +332,12 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn is_void_tag(t: &str) -> bool {
-    matches!(
-        t,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .iter()
+    .any(|name| t.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -365,5 +353,17 @@ mod tests {
         assert!(out.contains("a.png"), "{out}");
         assert!(!out.contains("NAV"), "{out}");
         assert!(!out.contains("AD"), "{out}");
+    }
+    #[test]
+    fn raw_text_and_attributes_are_utf8_safe() {
+        let html = "<script>a<éééééééééé</script><DIV é class='ad'>x</div><BR>ok";
+        assert_eq!(
+            filter_html_tags(html, &[], &["div.ad".into()]),
+            "<script>a<éééééééééé</script><BR>ok"
+        );
+        assert_eq!(
+            filter_html_tags("<SCRIPT>a<éééééééééé</script>ok", &[], &["script".into()]),
+            "ok"
+        );
     }
 }

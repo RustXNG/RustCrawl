@@ -1166,7 +1166,6 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "flate2",
- "futures",
  "getrandom 0.4.4",
  "quick-xml",
  "regex",

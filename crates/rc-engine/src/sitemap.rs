@@ -108,15 +108,21 @@ pub async fn discover_site(
             queue.push((format!("{origin}/sitemap.xml"), DiscoverySource::Sitemap));
         }
 
-        let mut followed = 0usize;
+        let mut visited = BTreeSet::new();
         while let Some((sm_url, source)) = queue.pop() {
-            if followed >= MAX_SITEMAPS || urls.len() >= limit || Instant::now() >= deadline {
+            let Some(key) = normalize(&sm_url) else {
+                continue;
+            };
+            if visited.contains(&key) {
+                continue;
+            }
+            if visited.len() >= MAX_SITEMAPS || urls.len() >= limit || Instant::now() >= deadline {
                 if !queue.is_empty() || urls.len() >= limit {
                     truncated = true;
                 }
                 break;
             }
-            followed += 1;
+            visited.insert(key);
             if !in_scope(&sm_url) {
                 errors.push(format!("{sm_url}: skipped out-of-scope sitemap"));
                 continue;
@@ -138,7 +144,9 @@ pub async fn discover_site(
             };
             let xml = match resp.payload {
                 Payload::Text { body, .. } | Payload::Html { body, .. } => body.into_bytes(),
-                Payload::Binary { bytes, .. } if sm_url.ends_with(".gz") => {
+                Payload::Binary { bytes, .. }
+                    if sm_url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) =>
+                {
                     let dec = GzDecoder::new(bytes.as_slice());
                     let mut buf = Vec::new();
                     if dec.take(MAX_GZ_BYTES + 1).read_to_end(&mut buf).is_err()
@@ -253,58 +261,167 @@ pub struct SitemapParsed {
 
 pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
     let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(true);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Element {
+        Root,
+        Entry,
+        Loc,
+        Lastmod,
+        Other,
+    }
+    let mut stack = Vec::new();
+    let mut text = String::new();
     let mut is_index = false;
-    let mut in_loc = false;
-    let mut in_lastmod = false;
     let mut loc = None;
     let mut lastmod = None;
     let mut out = Vec::new();
     let mut hit_cap = false;
-    let mut buf = Vec::new();
+    let mut entry_prefix = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "sitemapindex" => is_index = true,
-                "loc" => in_loc = true,
-                "lastmod" => in_lastmod = true,
-                _ => {}
-            },
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "loc" => in_loc = false,
-                "lastmod" => in_lastmod = false,
-                "url" | "sitemap" => {
-                    if let Some(u) = loc.take() {
-                        if out.len() < limit {
-                            out.push((u, lastmod.take()));
-                        } else {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let prefix = e.name().prefix().map(|p| p.into_inner());
+                let element = match (stack.last(), e.local_name().as_ref()) {
+                    (None, "sitemapindex") => {
+                        is_index = true;
+                        Element::Root
+                    }
+                    (None, "urlset") => Element::Root,
+                    (Some(Element::Root) | None, "url" | "sitemap") => {
+                        entry_prefix = prefix.map(str::to_owned);
+                        Element::Entry
+                    }
+                    (Some(Element::Entry), "loc") if prefix == entry_prefix.as_deref() => {
+                        Element::Loc
+                    }
+                    (Some(Element::Entry), "lastmod") if prefix == entry_prefix.as_deref() => {
+                        Element::Lastmod
+                    }
+                    _ => Element::Other,
+                };
+                if matches!(element, Element::Loc | Element::Lastmod) {
+                    text.clear();
+                }
+                stack.push(element);
+            }
+            Ok(Event::End(_)) => match stack.pop() {
+                Some(Element::Loc) if !text.trim().is_empty() => loc = Some(text.trim().to_owned()),
+                Some(Element::Lastmod) if !text.trim().is_empty() => {
+                    lastmod = Some(text.trim().to_owned())
+                }
+                Some(Element::Entry) => {
+                    if let Some(url) = loc.take() {
+                        if out.len() >= limit {
                             hit_cap = true;
                             break;
                         }
-                    } else {
-                        lastmod = None;
+                        out.push((url, lastmod.take()));
                     }
+                    lastmod = None;
                 }
                 _ => {}
             },
-            Ok(Event::Text(e)) => {
-                let s = e.xml10_content().into_owned();
-                if in_loc && !s.is_empty() {
-                    loc = Some(s);
-                } else if in_lastmod && !s.is_empty() {
-                    lastmod = Some(s);
+            Ok(event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)))
+                if matches!(stack.last(), Some(Element::Loc | Element::Lastmod)) =>
+            {
+                match event {
+                    Event::Text(e) => text.push_str(&e.xml10_content()),
+                    Event::CData(e) => text.push_str(&e.xml10_content()),
+                    Event::GeneralRef(e) => {
+                        text.push(match &*e {
+                            "amp" => '&',
+                            "lt" => '<',
+                            "gt" => '>',
+                            "quot" => '"',
+                            "apos" => '\'',
+                            _ => e.resolve_char_ref().ok().flatten().ok_or_else(|| {
+                                Error::ParseLimit("invalid sitemap reference".into())
+                            })?,
+                        })
+                    }
+                    _ => unreachable!(),
                 }
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(Error::ParseLimit(format!("invalid sitemap XML: {e}"))),
             _ => {}
         }
-        buf.clear();
     }
     Ok(SitemapParsed {
         is_index,
         entries: out,
         truncated: hit_cap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_page_loc_and_joins_xml_fragments() {
+        let xml=br#"<urlset><url><loc> https://example.com/?a=1&amp;b=2 </loc><image:image><image:loc>image</image:loc></image:image><image:loc>other</image:loc></url>
+<url><loc>x<![CDATA[y&]]>&lt;&gt;&apos;&quot;&#97;&#x62;</loc><lastmod> 2026 </lastmod></url></urlset>"#;
+        assert_eq!(
+            parse_sitemap_xml(xml, 2).unwrap().entries,
+            vec![
+                ("https://example.com/?a=1&b=2".into(), None),
+                ("xy&<>'\"ab".into(), Some("2026".into()))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn visits_self_referencing_index_once_and_detects_gzip_without_suffix() {
+        use axum::{Router, routing::get};
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let index = format!(
+            "<sitemapindex><sitemap><loc>{base}/nested</loc></sitemap><sitemap><loc>{base}/sitemap.xml</loc></sitemap></sitemapindex>"
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        write!(gz, "<urlset><url><loc>{base}/page</loc></url></urlset>").unwrap();
+        let data = gz.finish().unwrap();
+        let app = Router::new()
+            .route(
+                "/sitemap.xml",
+                get(move || async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    index
+                }),
+            )
+            .route(
+                "/nested",
+                get(move || async move { ([("content-type", "application/xml")], data) }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = FetchClient::new(crate::net::FetchConfig {
+            allow_private_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let report = discover_site(
+            &client,
+            &base,
+            &DiscoverOpts {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(report.urls.len(), 1);
+        assert_eq!(report.urls[0].url, format!("{base}/page"));
+        assert!(!report.truncated);
+    }
 }

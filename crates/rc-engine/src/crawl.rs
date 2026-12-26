@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
-use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::doc::{Document, ExtractMode, ParseOpts, parse_html_document, render_text_document};
@@ -188,7 +188,8 @@ pub async fn run_crawl(
     });
     let mut seen: BTreeSet<String> = BTreeSet::from([norm_seed.clone()]);
     let mut hashes: Vec<u64> = Vec::new();
-    let mut next_allowed: HashMap<String, Instant> = HashMap::new();
+    let next_allowed = Arc::new(std::sync::Mutex::new(HashMap::<String, Instant>::new()));
+    let mut canonical_urls = BTreeSet::new();
     let (mut fetched, mut duplicates, mut errors, mut scheduled) = (0usize, 0usize, 0usize, 0usize);
     let mut truncated = false;
 
@@ -221,135 +222,138 @@ pub async fn run_crawl(
         }
     }
 
-    while !frontier.is_empty() && scheduled < limit && Instant::now() < deadline {
-        if cancel.load(AtomicOrdering::Relaxed) || tx.is_closed() {
+    let mut tasks = JoinSet::new();
+    let cancelled = async {
+        while !cancel.load(AtomicOrdering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::pin!(cancelled);
+    loop {
+        if cancel.load(AtomicOrdering::Relaxed) || tx.is_closed() || Instant::now() >= deadline {
             truncated = true;
             break;
         }
-        let batch_cap = concurrency.min(limit - scheduled);
-        let mut batch = Vec::with_capacity(batch_cap);
-        while batch.len() < batch_cap
+        while tasks.len() < concurrency
+            && scheduled < limit
             && let Some(item) = frontier.pop()
         {
-            batch.push(item);
-        }
-        scheduled += batch.len();
-
-        let mut futs = FuturesUnordered::new();
-        for item in batch {
-            // Reserve per-host dispatch slot before spawning so concurrent items cannot bypass Crawl-delay.
-            let mut wait_for = Duration::ZERO;
-            if let Ok(u) = Url::parse(&item.url)
-                && let Some(host) = u.host_str()
-            {
-                let delay = client
-                    .robots_for(&u)
-                    .await
-                    .crawl_delay()
-                    .unwrap_or(Duration::ZERO);
-                if !delay.is_zero() {
-                    let now = Instant::now();
-                    let slot = next_allowed.entry(host.to_string()).or_insert(now);
-                    if *slot > now {
-                        wait_for = *slot - now;
-                        *slot += delay;
-                    } else {
-                        *slot = now + delay;
-                    }
-                }
+            if canonical_urls.contains(&item.url) {
+                continue;
             }
-            let c = client.clone();
-            let o = opts.clone();
-            let url_owned = item.url.clone();
-            let cancel_c = cancel.clone();
-            futs.push(async move {
-                if !wait_for.is_zero() {
-                    tokio::time::sleep(wait_for).await;
+            scheduled += 1;
+            let client = client.clone();
+            let opts = opts.clone();
+            let slots = next_allowed.clone();
+            tasks.spawn(async move {
+                if let Ok(url) = Url::parse(&item.url)
+                    && let Some(host) = url.host_str()
+                    && let Some(delay) = client.robots_for(&url).await.crawl_delay()
+                    && !delay.is_zero()
+                {
+                    let start = {
+                        let mut hosts = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = Instant::now();
+                        let slot = hosts.entry(host.to_owned()).or_insert(now);
+                        let start = (*slot).max(now);
+                        *slot = start + delay;
+                        start
+                    };
+                    tokio::time::sleep_until(start.into()).await;
                 }
-                if cancel_c.load(AtomicOrdering::Relaxed) {
-                    return (
-                        url_owned.clone(),
-                        (
-                            PageResult::Error {
-                                url: url_owned,
-                                depth: item.depth,
-                                code: "cancelled".into(),
-                                message: "crawl cancelled".into(),
-                            },
-                            Vec::new(),
-                        ),
-                    );
-                }
-                let res = fetch_one(&c, &url_owned, item.depth, &o).await;
-                (url_owned, res)
+                fetch_one(&client, &item.url, item.depth, &opts).await
             });
         }
-
-        while let Some((_done_url, (page, follow))) = futs.next().await {
-            match page {
-                PageResult::Ok {
-                    depth,
-                    elapsed_ms,
-                    doc,
-                } => {
-                    // Reject redirected final URLs that escaped crawl scope.
-                    if depth > 0 && !in_scope(&doc.url) {
-                        continue;
+        if tasks.is_empty() {
+            break;
+        }
+        // Dropping the set cancels all pending host delays and requests.
+        let joined = tokio::select! {
+            _ = &mut cancelled => None,
+            _ = tx.closed() => None,
+            _ = tokio::time::sleep_until(deadline.into()) => None,
+            result = tasks.join_next() => result,
+        };
+        let Some(result) = joined else {
+            truncated = true;
+            break;
+        };
+        let (page, follow) =
+            result.map_err(|e| Error::Network(format!("crawl task failed: {e}")))?;
+        match page {
+            PageResult::Ok {
+                depth,
+                elapsed_ms,
+                doc,
+            } => {
+                // Reject redirected final URLs that escaped crawl scope.
+                if depth > 0 && !in_scope(&doc.url) {
+                    continue;
+                }
+                seen.insert(doc.url.clone());
+                if let Some(canonical) = doc.meta.canonical.as_deref().and_then(normalize)
+                    && in_scope(&canonical)
+                    && let (Ok(page), Ok(target)) = (Url::parse(&doc.url), Url::parse(&canonical))
+                    && same_origin(&page, &target)
+                {
+                    seen.insert(canonical.clone());
+                    canonical_urls.insert(canonical);
+                }
+                let sh = if opts.dedupe_simhash && doc.content.len() >= 64 {
+                    u64::from_str_radix(&doc.simhash64, 16).ok()
+                } else {
+                    None
+                };
+                let is_dup = depth > 0
+                    && sh.is_some_and(|v| {
+                        hashes
+                            .iter()
+                            .any(|&p| rc_native::hamming64(p, v) <= opts.simhash_threshold)
+                    });
+                if is_dup {
+                    duplicates += 1;
+                    let _ = tx
+                        .send(PageResult::Duplicate {
+                            url: doc.url,
+                            depth,
+                            simhash64: doc.simhash64,
+                        })
+                        .await;
+                } else {
+                    if let Some(v) = sh {
+                        hashes.push(v);
                     }
-                    seen.insert(doc.url.clone());
-                    let sh = u64::from_str_radix(&doc.simhash64, 16).ok();
-                    let is_dup = opts.dedupe_simhash
-                        && depth > 0
-                        && sh.is_some_and(|v| {
-                            hashes
-                                .iter()
-                                .any(|&p| rc_native::hamming64(p, v) <= opts.simhash_threshold)
-                        });
-                    if is_dup {
-                        duplicates += 1;
-                        let _ = tx
-                            .send(PageResult::Duplicate {
-                                url: doc.url,
-                                depth,
-                                simhash64: doc.simhash64,
-                            })
-                            .await;
-                    } else {
-                        if let Some(v) = sh {
-                            hashes.push(v);
-                        }
-                        fetched += 1;
-                        if depth < max_depth {
-                            for next in follow {
-                                if seen.len() >= 10_000 {
-                                    break;
-                                }
-                                if in_scope(&next) && seen.insert(next.clone()) {
-                                    frontier.push(Entry {
-                                        priority: 1_000u32.saturating_sub((depth as u32 + 1) * 50),
-                                        depth: depth + 1,
-                                        url: next,
-                                    });
-                                }
+                    fetched += 1;
+                    if depth < max_depth {
+                        for next in follow {
+                            if seen.len() >= 10_000 {
+                                break;
+                            }
+                            if in_scope(&next) && seen.insert(next.clone()) {
+                                frontier.push(Entry {
+                                    priority: 1_000u32.saturating_sub((depth as u32 + 1) * 50),
+                                    depth: depth + 1,
+                                    url: next,
+                                });
                             }
                         }
-                        let _ = tx
-                            .send(PageResult::Ok {
-                                depth,
-                                elapsed_ms,
-                                doc,
-                            })
-                            .await;
                     }
+                    let _ = tx
+                        .send(PageResult::Ok {
+                            depth,
+                            elapsed_ms,
+                            doc,
+                        })
+                        .await;
                 }
-                err @ PageResult::Error { .. } => {
-                    errors += 1;
-                    let _ = tx.send(err).await;
-                }
-                dup @ PageResult::Duplicate { .. } => {
-                    duplicates += 1;
-                    let _ = tx.send(dup).await;
-                }
+            }
+            err @ PageResult::Error { .. } => {
+                errors += 1;
+                let _ = tx.send(err).await;
+            }
+            dup @ PageResult::Duplicate { .. } => {
+                duplicates += 1;
+                let _ = tx.send(dup).await;
             }
         }
     }
@@ -500,5 +504,161 @@ async fn fetch_one(
             },
             Vec::new(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::FetchConfig;
+    use axum::{Router, response::Html, routing::get};
+
+    async fn site(app: Router) -> (FetchClient, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = FetchClient::new(FetchConfig {
+            allow_private_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+        (client, url)
+    }
+
+    #[tokio::test]
+    async fn refills_before_slow_peer_and_keeps_short_pages() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = gate.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { Html("<a href='/a'>A</a><a href='/b'>B</a><a href='/c'>C</a>") }),
+            )
+            .route(
+                "/a",
+                get(move || async move {
+                    gate.notified().await;
+                    Html("<p>tiny</p>")
+                }),
+            )
+            .route("/b", get(|| async { Html("<p>tiny</p>") }))
+            .route(
+                "/c",
+                get(move || async move {
+                    release.notify_one();
+                    Html("<p>tiny</p>")
+                }),
+            );
+        let (client, url) = site(app).await;
+        let opts = CrawlOpts {
+            use_sitemaps: false,
+            concurrency: 2,
+            deadline: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let summary = run_crawl(&client, &url, &opts, Arc::default(), tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            (summary.fetched, summary.duplicates, summary.errors),
+            (4, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_skips_queued_target_only_within_origin_and_scope() {
+        let app=Router::new()
+.route("/",get(||async{Html("<a href='/alias'>Alias</a><a href='/target'>Target</a><a href='/x'>X</a><a href='/y'>Y</a>")}))
+.route("/alias",get(||async{Html("<head><link rel='canonical' href='/target#frag'></head><p>Alias</p>")}))
+.route("/x",get(||async{Html("<head><link rel='canonical' href='https://other.invalid/'></head><p>X</p>")}))
+.route("/y",get(||async{Html("<head><link rel='canonical' href='/excluded'></head><p>Y</p>")}));
+        let (client, url) = site(app).await;
+        let opts = CrawlOpts {
+            use_sitemaps: false,
+            concurrency: 1,
+            allow_external: true,
+            exclude: vec!["excluded".into()],
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let summary = run_crawl(&client, &url, &opts, Arc::default(), tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            (summary.discovered, summary.fetched, summary.errors),
+            (5, 4, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn host_delay_stops_at_deadline_or_cancel() {
+        for explicit in [false, true] {
+            let app = Router::new()
+                .route(
+                    "/robots.txt",
+                    get(|| async { "User-agent: *\nCrawl-delay: 30\n" }),
+                )
+                .route("/", get(|| async { Html("<a href='/later'>next</a>") }));
+            let (client, url) = site(app).await;
+            let opts = CrawlOpts {
+                use_sitemaps: false,
+                deadline: if explicit {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_millis(500)
+                },
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(8);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let task =
+                tokio::spawn(
+                    async move { run_crawl(&client, &url, &opts, flag, tx).await.unwrap() },
+                );
+            assert!(matches!(rx.recv().await, Some(PageResult::Ok { .. })));
+            if explicit {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+            let summary = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(summary.truncated);
+            assert_eq!((summary.fetched, summary.errors), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn simhash_starts_at_64_bytes() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    Html("<a href='/a'>A</a><a href='/b'>B</a><a href='/c'>C</a><a href='/d'>D</a>")
+                }),
+            )
+            .route("/a", get(|| async { "a".repeat(63) }))
+            .route("/b", get(|| async { "a".repeat(63) }))
+            .route("/c", get(|| async { "a".repeat(64) }))
+            .route("/d", get(|| async { "a".repeat(64) }));
+        let (client, url) = site(app).await;
+        let opts = CrawlOpts {
+            use_sitemaps: false,
+            simhash_threshold: 0,
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let summary = run_crawl(&client, &url, &opts, Arc::default(), tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            (summary.fetched, summary.duplicates, summary.errors),
+            (4, 1, 0)
+        );
     }
 }
