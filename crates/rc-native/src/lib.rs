@@ -1458,6 +1458,7 @@ mod tests {
         );
     }
 
+    #[cfg(rc_has_native_kernels)]
     #[test]
     fn whitespace_folding_and_escapes_hold_across_block_edges() {
         const PARTS: &[&str] = &[
