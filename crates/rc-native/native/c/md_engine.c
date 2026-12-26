@@ -18,6 +18,131 @@
 #define RC_MAX_PRE_BYTES (256 * 1024)
 #define RC_MAX_INLINE_BYTES (16 * 1024)
 
+#ifdef __AVX2__
+static inline __attribute__((always_inline)) size_t inline_find_byte(const uint8_t *buf, size_t len,
+                                                                     uint8_t needle) {
+    size_t i = 0;
+    if (len >= 32) {
+        const __m256i v_needle = _mm256_set1_epi8((char)needle);
+        for (; i + 64 <= len; i += 64) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
+            uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_needle));
+            if (m0) return i + (size_t)__builtin_ctz(m0);
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32));
+            uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_needle));
+            if (m1) return i + 32 + (size_t)__builtin_ctz(m1);
+        }
+        if (i + 32 <= len) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_needle));
+            if (m) return i + (size_t)__builtin_ctz(m);
+            i += 32;
+        }
+        if (i < len) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + len - 32));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_needle));
+            if (m) return (len - 32) + (size_t)__builtin_ctz(m);
+            return len;
+        }
+        return len;
+    }
+    if (len >= 16) {
+        const __m128i v_needle = _mm_set1_epi8((char)needle);
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)buf);
+        uint32_t m0 = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v0, v_needle));
+        if (m0) return (size_t)__builtin_ctz(m0);
+        if (len > 16) {
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(buf + len - 16));
+            uint32_t m1 = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v1, v_needle));
+            if (m1) return (len - 16) + (size_t)__builtin_ctz(m1);
+        }
+        return len;
+    }
+    for (; i < len; ++i) {
+        if (buf[i] == needle) return i;
+    }
+    return len;
+}
+
+static inline __attribute__((always_inline)) size_t inline_find_text_break(const uint8_t *buf,
+                                                                           size_t len) {
+    size_t i = 0;
+    if (len >= 32) {
+        const __m256i v_lt = _mm256_set1_epi8('<');
+        const __m256i v_amp = _mm256_set1_epi8('&');
+        const __m256i v_nul = _mm256_setzero_si256();
+        for (; i + 64 <= len; i += 64) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
+            __m256i eq0 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_lt), _mm256_cmpeq_epi8(v0, v_amp)),
+                _mm256_cmpeq_epi8(v0, v_nul));
+            uint32_t m0 = (uint32_t)_mm256_movemask_epi8(eq0);
+            if (m0) return i + (size_t)__builtin_ctz(m0);
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32));
+            __m256i eq1 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_lt), _mm256_cmpeq_epi8(v1, v_amp)),
+                _mm256_cmpeq_epi8(v1, v_nul));
+            uint32_t m1 = (uint32_t)_mm256_movemask_epi8(eq1);
+            if (m1) return i + 32 + (size_t)__builtin_ctz(m1);
+        }
+        if (i + 32 <= len) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
+            __m256i eq = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lt), _mm256_cmpeq_epi8(v, v_amp)),
+                _mm256_cmpeq_epi8(v, v_nul));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+            if (m) return i + (size_t)__builtin_ctz(m);
+            i += 32;
+        }
+        if (i < len) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + len - 32));
+            __m256i eq = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lt), _mm256_cmpeq_epi8(v, v_amp)),
+                _mm256_cmpeq_epi8(v, v_nul));
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+            if (m) return (len - 32) + (size_t)__builtin_ctz(m);
+            return len;
+        }
+        return len;
+    }
+    if (len >= 16) {
+        const __m128i v_lt = _mm_set1_epi8('<');
+        const __m128i v_amp = _mm_set1_epi8('&');
+        const __m128i v_nul = _mm_setzero_si128();
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)buf);
+        __m128i eq0 = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v0, v_lt), _mm_cmpeq_epi8(v0, v_amp)),
+            _mm_cmpeq_epi8(v0, v_nul));
+        uint32_t m0 = (uint32_t)_mm_movemask_epi8(eq0);
+        if (m0) return (size_t)__builtin_ctz(m0);
+        if (len > 16) {
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(buf + len - 16));
+            __m128i eq1 = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v1, v_lt), _mm_cmpeq_epi8(v1, v_amp)),
+                _mm_cmpeq_epi8(v1, v_nul));
+            uint32_t m1 = (uint32_t)_mm_movemask_epi8(eq1);
+            if (m1) return (len - 16) + (size_t)__builtin_ctz(m1);
+        }
+        return len;
+    }
+    for (; i < len; ++i) {
+        uint8_t c = buf[i];
+        if (c == '<' || c == '&' || c == 0) return i;
+    }
+    return len;
+}
+#else
+static inline __attribute__((always_inline)) size_t inline_find_byte(const uint8_t *buf, size_t len,
+                                                                     uint8_t needle) {
+    return rc_asm_find_byte(buf, len, needle);
+}
+
+static inline __attribute__((always_inline)) size_t inline_find_text_break(const uint8_t *buf,
+                                                                           size_t len) {
+    return rc_asm_find_text_break(buf, len);
+}
+#endif
+
 static inline uint8_t to_lower(uint8_t c) {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 0x20) : c;
 }
@@ -234,6 +359,12 @@ static inline uint64_t xxh_round(uint64_t acc, uint64_t inp) {
     return rotl64(acc + inp * XXH_P2, 31) * XXH_P1;
 }
 
+static inline __attribute__((always_inline)) uint64_t xxh64_avalanche(uint64_t h) {
+    h = (h ^ (h >> 33)) * XXH_P2;
+    h = (h ^ (h >> 29)) * XXH_P3;
+    return h ^ (h >> 32);
+}
+
 /* Inline XXH64 so no call clobbers the live SimHash vector registers. */
 static inline __attribute__((always_inline)) uint64_t xxh64_token(const uint8_t *p, size_t len,
                                                                   uint64_t seed) {
@@ -263,57 +394,172 @@ static inline __attribute__((always_inline)) uint64_t xxh64_token(const uint8_t 
     for (; p < end; ++p) {
         h = rotl64(h ^ ((uint64_t)*p * XXH_P5), 11) * XXH_P1;
     }
-    h = (h ^ (h >> 33)) * XXH_P2;
-    h = (h ^ (h >> 29)) * XXH_P3;
-    return h ^ (h >> 32);
+    return xxh64_avalanche(h);
 }
 
 #ifdef __AVX2__
-/* Per-bit set counts; a fingerprint bit is 1 when more than half the features set it. */
+static inline __attribute__((always_inline)) uint64_t xxh64_tail_u64(uint64_t h, uint64_t w,
+                                                                     size_t rem) {
+    if (rem >= 4) {
+        h = rotl64(h ^ ((uint64_t)(uint32_t)w * XXH_P1), 23) * XXH_P2 + XXH_P3;
+        w >>= 32;
+        rem -= 4;
+    }
+    for (; rem > 0; --rem) {
+        h = rotl64(h ^ ((w & 0xFF) * XXH_P5), 11) * XXH_P1;
+        w >>= 8;
+    }
+    return xxh64_avalanche(h);
+}
+/* 4x int16_t accumulators (64 lanes) flushed every 16,384 features to prevent overflow. */
 typedef struct SimAcc {
-    __m256i v0, v1, v2, v3, v4, v5, v6, v7;
+    int32_t totals[64];
 } SimAcc;
 
-static inline __attribute__((always_inline)) void sim_init(SimAcc *a) {
-    a->v0 = a->v1 = a->v2 = a->v3 = _mm256_setzero_si256();
-    a->v4 = a->v5 = a->v6 = a->v7 = _mm256_setzero_si256();
+static inline __attribute__((always_inline)) void sim_flush_vec(__m256i v, int32_t *dst) {
+    __m256i wlo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v));
+    __m256i whi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(v, 1));
+    __m256i cur_lo = _mm256_loadu_si256((const __m256i *)(const void *)dst);
+    __m256i cur_hi = _mm256_loadu_si256((const __m256i *)(const void *)(dst + 8));
+    _mm256_storeu_si256((__m256i *)(void *)dst, _mm256_add_epi32(cur_lo, wlo));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 8), _mm256_add_epi32(cur_hi, whi));
 }
 
-static inline __attribute__((always_inline)) __m256i sim_lane(__m256i acc, __m256i word,
-                                                              __m256i mask) {
-    return _mm256_sub_epi32(acc, _mm256_cmpeq_epi32(_mm256_and_si256(word, mask), mask));
+static inline __attribute__((always_inline)) void sim_flush(__m256i *v0, __m256i *v1,
+                                                            __m256i *v2, __m256i *v3,
+                                                            int32_t totals[64]) {
+    sim_flush_vec(*v0, &totals[0]);
+    sim_flush_vec(*v1, &totals[16]);
+    sim_flush_vec(*v2, &totals[32]);
+    sim_flush_vec(*v3, &totals[48]);
+#if defined(__GNUC__) || defined(__clang__)
+    /* Keep totals in stack memory so v0..v3 stay in YMM registers across the loop. */
+    __asm__ volatile("" : "+m"(*(int32_t (*)[64])totals));
+#endif
+    *v0 = *v1 = *v2 = *v3 = _mm256_setzero_si256();
 }
 
-static inline __attribute__((always_inline)) void sim_add(SimAcc *a, uint64_t h) {
-    const __m256i m0 = _mm256_setr_epi32(1 << 0, 1 << 1, 1 << 2, 1 << 3,
-                                         1 << 4, 1 << 5, 1 << 6, 1 << 7);
-    const __m256i m1 = _mm256_slli_epi32(m0, 8);
-    const __m256i m2 = _mm256_slli_epi32(m0, 16);
-    const __m256i m3 = _mm256_slli_epi32(m0, 24);
-    const __m256i lo = _mm256_set1_epi32((int)(uint32_t)h);
-    const __m256i hi = _mm256_set1_epi32((int)(uint32_t)(h >> 32));
-    a->v0 = sim_lane(a->v0, lo, m0);
-    a->v1 = sim_lane(a->v1, lo, m1);
-    a->v2 = sim_lane(a->v2, lo, m2);
-    a->v3 = sim_lane(a->v3, lo, m3);
-    a->v4 = sim_lane(a->v4, hi, m0);
-    a->v5 = sim_lane(a->v5, hi, m1);
-    a->v6 = sim_lane(a->v6, hi, m2);
-    a->v7 = sim_lane(a->v7, hi, m3);
+static inline __attribute__((always_inline)) __m256i sim_lane16(__m256i acc, __m256i bytes,
+                                                                __m256i shuf, __m256i m16) {
+    __m256i b = _mm256_shuffle_epi8(bytes, shuf);
+    return _mm256_sub_epi16(acc, _mm256_cmpeq_epi16(_mm256_and_si256(b, m16), m16));
 }
 
-static inline __attribute__((always_inline)) uint64_t sim_byte(__m256i acc, __m256i half) {
-    __m256i gt = _mm256_cmpgt_epi32(acc, half);
-    return (uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(gt));
-}
-
-static inline __attribute__((always_inline)) uint64_t sim_finish(const SimAcc *a,
+static inline __attribute__((always_inline)) uint64_t sim_finish(const int32_t totals[64],
                                                                  uint64_t features) {
     const __m256i half = _mm256_set1_epi32((int)(features >> 1));
-    return sim_byte(a->v0, half) | (sim_byte(a->v1, half) << 8) |
-           (sim_byte(a->v2, half) << 16) | (sim_byte(a->v3, half) << 24) |
-           (sim_byte(a->v4, half) << 32) | (sim_byte(a->v5, half) << 40) |
-           (sim_byte(a->v6, half) << 48) | (sim_byte(a->v7, half) << 56);
+    uint64_t out = 0;
+    for (int k = 0; k < 4; ++k) {
+        __m256i lo = _mm256_loadu_si256((const __m256i *)(const void *)&totals[k * 16]);
+        __m256i hi = _mm256_loadu_si256((const __m256i *)(const void *)&totals[k * 16 + 8]);
+        uint64_t blo = (uint64_t)(unsigned)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_cmpgt_epi32(lo, half)));
+        uint64_t bhi = (uint64_t)(unsigned)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_cmpgt_epi32(hi, half)));
+        out |= (blo | (bhi << 8)) << (k * 16);
+    }
+    return out;
+}
+
+uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
+    const __m256i m16 = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128,
+                                          1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i shuf0 = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                           1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m256i shuf1 = _mm256_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                                           3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i shuf2 = _mm256_setr_epi8(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+                                           5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5);
+    const __m256i shuf3 = _mm256_setr_epi8(6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+                                           7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7);
+    __m256i v0 = _mm256_setzero_si256();
+    __m256i v1 = _mm256_setzero_si256();
+    __m256i v2 = _mm256_setzero_si256();
+    __m256i v3 = _mm256_setzero_si256();
+    int32_t totals[64] = {0};
+    uint32_t chunk = 0;
+    uint64_t features = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (buf[i] >= 0x80) {
+            size_t start = i;
+            while (i < len && buf[i] >= 0x80) {
+                ++i;
+            }
+            size_t run = i - start;
+            if (run >= 3) {
+                size_t step = run > 6 ? 3 : 1;
+                for (size_t j = start; j + 3 <= i; j += step) {
+                    uint64_t x = ((uint64_t)buf[j] | ((uint64_t)buf[j + 1] << 8) |
+                                  ((uint64_t)buf[j + 2] << 16)) ^ 0x51A7A540ULL;
+                    x += 0x9E3779B97F4A7C15ULL;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+                    uint64_t h = x ^ (x >> 31);
+                    const __m256i bytes = _mm256_set1_epi64x((long long)h);
+                    v0 = sim_lane16(v0, bytes, shuf0, m16);
+                    v1 = sim_lane16(v1, bytes, shuf1, m16);
+                    v2 = sim_lane16(v2, bytes, shuf2, m16);
+                    v3 = sim_lane16(v3, bytes, shuf3, m16);
+                    ++features;
+                    if (__builtin_expect(++chunk == 16384, 0)) {
+                        sim_flush(&v0, &v1, &v2, &v3, totals);
+                        chunk = 0;
+                    }
+                }
+            }
+            continue;
+        }
+        if (TOKEN_LUT[buf[i]] == 0) {
+            ++i;
+            continue;
+        }
+        uint8_t tok[64];
+        uint64_t w0 = 0, w1 = 0;
+        size_t tlen = 0;
+        for (uint8_t c; i < len && (c = TOKEN_LUT[buf[i]]) != 0; ++i) {
+            if (tlen < 8) {
+                w0 |= (uint64_t)c << (tlen * 8);
+                tlen++;
+            } else if (tlen < 16) {
+                w1 |= (uint64_t)c << ((tlen - 8) * 8);
+                tlen++;
+            } else if (tlen < sizeof(tok)) {
+                tok[tlen++] = c;
+            }
+        }
+        if (tlen >= 2) {
+            uint64_t h;
+            if (__builtin_expect(tlen < 8, 1)) {
+                h = xxh64_tail_u64((0x51A7A540ULL + XXH_P5) + tlen, w0, tlen);
+            } else if (__builtin_expect(tlen < 16, 1)) {
+                uint64_t acc_h = (0x51A7A540ULL + XXH_P5) + tlen;
+                acc_h = rotl64(acc_h ^ xxh_round(0, w0), 27) * XXH_P1 + XXH_P4;
+                h = xxh64_tail_u64(acc_h, w1, tlen - 8);
+            } else {
+                memcpy(tok, &w0, 8);
+                memcpy(tok + 8, &w1, 8);
+                h = xxh64_token(tok, tlen, 0x51A7A540ULL);
+            }
+            const __m256i bytes = _mm256_set1_epi64x((long long)h);
+            v0 = sim_lane16(v0, bytes, shuf0, m16);
+            v1 = sim_lane16(v1, bytes, shuf1, m16);
+            v2 = sim_lane16(v2, bytes, shuf2, m16);
+            v3 = sim_lane16(v3, bytes, shuf3, m16);
+            ++features;
+            if (__builtin_expect(++chunk == 16384, 0)) {
+                sim_flush(&v0, &v1, &v2, &v3, totals);
+                chunk = 0;
+            }
+        }
+    }
+    if (features == 0) {
+        return rc_asm_xxh64(buf, len, 0);
+    }
+    if (chunk > 0) {
+        sim_flush(&v0, &v1, &v2, &v3, totals);
+    }
+    return sim_finish(totals, features);
 }
 #else
 typedef struct SimAcc {
@@ -336,7 +582,6 @@ static inline uint64_t sim_finish(const SimAcc *a, uint64_t features) {
     }
     return out;
 }
-#endif
 
 uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
     SimAcc acc;
@@ -383,6 +628,7 @@ uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
     }
     return sim_finish(&acc, features);
 }
+#endif
 
 /* --- Entity Decoder --- */
 
@@ -426,22 +672,82 @@ static const uint16_t CP1252_C1[32] = {
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
 };
 
-static const struct {
-    const char *name;
-    uint16_t cp;
-} NAMED_ENTITIES[] = {
-    {"amp", '&'},       {"lt", '<'},        {"gt", '>'},        {"quot", '"'},
-    {"apos", '\''},     {"nbsp", ' '},      {"mdash", 0x2014},  {"ndash", 0x2013},
-    {"hellip", 0x2026}, {"copy", 0x00A9},   {"reg", 0x00AE},    {"trade", 0x2122},
-    {"laquo", 0x00AB},  {"raquo", 0x00BB},  {"lsquo", 0x2018},  {"rsquo", 0x2019},
-    {"ldquo", 0x201C},  {"rdquo", 0x201D},  {"times", 0x00D7},  {"divide", 0x00F7},
-    {"plusmn", 0x00B1}, {"euro", 0x20AC},   {"pound", 0x00A3},  {"yen", 0x00A5},
-    {"cent", 0x00A2},   {"bull", 0x2022},   {"middot", 0x00B7}, {"larr", 0x2190},
-    {"uarr", 0x2191},   {"rarr", 0x2192},   {"darr", 0x2193},   {"deg", 0x00B0},
-    {"sect", 0x00A7},   {"para", 0x00B6},
-};
+static inline __attribute__((always_inline)) uint16_t lookup_named_entity(const uint8_t *e, size_t elen) {
+    if (elen < 2 || elen > 6) return 0;
+    switch (((uint32_t)elen << 8) | (uint32_t)e[0]) {
+    case (2U << 8) | 'l':
+        return e[1] == 't' ? '<' : 0;
+    case (2U << 8) | 'g':
+        return e[1] == 't' ? '>' : 0;
+    case (3U << 8) | 'a':
+        return (e[1] == 'm' && e[2] == 'p') ? '&' : 0;
+    case (3U << 8) | 'r':
+        return (e[1] == 'e' && e[2] == 'g') ? 0x00AE : 0;
+    case (3U << 8) | 'y':
+        return (e[1] == 'e' && e[2] == 'n') ? 0x00A5 : 0;
+    case (3U << 8) | 'd':
+        return (e[1] == 'e' && e[2] == 'g') ? 0x00B0 : 0;
+    case (4U << 8) | 'q':
+        return memcmp(e + 1, "uot", 3) == 0 ? '"' : 0;
+    case (4U << 8) | 'a':
+        return memcmp(e + 1, "pos", 3) == 0 ? '\'' : 0;
+    case (4U << 8) | 'n':
+        return memcmp(e + 1, "bsp", 3) == 0 ? ' ' : 0;
+    case (4U << 8) | 'c':
+        if (memcmp(e + 1, "opy", 3) == 0) return 0x00A9;
+        if (memcmp(e + 1, "ent", 3) == 0) return 0x00A2;
+        return 0;
+    case (4U << 8) | 'e':
+        return memcmp(e + 1, "uro", 3) == 0 ? 0x20AC : 0;
+    case (4U << 8) | 'b':
+        return memcmp(e + 1, "ull", 3) == 0 ? 0x2022 : 0;
+    case (4U << 8) | 'l':
+        return memcmp(e + 1, "arr", 3) == 0 ? 0x2190 : 0;
+    case (4U << 8) | 'u':
+        return memcmp(e + 1, "arr", 3) == 0 ? 0x2191 : 0;
+    case (4U << 8) | 'r':
+        return memcmp(e + 1, "arr", 3) == 0 ? 0x2192 : 0;
+    case (4U << 8) | 'd':
+        return memcmp(e + 1, "arr", 3) == 0 ? 0x2193 : 0;
+    case (4U << 8) | 's':
+        return memcmp(e + 1, "ect", 3) == 0 ? 0x00A7 : 0;
+    case (4U << 8) | 'p':
+        return memcmp(e + 1, "ara", 3) == 0 ? 0x00B6 : 0;
+    case (5U << 8) | 'm':
+        return memcmp(e + 1, "dash", 4) == 0 ? 0x2014 : 0;
+    case (5U << 8) | 'n':
+        return memcmp(e + 1, "dash", 4) == 0 ? 0x2013 : 0;
+    case (5U << 8) | 't':
+        if (memcmp(e + 1, "rade", 4) == 0) return 0x2122;
+        if (memcmp(e + 1, "imes", 4) == 0) return 0x00D7;
+        return 0;
+    case (5U << 8) | 'l':
+        if (memcmp(e + 1, "aquo", 4) == 0) return 0x00AB;
+        if (memcmp(e + 1, "squo", 4) == 0) return 0x2018;
+        if (memcmp(e + 1, "dquo", 4) == 0) return 0x201C;
+        return 0;
+    case (5U << 8) | 'r':
+        if (memcmp(e + 1, "aquo", 4) == 0) return 0x00BB;
+        if (memcmp(e + 1, "squo", 4) == 0) return 0x2019;
+        if (memcmp(e + 1, "dquo", 4) == 0) return 0x201D;
+        return 0;
+    case (5U << 8) | 'p':
+        return memcmp(e + 1, "ound", 4) == 0 ? 0x00A3 : 0;
+    case (6U << 8) | 'h':
+        return memcmp(e + 1, "ellip", 5) == 0 ? 0x2026 : 0;
+    case (6U << 8) | 'd':
+        return memcmp(e + 1, "ivide", 5) == 0 ? 0x00F7 : 0;
+    case (6U << 8) | 'p':
+        return memcmp(e + 1, "lusmn", 5) == 0 ? 0x00B1 : 0;
+    case (6U << 8) | 'm':
+        return memcmp(e + 1, "iddot", 5) == 0 ? 0x00B7 : 0;
+    default:
+        return 0;
+    }
+}
 
-static size_t decode_entity(const uint8_t *src, size_t len, uint8_t out[4], size_t *out_len) {
+static inline __attribute__((always_inline)) size_t decode_entity(const uint8_t *src, size_t len,
+                                                                  uint8_t out[4], size_t *out_len) {
     size_t max_scan = len < 16 ? len : 16;
     size_t semi = 0;
     for (size_t i = 1; i < max_scan; ++i) {
@@ -482,12 +788,10 @@ static size_t decode_entity(const uint8_t *src, size_t len, uint8_t out[4], size
             return semi + 1;
         }
     }
-    for (size_t k = 0; k < sizeof(NAMED_ENTITIES) / sizeof(NAMED_ENTITIES[0]); ++k) {
-        const char *name = NAMED_ENTITIES[k].name;
-        if (strlen(name) == elen && memcmp(e, name, elen) == 0) {
-            *out_len = encode_utf8(NAMED_ENTITIES[k].cp, out);
-            return semi + 1;
-        }
+    uint16_t named_cp = lookup_named_entity(e, elen);
+    if (named_cp != 0) {
+        *out_len = encode_utf8(named_cp, out);
+        return semi + 1;
     }
     out[0] = '&';
     *out_len = 1;
@@ -497,7 +801,7 @@ static size_t decode_entity(const uint8_t *src, size_t len, uint8_t out[4], size
 static void push_decoded_attr(RcBuf *dst, const uint8_t *val, size_t len) {
     size_t i = 0;
     while (i < len && !dst->truncated) {
-        size_t rel = rc_asm_find_byte(val + i, len - i, '&');
+        size_t rel = inline_find_byte(val + i, len - i, '&');
         if (rel > 0) {
             buf_push_bytes(dst, val + i, rel);
             i += rel;
@@ -511,11 +815,13 @@ static void push_decoded_attr(RcBuf *dst, const uint8_t *val, size_t len) {
     }
 }
 
-static size_t find_raw_close(const uint8_t *src, size_t len, size_t from,
-                             const char *name, size_t nlen, size_t *content_end) {
+static inline __attribute__((always_inline)) size_t find_raw_close(const uint8_t *src, size_t len,
+                                                                   size_t from, const char *name,
+                                                                   size_t nlen,
+                                                                   size_t *content_end) {
     size_t i = from;
     while (i < len) {
-        size_t lt = rc_asm_find_byte(src + i, len - i, '<');
+        size_t lt = inline_find_byte(src + i, len - i, '<');
         i += lt;
         if (i + 2 + nlen >= len) {
             *content_end = len;
@@ -525,7 +831,7 @@ static size_t find_raw_close(const uint8_t *src, size_t len, size_t from,
             size_t after = i + 2 + nlen;
             if (after < len && (src[after] == '>' || is_ws(src[after]) || src[after] == '/')) {
                 *content_end = i;
-                size_t gt = rc_asm_find_byte(src + after, len - after, '>');
+                size_t gt = inline_find_byte(src + after, len - after, '>');
                 return (after + gt < len) ? (after + gt + 1) : len;
             }
         }
@@ -536,12 +842,13 @@ static size_t find_raw_close(const uint8_t *src, size_t len, size_t from,
 }
 
 /* Returns the index past the comment opened at `i`, or `len` if it never closes. */
-static size_t skip_comment(const uint8_t *src, size_t len, size_t i) {
+static inline __attribute__((always_inline)) size_t skip_comment(const uint8_t *src, size_t len,
+                                                                 size_t i) {
     size_t j = i + 4;
     if (j < len && src[j] == '>') return j + 1;
     if (j + 1 < len && src[j] == '-' && src[j + 1] == '>') return j + 2;
     while (j + 2 < len) {
-        j += rc_asm_find_byte(src + j, len - j, '-');
+        j += inline_find_byte(src + j, len - j, '-');
         if (j + 2 < len && src[j + 1] == '-') {
             if (src[j + 2] == '>') return j + 3;
             if (src[j + 2] == '!' && j + 3 < len && src[j + 3] == '>') return j + 4;
@@ -596,7 +903,7 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
             if (i < len && (src[i] == '"' || src[i] == '\'')) {
                 uint8_t q = src[i++];
                 vs = src + i;
-                size_t rel = rc_asm_find_byte(src + i, len - i, q);
+                size_t rel = inline_find_byte(src + i, len - i, q);
                 vlen = rel;
                 i += rel;
                 if (i < len && src[i] == q) i++;
@@ -621,7 +928,7 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
     return len;
 }
 
-static const AttrView *find_attr(const TagAttrs *attrs, const char *name, size_t nlen) {
+static inline const AttrView *find_attr(const TagAttrs *attrs, const char *name, size_t nlen) {
     for (size_t i = 0; i < attrs->count; ++i) {
         if (eq_ci(attrs->items[i].name, attrs->items[i].nlen, name, nlen)) {
             return &attrs->items[i];
@@ -797,7 +1104,7 @@ static inline RcBuf *active_text_buf(ParserState *st) {
 
 /* --- Markdown Writer: newlines stay pending until content follows --- */
 
-static void md_ensure_nl(ParserState *st, int count) {
+static inline void md_ensure_nl(ParserState *st, int count) {
     if (skipping(st)) return;
     if (inline_only(st)) {
         st->pending_space = true;
@@ -1005,7 +1312,7 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
     }
 }
 
-static void emit_text(ParserState *st, const uint8_t *src, size_t len) {
+static inline void emit_text(ParserState *st, const uint8_t *src, size_t len) {
     if (skipping(st) && st->title_depth == 0) {
         return;
     }
@@ -1323,7 +1630,7 @@ static bool is_void_name(const uint8_t *name, size_t nlen) {
     }
 }
 
-static Frame *push_frame(ParserState *st, uint8_t kind) {
+static inline Frame *push_frame(ParserState *st, uint8_t kind) {
     if (st->sp >= RC_MAX_DEPTH) return NULL;
     Frame *f = &st->stack[st->sp++];
     memset(f, 0, sizeof(*f));
@@ -1595,28 +1902,89 @@ static void implicit_close(ParserState *st, uint32_t want, uint32_t barrier) {
     }
 }
 
-static void implicit_end_tags(ParserState *st, const uint8_t *name, size_t nlen) {
+static void implicit_end_tags(ParserState *st, const uint8_t *name, uint32_t tag_key) {
+    const uint32_t closable = FR_BIT(FR_P) | FR_BIT(FR_LI) | FR_BIT(FR_CELL) |
+                              FR_BIT(FR_TR) | FR_BIT(FR_DT) | FR_BIT(FR_DD) |
+                              FR_BIT(FR_SKIP_CHROME);
+    if ((st->open_mask & closable) == 0) return;
+
     const uint32_t table = FR_BIT(FR_TABLE) | FR_BIT(FR_SKIP_CHROME);
-    bool heading = nlen == 2 && to_lower(name[0]) == 'h' && name[1] >= '1' && name[1] <= '6';
-    if (heading || eq_ci(name, nlen, "p", 1) || eq_ci(name, nlen, "div", 3) ||
-        eq_ci(name, nlen, "section", 7) || eq_ci(name, nlen, "ul", 2) ||
-        eq_ci(name, nlen, "ol", 2) || eq_ci(name, nlen, "li", 2) || eq_ci(name, nlen, "dl", 2) ||
-        eq_ci(name, nlen, "pre", 3) || eq_ci(name, nlen, "table", 5) ||
-        eq_ci(name, nlen, "blockquote", 10) || eq_ci(name, nlen, "main", 4) ||
-        is_semantic_block(name, nlen)) {
-        implicit_close(st, FR_BIT(FR_P),
-                       table | FR_BIT(FR_CELL) | FR_BIT(FR_TR) | FR_BIT(FR_ANCHOR) |
-                           FR_BIT(FR_QUOTE) | FR_BIT(FR_LI));
+    const uint32_t p_barriers = table | FR_BIT(FR_CELL) | FR_BIT(FR_TR) |
+                                FR_BIT(FR_ANCHOR) | FR_BIT(FR_QUOTE) | FR_BIT(FR_LI);
+    bool close_p = false;
+    switch (tag_key) {
+    case (2U << 8) | 'h':
+        close_p = name[1] >= '1' && name[1] <= '6';
+        break;
+    case (1U << 8) | 'p':
+        close_p = true;
+        break;
+    case (3U << 8) | 'd':
+        close_p = eq_ci(name, 3, "div", 3);
+        break;
+    case (7U << 8) | 's':
+        close_p = eq_ci(name, 7, "section", 7) || eq_ci(name, 7, "summary", 7);
+        break;
+    case (2U << 8) | 'u':
+        close_p = eq_ci(name, 2, "ul", 2);
+        break;
+    case (2U << 8) | 'o':
+        close_p = eq_ci(name, 2, "ol", 2);
+        break;
+    case (2U << 8) | 'l':
+        if (eq_ci(name, 2, "li", 2)) {
+            implicit_close(st, FR_BIT(FR_P), p_barriers);
+            implicit_close(st, FR_BIT(FR_LI),
+                           table | FR_BIT(FR_CELL) | FR_BIT(FR_UL) | FR_BIT(FR_OL));
+        }
+        return;
+    case (2U << 8) | 'd':
+        if (eq_ci(name, 2, "dl", 2)) {
+            close_p = true;
+        } else if (eq_ci(name, 2, "dt", 2) || eq_ci(name, 2, "dd", 2)) {
+            implicit_close(st, FR_BIT(FR_DT) | FR_BIT(FR_DD),
+                           table | FR_BIT(FR_CELL) | FR_BIT(FR_DL));
+        }
+        break;
+    case (3U << 8) | 'p':
+        close_p = eq_ci(name, 3, "pre", 3);
+        break;
+    case (5U << 8) | 't':
+        close_p = eq_ci(name, 5, "table", 5);
+        break;
+    case (10U << 8) | 'b':
+        close_p = eq_ci(name, 10, "blockquote", 10);
+        break;
+    case (4U << 8) | 'm':
+        close_p = eq_ci(name, 4, "main", 4);
+        break;
+    case (6U << 8) | 'f':
+        close_p = eq_ci(name, 6, "figure", 6);
+        break;
+    case (7U << 8) | 'd':
+        close_p = eq_ci(name, 7, "details", 7);
+        break;
+    case (7U << 8) | 'c':
+        close_p = eq_ci(name, 7, "caption", 7);
+        break;
+    case (7U << 8) | 'a':
+        close_p = eq_ci(name, 7, "address", 7);
+        break;
+    case (10U << 8) | 'f':
+        close_p = eq_ci(name, 10, "figcaption", 10);
+        break;
+    case (2U << 8) | 't':
+        if (eq_ci(name, 2, "td", 2) || eq_ci(name, 2, "th", 2)) {
+            implicit_close(st, FR_BIT(FR_CELL), table | FR_BIT(FR_TR));
+        } else if (eq_ci(name, 2, "tr", 2)) {
+            implicit_close(st, FR_BIT(FR_TR), table);
+        }
+        return;
+    default:
+        return;
     }
-    if (eq_ci(name, nlen, "li", 2)) {
-        implicit_close(st, FR_BIT(FR_LI),
-                       table | FR_BIT(FR_CELL) | FR_BIT(FR_UL) | FR_BIT(FR_OL));
-    } else if (eq_ci(name, nlen, "td", 2) || eq_ci(name, nlen, "th", 2)) {
-        implicit_close(st, FR_BIT(FR_CELL), table | FR_BIT(FR_TR));
-    } else if (eq_ci(name, nlen, "tr", 2)) {
-        implicit_close(st, FR_BIT(FR_TR), table);
-    } else if (eq_ci(name, nlen, "dt", 2) || eq_ci(name, nlen, "dd", 2)) {
-        implicit_close(st, FR_BIT(FR_DT) | FR_BIT(FR_DD), table | FR_BIT(FR_CELL) | FR_BIT(FR_DL));
+    if (close_p) {
+        implicit_close(st, FR_BIT(FR_P), p_barriers);
     }
 }
 
@@ -1692,31 +2060,38 @@ static bool is_boilerplate_role(const AttrView *role) {
     return false;
 }
 
-static bool has_boilerplate_attrs(const uint8_t *name, size_t nlen, const TagAttrs *attrs) {
+static bool has_boilerplate_attrs(const uint8_t *name, uint32_t tag_key,
+                                  const TagAttrs *attrs) {
+    bool is_container = false;
+    bool skip_role = false;
+    switch (tag_key) {
+    case (3U << 8) | 'd': is_container = eq_ci(name, 3, "div", 3); break;
+    case (7U << 8) | 's': is_container = eq_ci(name, 7, "section", 7); break;
+    case (2U << 8) | 'u': is_container = eq_ci(name, 2, "ul", 2); break;
+    case (4U << 8) | 'f': is_container = eq_ci(name, 4, "form", 4); break;
+    case (4U << 8) | 'm': skip_role = eq_ci(name, 4, "main", 4); break;
+    case (7U << 8) | 'a': skip_role = eq_ci(name, 7, "article", 7); break;
+    case (4U << 8) | 'b': skip_role = eq_ci(name, 4, "body", 4); break;
+    case (4U << 8) | 'h': skip_role = eq_ci(name, 4, "html", 4); break;
+    default: break;
+    }
     const AttrView *hidden = NULL, *role = NULL, *cls = NULL, *id = NULL;
     for (size_t i = 0; i < attrs->count; ++i) {
         const AttrView *a = &attrs->items[i];
-        if (a->nlen == 2) {
-            if (!id && eq_ci(a->name, 2, "id", 2)) id = a;
-        } else if (a->nlen == 4) {
-            if (!role && eq_ci(a->name, 4, "role", 4)) role = a;
-        } else if (a->nlen == 5) {
-            if (!cls && eq_ci(a->name, 5, "class", 5)) cls = a;
-        } else if (a->nlen == 11) {
+        if (a->nlen == 11) {
             if (!hidden && eq_ci(a->name, 11, "aria-hidden", 11)) hidden = a;
+        } else if (a->nlen == 4 && !skip_role) {
+            if (!role && eq_ci(a->name, 4, "role", 4)) role = a;
+        } else if (is_container && a->nlen == 5) {
+            if (!cls && eq_ci(a->name, 5, "class", 5)) cls = a;
+        } else if (is_container && a->nlen == 2) {
+            if (!id && eq_ci(a->name, 2, "id", 2)) id = a;
         }
     }
     if (hidden && eq_ci(hidden->val, hidden->vlen, "true", 4)) return true;
-    if (eq_ci(name, nlen, "main", 4) || eq_ci(name, nlen, "article", 7) ||
-        eq_ci(name, nlen, "body", 4) || eq_ci(name, nlen, "html", 4)) {
-        return false;
-    }
+    if (skip_role) return false;
     if (is_boilerplate_role(role)) return true;
     if (!cls && !id) return false;
-    if (!(eq_ci(name, nlen, "div", 3) || eq_ci(name, nlen, "section", 7) ||
-          eq_ci(name, nlen, "ul", 2) || eq_ci(name, nlen, "form", 4))) {
-        return false;
-    }
     size_t np = TOKEN_COUNT(BOILERPLATE_TOKENS);
     if (!has_token(cls, BOILERPLATE_TOKENS, np, true) &&
         !has_token(id, BOILERPLATE_TOKENS, np, true)) {
@@ -1857,6 +2232,13 @@ static void emit_image(ParserState *st, const TagAttrs *attrs) {
 }
 
 static void handle_close_tag(ParserState *st, const uint8_t *name, size_t nlen) {
+    if (st->sp > 0) {
+        const Frame *top = &st->stack[st->sp - 1];
+        if (same_name(top->name, top->nlen, name, nlen)) {
+            pop_to(st, st->sp);
+            return;
+        }
+    }
     uint8_t want = classify_close(name, nlen);
     bool blocked = false; /* a structural boundary was crossed */
     for (size_t k = st->sp; k > 0; --k) {
@@ -1931,7 +2313,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
     size_t i = 0;
 
     while (i < len) {
-        size_t rel = rc_asm_find_text_break(html + i, len - i);
+        size_t rel = inline_find_text_break(html + i, len - i);
         if (rel > 0) {
             out->text_bytes += rel;
             if (st.anchor_depth > 0) {
@@ -1966,7 +2348,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             ns++;
         }
         if (ns < len && (html[ns] == '!' || html[ns] == '?')) {
-            size_t gt = rc_asm_find_byte(html + i, len - i, '>');
+            size_t gt = inline_find_byte(html + i, len - i, '>');
             i = (i + gt < len) ? (i + gt + 1) : len;
             continue;
         }
@@ -2013,43 +2395,50 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             self_close = gt > ne && gt < len && html[gt - 1] == '/';
         }
 
-        if (!is_close && nlen == 6 && eq_ci(name, 6, "script", 6)) {
-            out->script_count++;
-            if (!self_close) {
-                size_t cend = after;
-                size_t next_i = find_raw_close(html, len, after, "script", 6, &cend);
-                out->script_bytes += (cend - after);
-                const AttrView *ty = find_attr(&attrs, "type", 4);
-                if (ty && contains_ci(ty->val, ty->vlen, "ld+json", 7)) {
-                    out->has_json_ld = 1;
-                    if (out->json_ld.len > 0) {
-                        buf_push_byte(&out->json_ld, 0x1E);
+        uint32_t tag_key = ((uint32_t)nlen << 8) | (uint32_t)to_lower(name[0]);
+        if (!is_close) {
+            if (tag_key == ((6U << 8) | 's') && eq_ci(name, 6, "script", 6)) {
+                out->script_count++;
+                if (!self_close) {
+                    size_t cend = after;
+                    size_t next_i = find_raw_close(html, len, after, "script", 6, &cend);
+                    out->script_bytes += (cend - after);
+                    const AttrView *ty = find_attr(&attrs, "type", 4);
+                    if (ty && contains_ci(ty->val, ty->vlen, "ld+json", 7)) {
+                        out->has_json_ld = 1;
+                        if (out->json_ld.len > 0) {
+                            buf_push_byte(&out->json_ld, 0x1E);
+                        }
+                        buf_push_bytes(&out->json_ld, html + after, cend - after);
                     }
-                    buf_push_bytes(&out->json_ld, html + after, cend - after);
+                    i = next_i;
+                    continue;
                 }
-                i = next_i;
+                i = after;
                 continue;
             }
-            i = after;
-            continue;
-        }
-        if (!is_close &&
-            ((nlen == 5 && eq_ci(name, 5, "style", 5)) ||
-             (nlen == 8 && eq_ci(name, 8, "noscript", 8)) ||
-             (nlen == 8 && eq_ci(name, 8, "template", 8)) ||
-             (nlen == 3 && eq_ci(name, 3, "svg", 3)) ||
-             (nlen == 6 && eq_ci(name, 6, "iframe", 6)) ||
-             (nlen == 6 && eq_ci(name, 6, "canvas", 6)))) {
-            if (!self_close) {
-                char low[16];
-                size_t cl = nlen < 15 ? nlen : 15;
-                for (size_t k = 0; k < cl; ++k) low[k] = (char)to_lower(name[k]);
-                size_t cend = after;
-                i = find_raw_close(html, len, after, low, cl, &cend);
-            } else {
-                i = after;
+            bool is_raw = false;
+            switch (tag_key) {
+            case (5U << 8) | 's': is_raw = eq_ci(name, 5, "style", 5); break;
+            case (8U << 8) | 'n': is_raw = eq_ci(name, 8, "noscript", 8); break;
+            case (8U << 8) | 't': is_raw = eq_ci(name, 8, "template", 8); break;
+            case (3U << 8) | 's': is_raw = eq_ci(name, 3, "svg", 3); break;
+            case (6U << 8) | 'i': is_raw = eq_ci(name, 6, "iframe", 6); break;
+            case (6U << 8) | 'c': is_raw = eq_ci(name, 6, "canvas", 6); break;
+            default: break;
             }
-            continue;
+            if (is_raw) {
+                if (!self_close) {
+                    char low[16];
+                    size_t cl = nlen < 15 ? nlen : 15;
+                    for (size_t k = 0; k < cl; ++k) low[k] = (char)to_lower(name[k]);
+                    size_t cend = after;
+                    i = find_raw_close(html, len, after, low, cl, &cend);
+                } else {
+                    i = after;
+                }
+                continue;
+            }
         }
 
         if (st.overflow_depth > 0) {
@@ -2071,7 +2460,6 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         }
 
         /* Opening tag */
-        uint32_t tag_key = ((uint32_t)nlen << 8) | (uint32_t)to_lower(name[0]);
         bool early_done = true;
         switch (tag_key) {
         case (4U << 8) | 'h':
@@ -2154,27 +2542,39 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
 
         st.tag_name = name;
         st.tag_nlen = nlen;
-        implicit_end_tags(&st, name, nlen);
+        implicit_end_tags(&st, name, tag_key);
 
-        if (only_main &&
-            (eq_ci(name, nlen, "nav", 3) || eq_ci(name, nlen, "footer", 6) ||
-             eq_ci(name, nlen, "aside", 5) ||
-             (eq_ci(name, nlen, "header", 6) && st.article_depth == 0 && st.main_depth == 0) ||
-             (attrs.count > 0 && has_boilerplate_attrs(name, nlen, &attrs)))) {
-            /* Hidden links still belong to the crawl frontier. */
-            if (eq_ci(name, nlen, "a", 1)) {
-                out->anchor_count++;
-                record_link(&st, &attrs, false);
+        if (only_main) {
+            bool skip_chrome = false;
+            switch (tag_key) {
+            case (3U << 8) | 'n': skip_chrome = eq_ci(name, 3, "nav", 3); break;
+            case (6U << 8) | 'f': skip_chrome = eq_ci(name, 6, "footer", 6); break;
+            case (5U << 8) | 'a': skip_chrome = eq_ci(name, 5, "aside", 5); break;
+            case (6U << 8) | 'h':
+                skip_chrome = st.article_depth == 0 && st.main_depth == 0 &&
+                              eq_ci(name, 6, "header", 6);
+                break;
+            default: break;
             }
-            if (push_frame(&st, FR_SKIP_CHROME)) {
-                st.skip_chrome_depth++;
-            } else {
-                st.overflow_name = name;
-                st.overflow_nlen = nlen;
-                st.overflow_depth = 1;
+            if (!skip_chrome && attrs.count > 0) {
+                skip_chrome = has_boilerplate_attrs(name, tag_key, &attrs);
             }
-            i = after;
-            continue;
+            if (skip_chrome) {
+                /* Hidden links still belong to the crawl frontier. */
+                if (tag_key == ((1U << 8) | 'a')) {
+                    out->anchor_count++;
+                    record_link(&st, &attrs, false);
+                }
+                if (push_frame(&st, FR_SKIP_CHROME)) {
+                    st.skip_chrome_depth++;
+                } else {
+                    st.overflow_name = name;
+                    st.overflow_nlen = nlen;
+                    st.overflow_depth = 1;
+                }
+                i = after;
+                continue;
+            }
         }
 
         bool handled = true;
@@ -2507,7 +2907,7 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
     int pending_nl = 0;
     size_t i = 0;
     while (i < src_len && !out.truncated) {
-        size_t rel = rc_asm_find_text_break(src + i, src_len - i);
+        size_t rel = inline_find_text_break(src + i, src_len - i);
         if (rel > 0) {
             if (out.cap - out.len >= rel + 2) {
                 const uint8_t *p = src + i;
@@ -2577,7 +2977,7 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             }
             size_t gt = (ne < src_len && src[ne] == '>')
                 ? ne
-                : ne + rc_asm_find_byte(src + ne, src_len - ne, '>');
+                : ne + inline_find_byte(src + ne, src_len - ne, '>');
             size_t after = gt < src_len ? gt + 1 : src_len;
             bool self_close = gt > ne && gt < src_len && src[gt - 1] == '/';
             if (!is_close && !self_close && nlen > 0 &&
