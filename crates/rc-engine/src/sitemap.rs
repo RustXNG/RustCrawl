@@ -98,6 +98,7 @@ pub async fn discover_site(
 
     if !opts.skip_sitemaps {
         let robots = client.robots_for(&seed_url).await;
+        // Sitemaps named by robots.txt are trusted across hosts (e.g. CDNs).
         let mut queue: Vec<(String, DiscoverySource)> = robots
             .sitemaps()
             .iter()
@@ -123,10 +124,6 @@ pub async fn discover_site(
                 break;
             }
             visited.insert(key);
-            if !in_scope(&sm_url) {
-                errors.push(format!("{sm_url}: skipped out-of-scope sitemap"));
-                continue;
-            }
             let resp = match client
                 .get(
                     &sm_url,
@@ -165,7 +162,11 @@ pub async fn discover_site(
                         is_index,
                         entries,
                         truncated: hit_cap,
+                        error,
                     } = parsed_sm;
+                    if let Some(e) = error {
+                        errors.push(format!("{sm_url}: {e}"));
+                    }
                     used_sitemap = true;
                     if hit_cap {
                         truncated = true;
@@ -176,8 +177,15 @@ pub async fn discover_site(
                                 truncated = true;
                                 break;
                             }
-                            if in_scope(&loc) {
+                            // An index may also reference files on its own host.
+                            let sibling = Url::parse(&sm_url)
+                                .ok()
+                                .zip(Url::parse(&loc).ok())
+                                .is_some_and(|(index, child)| same_origin(&index, &child));
+                            if sibling || in_scope(&loc) {
                                 queue.push((loc, DiscoverySource::SitemapIndex));
+                            } else {
+                                errors.push(format!("{loc}: skipped out-of-scope sitemap"));
                             }
                         }
                     } else {
@@ -257,8 +265,11 @@ pub struct SitemapParsed {
     pub is_index: bool,
     pub entries: Vec<(String, Option<String>)>,
     pub truncated: bool,
+    /// First problem skipped over while salvaging entries.
+    pub error: Option<String>,
 }
 
+/// Parses a sitemap, keeping entries read before any malformed XML.
 pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
     let mut reader = Reader::from_reader(xml);
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +288,8 @@ pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
     let mut out = Vec::new();
     let mut hit_cap = false;
     let mut entry_prefix = None;
+    let mut error = None;
+    let mut bad_text = false;
 
     loop {
         match reader.read_event() {
@@ -302,10 +315,12 @@ pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
                 };
                 if matches!(element, Element::Loc | Element::Lastmod) {
                     text.clear();
+                    bad_text = false;
                 }
                 stack.push(element);
             }
             Ok(Event::End(_)) => match stack.pop() {
+                Some(Element::Loc | Element::Lastmod) if bad_text => {}
                 Some(Element::Loc) if !text.trim().is_empty() => loc = Some(text.trim().to_owned()),
                 Some(Element::Lastmod) if !text.trim().is_empty() => {
                     lastmod = Some(text.trim().to_owned())
@@ -329,22 +344,35 @@ pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
                     Event::Text(e) => text.push_str(&e.xml10_content()),
                     Event::CData(e) => text.push_str(&e.xml10_content()),
                     Event::GeneralRef(e) => {
-                        text.push(match &*e {
-                            "amp" => '&',
-                            "lt" => '<',
-                            "gt" => '>',
-                            "quot" => '"',
-                            "apos" => '\'',
-                            _ => e.resolve_char_ref().ok().flatten().ok_or_else(|| {
-                                Error::ParseLimit("invalid sitemap reference".into())
-                            })?,
-                        })
+                        let decoded = match &*e {
+                            "amp" => Some('&'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            _ => e.resolve_char_ref().ok().flatten(),
+                        };
+                        match decoded {
+                            Some(c) => text.push(c),
+                            None => {
+                                bad_text = true;
+                                error.get_or_insert_with(|| "invalid sitemap reference".to_owned());
+                            }
+                        }
                     }
                     _ => unreachable!(),
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(Error::ParseLimit(format!("invalid sitemap XML: {e}"))),
+            Err(e) => {
+                let message = format!("invalid sitemap XML: {e}");
+                if out.is_empty() {
+                    return Err(Error::ParseLimit(message));
+                }
+                tracing::warn!(entries = out.len(), "{message}; keeping parsed entries");
+                error = Some(message);
+                break;
+            }
             _ => {}
         }
     }
@@ -352,6 +380,7 @@ pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
         is_index,
         entries: out,
         truncated: hit_cap,
+        error,
     })
 }
 
@@ -423,5 +452,51 @@ mod tests {
         assert_eq!(report.urls.len(), 1);
         assert_eq!(report.urls[0].url, format!("{base}/page"));
         assert!(!report.truncated);
+    }
+
+    #[test]
+    fn malformed_xml_keeps_earlier_entries() {
+        let xml = b"<urlset><url><loc>https://a/1</loc></url><url><loc>https://a/&bad;</loc></url>\
+<url><loc>https://a/2</loc></url><url><loc>https://a/3</wrong></url></urlset>";
+        let parsed = parse_sitemap_xml(xml, 10).unwrap();
+        let locs: Vec<_> = parsed.entries.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(locs, ["https://a/1", "https://a/2"]);
+        assert!(parsed.error.is_some());
+        assert!(parse_sitemap_xml(b"<urlset></wrong>", 10).is_err());
+    }
+
+    #[tokio::test]
+    async fn robots_listed_cross_host_sitemaps_yield_only_in_scope_pages() {
+        use axum::{Router, routing::get};
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", site.local_addr().unwrap());
+        let cdn_base = format!("http://{}", cdn.local_addr().unwrap());
+        let robots = format!("Sitemap: {cdn_base}/index.xml\n");
+        let index = format!(
+            "<sitemapindex><sitemap><loc>{cdn_base}/pages.xml</loc></sitemap></sitemapindex>"
+        );
+        let pages = format!(
+            "<urlset><url><loc>{base}/page</loc></url><url><loc>{cdn_base}/asset</loc></url></urlset>"
+        );
+        let site_app = Router::new().route("/robots.txt", get(move || async move { robots }));
+        let cdn_app = Router::new()
+            .route("/index.xml", get(move || async move { index }))
+            .route("/pages.xml", get(move || async move { pages }));
+        tokio::spawn(async move { axum::serve(site, site_app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(cdn, cdn_app).await.unwrap() });
+        let client = FetchClient::new(crate::net::FetchConfig {
+            allow_private_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let opts = DiscoverOpts {
+            limit: 10,
+            ..Default::default()
+        };
+        let report = discover_site(&client, &base, &opts).await.unwrap();
+        let urls: Vec<_> = report.urls.iter().map(|u| u.url.as_str()).collect();
+        assert_eq!(urls, [format!("{base}/page")]);
+        assert!(report.used_sitemap);
     }
 }

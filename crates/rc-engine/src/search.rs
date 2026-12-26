@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::doc::{Chunk, ExtractMode, Meta};
@@ -122,6 +123,108 @@ pub struct SearchResponse {
     pub fallback_used: Option<bool>,
 }
 
+/// Treats a mistyped upstream field as absent instead of failing the response.
+fn lenient<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// Like [`lenient`], but drops only the mistyped array elements.
+fn lenient_items<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let items: Vec<Value> = lenient(d)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|v| T::deserialize(v).ok())
+        .collect())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawHit {
+    #[serde(deserialize_with = "lenient")]
+    url: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    content: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    engine: Option<String>,
+    #[serde(deserialize_with = "lenient_items")]
+    engines: Vec<String>,
+    #[serde(deserialize_with = "lenient")]
+    category: Option<String>,
+    #[serde(rename = "publishedDate", deserialize_with = "lenient")]
+    published_date_camel: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    published_date: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    thumbnail: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    score: Option<f64>,
+    #[serde(deserialize_with = "lenient")]
+    relevance_score: Option<f64>,
+    score_breakdown: Option<Value>,
+    #[serde(deserialize_with = "lenient")]
+    author: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    raw_content: Option<String>,
+}
+
+impl RawHit {
+    fn into_hit(self) -> Option<SearchHit> {
+        Some(SearchHit {
+            url: self.url?,
+            title: self.title.unwrap_or_default(),
+            snippet: self.content,
+            engine: self.engine,
+            engines: self.engines,
+            category: self.category,
+            published_date: self.published_date_camel.or(self.published_date),
+            thumbnail: self.thumbnail.filter(|s| !s.is_empty()),
+            score: self.relevance_score.or(self.score),
+            relevance_score: self.relevance_score,
+            score_breakdown: self.score_breakdown,
+            author: self.author,
+            content: self.raw_content,
+            meta: None,
+            chunks: Vec::new(),
+            fetch_error: None,
+        })
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawResponse {
+    #[serde(deserialize_with = "lenient_items")]
+    results: Vec<RawHit>,
+    #[serde(deserialize_with = "lenient_items")]
+    suggestions: Vec<String>,
+    #[serde(deserialize_with = "lenient_items")]
+    corrections: Vec<String>,
+    #[serde(deserialize_with = "lenient")]
+    answers: Vec<Value>,
+    #[serde(deserialize_with = "lenient")]
+    infoboxes: Vec<Value>,
+    #[serde(deserialize_with = "lenient")]
+    unresponsive_engines: Vec<Value>,
+    timings: Option<Value>,
+    query_understanding: Option<Value>,
+    #[serde(deserialize_with = "lenient")]
+    number_of_results: Option<u64>,
+    #[serde(deserialize_with = "lenient")]
+    search_mode: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    fallback_used: Option<bool>,
+}
+
 pub use reqwest::Client as SearchClient;
 
 /// Builds a dedicated client for operator-configured `RUSTXNG_URL` so loopback
@@ -158,7 +261,10 @@ pub async fn query_rustxng_rich(
         let mut qp = url.query_pairs_mut();
         qp.append_pair("q", query);
         qp.append_pair("format", "json");
-        qp.append_pair("full", "1");
+        // Page bodies are large; request them only when the caller wants content.
+        if q.fetch_content {
+            qp.append_pair("full", "1");
+        }
         qp.append_pair("max_results", &q.limit.clamp(1, 50).to_string());
         if let Some(lang) = q.lang.as_deref().filter(|s| !s.trim().is_empty()) {
             qp.append_pair("language", lang.trim());
@@ -232,110 +338,26 @@ pub async fn query_rustxng_rich(
         }
         buf.extend_from_slice(&chunk);
     }
-    let json: Value = serde_json::from_slice(&buf)
+    let raw: RawResponse = serde_json::from_slice(&buf)
         .map_err(|_| Error::ParseLimit("invalid RustXNG JSON".into()))?;
-    let limit = q.limit.clamp(1, 50);
-    let hits = json
-        .get("results")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .take(limit)
-                .filter_map(|item| {
-                    let engines = item
-                        .get("engines")
-                        .and_then(Value::as_array)
-                        .map(|ea| {
-                            ea.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    Some(SearchHit {
-                        url: item.get("url")?.as_str()?.to_string(),
-                        title: item
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .into(),
-                        snippet: item
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        engine: item
-                            .get("engine")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        engines,
-                        category: item
-                            .get("category")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        published_date: item
-                            .get("publishedDate")
-                            .or_else(|| item.get("published_date"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        thumbnail: item
-                            .get("thumbnail")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                        score: item
-                            .get("relevance_score")
-                            .or_else(|| item.get("score"))
-                            .and_then(Value::as_f64),
-                        relevance_score: item.get("relevance_score").and_then(Value::as_f64),
-                        score_breakdown: item.get("score_breakdown").cloned(),
-                        author: item
-                            .get("author")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        content: item
-                            .get("raw_content")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        meta: None,
-                        chunks: Vec::new(),
-                        fetch_error: None,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let str_vec = |key: &str| -> Vec<String> {
-        json.get(key)
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let val_vec = |key: &str| -> Vec<Value> {
-        json.get(key)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
+    let hits = raw
+        .results
+        .into_iter()
+        .take(q.limit.clamp(1, 50))
+        .filter_map(RawHit::into_hit)
+        .collect();
     Ok(SearchResponse {
         hits,
-        suggestions: str_vec("suggestions"),
-        corrections: str_vec("corrections"),
-        answers: val_vec("answers"),
-        infoboxes: val_vec("infoboxes"),
-        unresponsive_engines: val_vec("unresponsive_engines"),
-        timings: json.get("timings").cloned(),
-        query_understanding: json.get("query_understanding").cloned(),
-        number_of_results: json.get("number_of_results").and_then(Value::as_u64),
-        search_mode: json
-            .get("search_mode")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        fallback_used: json.get("fallback_used").and_then(Value::as_bool),
+        suggestions: raw.suggestions,
+        corrections: raw.corrections,
+        answers: raw.answers,
+        infoboxes: raw.infoboxes,
+        unresponsive_engines: raw.unresponsive_engines,
+        timings: raw.timings,
+        query_understanding: raw.query_understanding,
+        number_of_results: raw.number_of_results,
+        search_mode: raw.search_mode,
+        fallback_used: raw.fallback_used,
     })
 }
 
@@ -363,5 +385,52 @@ mod tests {
             .block_on(query_rustxng(&client, "http://127.0.0.1:9", &q))
             .unwrap_err();
         assert_eq!(err.code(), crate::error::ErrorCode::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn parses_typed_results_and_requests_full_only_for_content() {
+        use axum::{Router, extract::RawQuery, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/search",
+            get(|RawQuery(query): RawQuery| async move {
+                serde_json::json!({
+                    "results": [
+                        { "url": "https://a/", "title": 7, "content": "snip",
+                          "engines": ["x", 1], "publishedDate": "2026", "score": "high",
+                          "relevance_score": 0.5, "thumbnail": "" },
+                        "junk",
+                        { "title": "no url" },
+                    ],
+                    "suggestions": ["s", null],
+                    "answers": "not-a-list",
+                    "search_mode": query,
+                })
+                .to_string()
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rustxng_client().unwrap();
+        for fetch_content in [false, true] {
+            let q = SearchQuery {
+                query: "q".into(),
+                limit: 5,
+                fetch_content,
+                ..Default::default()
+            };
+            let res = query_rustxng_rich(&client, &base, &q).await.unwrap();
+            let sent = res.search_mode.unwrap();
+            assert_eq!(sent.contains("full=1"), fetch_content, "{sent}");
+            assert_eq!(res.hits.len(), 1);
+            let hit = &res.hits[0];
+            assert_eq!((hit.url.as_str(), hit.title.as_str()), ("https://a/", ""));
+            assert_eq!(hit.snippet.as_deref(), Some("snip"));
+            assert_eq!(hit.engines, ["x"]);
+            assert_eq!(hit.published_date.as_deref(), Some("2026"));
+            assert_eq!((hit.score, hit.thumbnail.as_deref()), (Some(0.5), None));
+            assert_eq!(res.suggestions, ["s"]);
+            assert!(res.answers.is_empty());
+        }
     }
 }

@@ -3,46 +3,43 @@
 
 const MAX_DEPTH: usize = 512;
 
-#[derive(Debug, Clone)]
-struct Selector {
+const MAX_SELECTOR_BYTES: usize = 512;
+/// One bit per compound in [`State`].
+const MAX_COMPOUNDS: usize = 64;
+
+/// Simple selectors that one element must satisfy together, e.g. `div.a.b#c`.
+#[derive(Debug, Clone, Default)]
+struct Compound {
     tag: Option<String>,
-    class: Option<String>,
+    classes: Vec<String>,
     id: Option<String>,
+    /// Joined to the previous compound by `>` rather than by descent.
+    child: bool,
 }
 
-impl Selector {
-    fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().to_ascii_lowercase();
-        if s.is_empty() || s.len() > 128 {
-            return None;
-        }
-        let (mut tag, mut class, mut id) = (None, None, None);
-        let mut rest = s.as_str();
+impl Compound {
+    fn parse(token: &str) -> Option<Self> {
+        let mut out = Self::default();
+        let mut rest = token;
         while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix('.') {
-                let end = after.find(['.', '#', ' ', '>']).unwrap_or(after.len());
-                if end > 0 {
-                    class = Some(after[..end].to_string());
-                }
-                rest = &after[end..];
-            } else if let Some(after) = rest.strip_prefix('#') {
-                let end = after.find(['.', '#', ' ', '>']).unwrap_or(after.len());
-                if end > 0 {
-                    id = Some(after[..end].to_string());
-                }
-                rest = &after[end..];
+            let kind = rest.as_bytes()[0];
+            let body = if matches!(kind, b'.' | b'#') {
+                &rest[1..]
             } else {
-                let end = rest.find(['.', '#', ' ', '>']).unwrap_or(rest.len());
-                if end > 0 {
-                    tag = Some(rest[..end].to_string());
-                }
-                rest = &rest[end..];
-                if rest.starts_with(' ') || rest.starts_with('>') {
-                    break;
+                rest
+            };
+            let end = body.find(['.', '#']).unwrap_or(body.len());
+            if end > 0 {
+                let name = body[..end].to_string();
+                match kind {
+                    b'.' => out.classes.push(name),
+                    b'#' => out.id = Some(name),
+                    _ => out.tag = Some(name),
                 }
             }
+            rest = &body[end..];
         }
-        (tag.is_some() || class.is_some() || id.is_some()).then_some(Self { tag, class, id })
+        (out.tag.is_some() || !out.classes.is_empty() || out.id.is_some()).then_some(out)
     }
 
     fn matches(&self, tag: &str, id_val: Option<&str>, class_val: Option<&str>) -> bool {
@@ -56,15 +53,75 @@ impl Selector {
         {
             return false;
         }
-        if let Some(want_cls) = &self.class
-            && !class_val.is_some_and(|v| {
+        self.classes.iter().all(|want| {
+            class_val.is_some_and(|v| {
                 v.split_ascii_whitespace()
-                    .any(|c| c.eq_ignore_ascii_case(want_cls))
+                    .any(|c| c.eq_ignore_ascii_case(want))
             })
-        {
-            return false;
+        })
+    }
+}
+
+/// Per-element match progress of one selector, as compound bitmasks.
+#[derive(Debug, Clone, Copy, Default)]
+struct State {
+    /// Prefixes ending exactly at this element.
+    here: u64,
+    /// Prefixes ending at this element or any ancestor.
+    path: u64,
+}
+
+/// Compound selectors chained by descendant or `>` combinators.
+#[derive(Debug, Clone)]
+struct Selector(Vec<Compound>);
+
+impl Selector {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() || s.len() > MAX_SELECTOR_BYTES {
+            return None;
         }
-        true
+        let mut chain: Vec<Compound> = Vec::new();
+        let mut child = false;
+        for token in s.replace('>', " > ").split_ascii_whitespace() {
+            if token == ">" {
+                if child || chain.is_empty() {
+                    return None;
+                }
+                child = true;
+                continue;
+            }
+            let mut compound = Compound::parse(token)?;
+            compound.child = std::mem::take(&mut child);
+            chain.push(compound);
+        }
+        (!child && !chain.is_empty() && chain.len() <= MAX_COMPOUNDS).then_some(Self(chain))
+    }
+
+    /// Returns the element's state and whether the whole selector matches it.
+    fn step(
+        &self,
+        parent: State,
+        tag: &str,
+        id_val: Option<&str>,
+        class_val: Option<&str>,
+    ) -> (State, bool) {
+        let mut here = 0u64;
+        for (i, compound) in self.0.iter().enumerate() {
+            let above = if compound.child {
+                parent.here
+            } else {
+                parent.path
+            };
+            if (i == 0 || above & (1 << (i - 1)) != 0) && compound.matches(tag, id_val, class_val) {
+                here |= 1 << i;
+            }
+        }
+        let state = State {
+            here,
+            path: parent.path | here,
+        };
+        (state, here & (1 << (self.0.len() - 1)) != 0)
     }
 }
 
@@ -96,6 +153,9 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         head: bool,
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(32);
+    // One `State` per selector for each frame on `stack`, includes first.
+    let width = includes.len() + excludes.len();
+    let mut states: Vec<State> = Vec::new();
     let (mut inc_depth, mut exc_depth, mut head_depth) = (0usize, 0usize, 0usize);
     let has_inc = !includes.is_empty();
 
@@ -181,6 +241,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
                         head_depth = head_depth.saturating_sub(1);
                     }
                 }
+                states.truncate(pos * width);
             }
             if matched && was_emitting {
                 out.push_str(tag_slice);
@@ -194,11 +255,26 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         let id_val = extract_attr(attr_str, "id");
         let class_val = extract_attr(attr_str, "class");
 
-        let hit_inc = includes.iter().any(|s| s.matches(tag, id_val, class_val));
-        let hit_exc = excludes.iter().any(|s| s.matches(tag, id_val, class_val));
+        let base = states.len();
+        let (mut hit_inc, mut hit_exc) = (false, false);
+        for (n, selector) in includes.iter().chain(&excludes).enumerate() {
+            let parent = if base == 0 {
+                State::default()
+            } else {
+                states[base - width + n]
+            };
+            let (state, hit) = selector.step(parent, tag, id_val, class_val);
+            states.push(state);
+            if n < includes.len() {
+                hit_inc |= hit;
+            } else {
+                hit_exc |= hit;
+            }
+        }
         let hit_head = tag.eq_ignore_ascii_case("head");
 
         if is_void {
+            states.truncate(base);
             if !hit_exc && (emitting(inc_depth, exc_depth, head_depth) || hit_inc) {
                 out.push_str(tag_slice);
             }
@@ -223,6 +299,8 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
                 exc: hit_exc,
                 head: hit_head,
             });
+        } else {
+            states.truncate(base);
         }
         if emitting(inc_depth, exc_depth, head_depth) {
             out.push_str(tag_slice);
@@ -365,5 +443,65 @@ mod tests {
             filter_html_tags("<SCRIPT>a<éééééééééé</script>ok", &[], &["script".into()]),
             "ok"
         );
+    }
+
+    #[test]
+    fn compound_classes_require_every_class() {
+        let html =
+            r#"<p class="a">A</p><p class="b">B</p><p class="x b a">BOTH</p><p class="a">C</p>"#;
+        assert_eq!(
+            filter_html_tags(html, &[".a.b".into()], &[]),
+            r#"<p class="x b a">BOTH</p>"#
+        );
+        let kept = filter_html_tags(html, &[], &["p.a.b".into()]);
+        assert!(!kept.contains("BOTH") && kept.contains(">A<") && kept.contains(">B<"));
+    }
+
+    #[test]
+    fn descendant_selectors_need_the_ancestor() {
+        let html = "<ul>OUT</ul><nav>NAV<div><ul>IN</ul></div>TAIL</nav><ul>AFTER</ul>";
+        assert_eq!(
+            filter_html_tags(html, &["nav ul".into()], &[]),
+            "<ul>IN</ul>"
+        );
+        assert_eq!(
+            filter_html_tags(html, &[], &["nav ul".into()]),
+            "<ul>OUT</ul><nav>NAV<div></div>TAIL</nav><ul>AFTER</ul>"
+        );
+        let html = r#"<main id="main"><br><p>YES</p></main><p>NO</p>"#;
+        assert_eq!(
+            filter_html_tags(html, &["#main p".into()], &[]),
+            "<p>YES</p>"
+        );
+        let html = r#"<article><div class="ad">AD</div>TEXT</article><div class="ad">KEEP</div>"#;
+        assert_eq!(
+            filter_html_tags(html, &[], &["article .ad".into()]),
+            r#"<article>TEXT</article><div class="ad">KEEP</div>"#
+        );
+    }
+
+    #[test]
+    fn child_combinator_does_not_degrade_to_descendant() {
+        let html = "<nav><div><ul>DEEP</ul></div><ul>DIRECT</ul></nav>";
+        for selector in ["nav > ul", "nav>ul"] {
+            assert_eq!(
+                filter_html_tags(html, &[selector.into()], &[]),
+                "<ul>DIRECT</ul>"
+            );
+        }
+        assert!(Selector::parse("> ul").is_none() && Selector::parse("nav >").is_none());
+    }
+
+    #[test]
+    fn multibyte_selectors_and_byte_cap_are_safe() {
+        let html = r#"<div class="記事 本文"><p id="é">読</p></div><p>x</p>"#;
+        assert_eq!(
+            filter_html_tags(html, &[".記事.本文 p#é".into()], &[]),
+            r#"<p id="é">読</p>"#
+        );
+        let long = format!(".{}x", "é".repeat(255));
+        assert_eq!(long.len(), MAX_SELECTOR_BYTES);
+        assert!(Selector::parse(&long).is_some());
+        assert!(Selector::parse(&format!("{long}é")).is_none());
     }
 }

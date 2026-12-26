@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{self, HeaderMap, HeaderValue};
+use tokio::sync::OnceCell;
 use url::Url;
 
 use crate::error::{Error, Result};
@@ -21,7 +22,9 @@ const ROBOTS_CAP: usize = 500 * 1024;
 const ROBOTS_TTL: Duration = Duration::from_secs(3600);
 const ROBOTS_DENY_TTL: Duration = Duration::from_secs(300);
 const MAX_ROBOTS_HOSTS: usize = 512;
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(6);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
+const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
+const RETRY_JITTER_MS: u64 = 100;
 
 /// CIDR network prefix (IPv4 or IPv6) for operator-trusted egress allowlists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,9 +313,33 @@ impl Resolve for PolicyResolver {
     }
 }
 
+type RobotsCell = Arc<OnceCell<Arc<Robots>>>;
+
 struct RobotsLru {
     map: HashMap<String, (Instant, Duration, Arc<Robots>)>,
     order: VecDeque<String>,
+    // Shares the cache lock so a miss and joining a flight are one atomic step.
+    pending: HashMap<String, RobotsCell>,
+}
+
+/// Drops an abandoned flight when its last caller completes or is cancelled.
+struct RobotsFlight<'a> {
+    cache: &'a Mutex<RobotsLru>,
+    origin: &'a str,
+    cell: RobotsCell,
+}
+
+impl Drop for RobotsFlight<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Two owners means only the map and this guard remain.
+        if Arc::strong_count(&self.cell) == 2
+            && let Some(current) = cache.pending.get(self.origin)
+            && Arc::ptr_eq(current, &self.cell)
+        {
+            cache.pending.remove(self.origin);
+        }
+    }
 }
 
 impl RobotsLru {
@@ -320,6 +347,7 @@ impl RobotsLru {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            pending: HashMap::new(),
         }
     }
 
@@ -419,6 +447,7 @@ impl FetchClient {
         &self.cfg
     }
 
+    /// Fetches a URL, following redirects and retrying transient failures twice.
     pub async fn get(
         &self,
         raw_url: &str,
@@ -432,7 +461,7 @@ impl FetchClient {
         let req_timeout = timeout.unwrap_or(self.cfg.timeout);
         let total_budget = req_timeout.saturating_mul(2).min(Duration::from_secs(90));
         let mut hops = 0u16;
-        let mut retried = false;
+        let mut retries = 0usize;
 
         loop {
             let remaining = total_budget
@@ -491,15 +520,35 @@ impl FetchClient {
                 }
             }
 
-            let resp = req.send().await.map_err(|e| {
-                if error_chain_is_blocked(&e) {
-                    Error::BlockedAddress(current.host_str().unwrap_or_default().to_string())
-                } else if e.is_timeout() {
-                    Error::Timeout(hop_timeout.as_millis() as u64)
+            // After a retry, the last hop's shrunken timeout would understate the wait.
+            let timed_out = |retries: usize| {
+                let spent = if retries == 0 {
+                    hop_timeout
                 } else {
-                    Error::Network(e.to_string())
+                    started.elapsed()
+                };
+                Error::Timeout(spent.as_millis() as u64)
+            };
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if error_chain_is_blocked(&e) {
+                        return Err(Error::BlockedAddress(
+                            current.host_str().unwrap_or_default().to_string(),
+                        ));
+                    }
+                    if (e.is_timeout() || e.is_connect() || e.is_request())
+                        && wait_for_retry(&mut retries, None, started, total_budget).await
+                    {
+                        continue;
+                    }
+                    return Err(if e.is_timeout() {
+                        timed_out(retries)
+                    } else {
+                        Error::Network(e.to_string())
+                    });
                 }
-            })?;
+            };
             let status = resp.status();
             let hdrs = resp.headers().clone();
 
@@ -521,18 +570,10 @@ impl FetchClient {
                 continue;
             }
 
-            if (status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::BAD_GATEWAY
-                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                || status == reqwest::StatusCode::GATEWAY_TIMEOUT)
-                && !retried
+            if matches!(status.as_u16(), 429 | 502 | 503 | 504)
+                && wait_for_retry(&mut retries, retry_after(&hdrs), started, total_budget).await
             {
-                let wait = retry_after(&hdrs).unwrap_or(Duration::from_millis(250));
-                if wait <= MAX_RETRY_AFTER {
-                    retried = true;
-                    tokio::time::sleep(wait).await;
-                    continue;
-                }
+                continue;
             }
 
             let etag = hdr_val(&hdrs, header::ETAG);
@@ -580,7 +621,20 @@ impl FetchClient {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = read_capped(resp, self.cfg.max_body_bytes, hop_timeout, false).await?;
+            let body = read_capped(resp, self.cfg.max_body_bytes, hop_timeout, false).await;
+            let bytes = match body {
+                Ok(bytes) => bytes,
+                Err(e @ (Error::Timeout(_) | Error::Network(_))) => {
+                    if wait_for_retry(&mut retries, None, started, total_budget).await {
+                        continue;
+                    }
+                    return Err(match e {
+                        Error::Timeout(_) => timed_out(retries),
+                        other => other,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
             let media = content_type
                 .split(';')
                 .next()
@@ -624,28 +678,39 @@ impl FetchClient {
         }
     }
 
+    /// Returns the origin's cached policy; concurrent misses share one fetch.
     pub async fn robots_for(&self, url: &Url) -> Arc<Robots> {
         let origin = url.origin().ascii_serialization();
-        if let Some(hit) = self
-            .robots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&origin)
-        {
-            return hit;
-        }
-        let robots_url = format!("{origin}/robots.txt");
-        let (parsed, ttl) = match self.fetch_robots(&robots_url).await {
-            Ok(Some(text)) => (Arc::new(Robots::parse(&text, "rustcrawl")), ROBOTS_TTL),
-            Ok(None) => (Arc::new(Robots::default()), ROBOTS_TTL),
-            // RFC 9309: fail closed on 5xx/unreachable with a shorter TTL.
-            Err(_) => (Arc::new(Robots::deny_all()), ROBOTS_DENY_TTL),
+        let cell = {
+            let mut cache = self.robots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&origin) {
+                return hit;
+            }
+            Arc::clone(cache.pending.entry(origin.clone()).or_default())
         };
-        self.robots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(origin, Arc::clone(&parsed), ttl);
-        parsed
+        let flight = RobotsFlight {
+            cache: &self.robots,
+            origin: &origin,
+            cell,
+        };
+        // A cancelled initializer hands the fetch to the next waiter.
+        let robots = flight
+            .cell
+            .get_or_init(|| async {
+                let robots_url = format!("{origin}/robots.txt");
+                let (parsed, ttl) = match self.fetch_robots(&robots_url).await {
+                    Ok(Some(text)) => (Arc::new(Robots::parse(&text, "rustcrawl")), ROBOTS_TTL),
+                    Ok(None) => (Arc::new(Robots::default()), ROBOTS_TTL),
+                    // RFC 9309: fail closed on 5xx/unreachable with a shorter TTL.
+                    Err(_) => (Arc::new(Robots::deny_all()), ROBOTS_DENY_TTL),
+                };
+                let mut cache = self.robots.lock().unwrap_or_else(|e| e.into_inner());
+                cache.put(origin.clone(), Arc::clone(&parsed), ttl);
+                cache.pending.remove(&origin);
+                parsed
+            })
+            .await;
+        Arc::clone(robots)
     }
 
     async fn fetch_robots(&self, raw: &str) -> Result<Option<String>> {
@@ -720,14 +785,43 @@ fn hdr_val(hdrs: &HeaderMap, name: header::HeaderName) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parses `Retry-After` as delta-seconds or an HTTP-date; past dates yield zero.
 fn retry_after(hdrs: &HeaderMap) -> Option<Duration> {
-    hdrs.get(header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+    let value = hdrs.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let secs = at
+        .timestamp()
+        .saturating_sub(chrono::Utc::now().timestamp());
+    Some(Duration::from_secs(secs.max(0) as u64))
+}
+
+/// Sleeps before the next attempt, or returns false if no retry is allowed.
+async fn wait_for_retry(
+    retries: &mut usize,
+    requested: Option<Duration>,
+    started: Instant,
+    budget: Duration,
+) -> bool {
+    let Some(&backoff) = RETRY_BACKOFF.get(*retries) else {
+        return false;
+    };
+    // Never retry earlier than the server asked; give up on long delays instead.
+    if requested.is_some_and(|d| d > MAX_RETRY_AFTER) {
+        return false;
+    }
+    let mut seed = [0u8; 8];
+    let _ = getrandom::fill(&mut seed);
+    let jitter = Duration::from_millis(u64::from_le_bytes(seed) % RETRY_JITTER_MS);
+    let wait = requested.unwrap_or(backoff) + jitter;
+    if wait >= budget.saturating_sub(started.elapsed()) {
+        return false;
+    }
+    *retries += 1;
+    tokio::time::sleep(wait).await;
+    true
 }
 
 async fn read_capped(
@@ -801,6 +895,7 @@ fn sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn blocks_reserved_addresses() {
@@ -1069,5 +1164,148 @@ mod tests {
         .await;
         let first = client.robots_for(&url).await;
         assert!(first.is_allowed("/") && Arc::ptr_eq(&first, &client.robots_for(&url).await));
+    }
+
+    fn retry_after_of(value: &str) -> Option<Duration> {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::RETRY_AFTER, value.parse().unwrap());
+        retry_after(&hdrs)
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        assert_eq!(retry_after_of("7"), Some(Duration::from_secs(7)));
+        assert_eq!(
+            retry_after_of("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        let soon = (chrono::Utc::now() + chrono::TimeDelta::seconds(10))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let delay = retry_after_of(&soon).unwrap().as_secs();
+        assert!((8..=10).contains(&delay), "{delay}");
+        assert_eq!(retry_after_of("soon"), None);
+    }
+
+    /// Serves one canned response per connection; an empty one closes unanswered.
+    async fn serve_sequence(responses: Vec<&'static str>) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.read(&mut [0; 2048]).await;
+                let response = responses[n.min(responses.len() - 1)];
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const BUSY: &str = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    async fn fetch(url: &str) -> Result<Response> {
+        local_client()
+            .get(url, &FetchHeaders::default(), None, None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn retries_transient_statuses_and_dropped_connections_twice() {
+        for responses in [vec![BUSY, BUSY, OK], vec!["", "", OK]] {
+            let (url, hits) = serve_sequence(responses).await;
+            assert_eq!(fetch(&url).await.unwrap().status, 200);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+        }
+        let (url, hits) = serve_sequence(vec![BUSY]).await;
+        assert!(matches!(
+            fetch(&url).await.unwrap_err(),
+            Error::UpstreamStatus { status: 503, .. }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn long_or_over_budget_retry_after_is_not_retried() {
+        for (delay, timeout) in [("60", 10_000), ("5", 500)] {
+            let response =
+                format!("HTTP/1.1 429 Slow\r\nRetry-After: {delay}\r\nContent-Length: 0\r\n\r\n");
+            let (url, hits) = serve_sequence(vec![response.leak()]).await;
+            let err = local_client()
+                .get(
+                    &url,
+                    &FetchHeaders::default(),
+                    None,
+                    Some(Duration::from_millis(timeout)),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::UpstreamStatus { status: 429, .. }));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    async fn slow_robots() -> (Url, Arc<AtomicUsize>) {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/robots.txt",
+            get(move || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                "User-agent: *\nDisallow: /private\n"
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, hits)
+    }
+
+    #[tokio::test]
+    async fn concurrent_robots_lookups_share_one_fetch() {
+        let (url, hits) = slow_robots().await;
+        let client = local_client();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let (client, url) = (client.clone(), url.clone());
+            tasks.spawn(async move { client.robots_for(&url).await });
+        }
+        let all = tasks.join_all().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(all.iter().all(|r| Arc::ptr_eq(r, &all[0])));
+        assert!(!all[0].is_allowed("/private"));
+        assert!(client.robots.lock().unwrap().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_robots_flight_hands_over_and_cleans_up() {
+        let (url, _hits) = slow_robots().await;
+        let client = local_client();
+        let spawn = || {
+            let (client, url) = (client.clone(), url.clone());
+            tokio::spawn(async move { client.robots_for(&url).await })
+        };
+        let leader = spawn();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let follower = spawn();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let robots = tokio::time::timeout(Duration::from_secs(3), follower)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!robots.is_allowed("/private"));
+
+        let other = local_client();
+        let lookup = tokio::time::timeout(Duration::from_millis(50), other.robots_for(&url)).await;
+        assert!(lookup.is_err());
+        assert!(other.robots.lock().unwrap().pending.is_empty());
     }
 }

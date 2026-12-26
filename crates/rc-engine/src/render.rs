@@ -14,6 +14,28 @@ use crate::net::{FetchConfig, validate_public_url_with_cidrs};
 const MAX_RENDERED_HTML: usize = 8 * 1024 * 1024;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(unix)]
+unsafe extern "C" {
+    // libc `kill` takes plain integers and reports failures via its return value.
+    safe fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Kills the renderer's whole process group when dropped.
+struct ProcessGroup(Option<u32>);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.0.and_then(|id| i32::try_from(id).ok())
+            // `kill(-1)` or `kill(0)` would signal far more than the renderer.
+            && pgid > 1
+        {
+            const SIGKILL: i32 = 9;
+            kill(-pgid, SIGKILL);
+        }
+    }
+}
+
 /// Runs the operator-configured renderer executable against a validated public URL.
 pub async fn render_spa_html(renderer_cmd: &str, url: &str) -> Result<String> {
     render_spa_html_with_config(renderer_cmd, url, &FetchConfig::default()).await
@@ -24,6 +46,15 @@ pub async fn render_spa_html_with_config(
     renderer_cmd: &str,
     url: &str,
     cfg: &FetchConfig,
+) -> Result<String> {
+    render_html(renderer_cmd, url, cfg, RENDER_TIMEOUT).await
+}
+
+async fn render_html(
+    renderer_cmd: &str,
+    url: &str,
+    cfg: &FetchConfig,
+    timeout: Duration,
 ) -> Result<String> {
     let checked = validate_public_url_with_cidrs(url, &cfg.allowed_cidrs)?;
     let mut parts = renderer_cmd.split_whitespace();
@@ -39,6 +70,8 @@ pub async fn render_spa_html_with_config(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(proxy) = cfg
         .proxy
         .as_deref()
@@ -52,33 +85,112 @@ pub async fn render_spa_html_with_config(
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Network(format!("renderer spawn failed: {e}")))?;
+    // Declared after `child` so cancellation kills the group before the child drops.
+    let group = ProcessGroup(child.id());
 
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Network("failed to open renderer stdout".into()))?;
 
-    let bytes = tokio::time::timeout(RENDER_TIMEOUT, async {
+    let outcome = tokio::time::timeout(timeout, async {
         let mut out = Vec::new();
-        let mut limited = (&mut stdout).take((MAX_RENDERED_HTML + 1) as u64);
-        limited.read_to_end(&mut out).await.map(|_| out)
+        (&mut stdout)
+            .take((MAX_RENDERED_HTML + 1) as u64)
+            .read_to_end(&mut out)
+            .await
+            .map_err(|e| Error::Network(format!("renderer read failed: {e}")))?;
+        if out.len() > MAX_RENDERED_HTML {
+            return Err(Error::BodyLimit("rendered HTML exceeds 8 MiB".into()));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| Error::Network(format!("renderer wait failed: {e}")))?;
+        if !status.success() {
+            return Err(Error::Network(format!(
+                "renderer exited with status {status}"
+            )));
+        }
+        Ok(out)
     })
     .await
-    .map_err(|_| Error::Timeout(RENDER_TIMEOUT.as_millis() as u64))?
-    .map_err(|e| Error::Network(format!("renderer read failed: {e}")))?;
+    .unwrap_or(Err(Error::Timeout(timeout.as_millis() as u64)));
 
-    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await
-        .map_err(|_| Error::Timeout(RENDER_TIMEOUT.as_millis() as u64))?
-        .map_err(|e| Error::Network(format!("renderer wait failed: {e}")))?;
+    // Kill lingering helpers on every path, then reap the direct child.
+    drop(group);
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+    Ok(String::from_utf8_lossy(&outcome?).into_owned())
+}
 
-    if !status.success() {
-        return Err(Error::Network(format!(
-            "renderer exited with status {status}"
-        )));
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    const URL: &str = "https://93.184.216.34/";
+
+    fn script(name: &str, body: &str) -> (String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rc-render-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let path = dir.join("renderer.sh");
+        let body = body.replace("$PIDFILE", pid_file.to_str().unwrap());
+        std::fs::write(&path, body).unwrap();
+        (format!("sh {}", path.display()), pid_file)
     }
-    if bytes.len() > MAX_RENDERED_HTML {
-        return Err(Error::BodyLimit("rendered HTML exceeds 8 MiB".into()));
+
+    async fn assert_dies(pid_file: &Path) {
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..200 {
+            if kill(pid, 0) != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("sub-process {pid} survived");
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        // The second script exits at once, leaving only the sub-child holding stdout.
+        for (name, body) in [
+            ("hang", "sleep 30 &\necho $! > $PIDFILE\nwait\n"),
+            ("orphan", "sleep 30 &\necho $! > $PIDFILE\n"),
+        ] {
+            let (cmd, pid_file) = script(name, body);
+            let started = Instant::now();
+            let err = render_html(&cmd, URL, &FetchConfig::default(), Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Timeout(1000)), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_dies(&pid_file).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn success_and_cancellation_leave_no_sub_process() {
+        let (cmd, pid_file) = script(
+            "success",
+            "sleep 30 >/dev/null &\necho $! > $PIDFILE\nprintf '<p>ok</p>'\n",
+        );
+        let html = render_spa_html(&cmd, URL).await.unwrap();
+        assert_eq!(html, "<p>ok</p>");
+        assert_dies(&pid_file).await;
+
+        let (cmd, pid_file) = script("cancel", "sleep 30 &\necho $! > $PIDFILE\nwait\n");
+        let task = tokio::spawn(async move { render_spa_html(&cmd, URL).await });
+        while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        assert_dies(&pid_file).await;
+    }
 }

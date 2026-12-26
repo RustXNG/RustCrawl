@@ -140,6 +140,7 @@ pub(crate) fn map_err(e: &Error) -> (StatusCode, &'static str, String) {
     let status = match e.code() {
         ErrorCode::InvalidInput | ErrorCode::BlockedAddress => StatusCode::BAD_REQUEST,
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        ErrorCode::UnsupportedMedia => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         _ => StatusCode::BAD_GATEWAY,
     };
     let code = match e.code() {
@@ -152,6 +153,7 @@ pub(crate) fn map_err(e: &Error) -> (StatusCode, &'static str, String) {
         ErrorCode::BodyLimit => "body_limit",
         ErrorCode::ParseLimit => "parse_limit",
         ErrorCode::Network => "network",
+        ErrorCode::UnsupportedMedia => "unsupported_media",
     };
     (status, code, e.to_string())
 }
@@ -366,7 +368,7 @@ pub(crate) async fn fetch_doc(
                 doc.meta.last_modified = resp.last_modified;
                 Ok((doc, elapsed_ms, false))
             } else {
-                Err(Error::BodyLimit(format!(
+                Err(Error::UnsupportedMedia(format!(
                     "unsupported binary content type {content_type} ({} bytes)",
                     bytes.len()
                 )))
