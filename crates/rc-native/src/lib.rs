@@ -138,7 +138,12 @@ mod ffi {
         pub has_main_tag: u8,
         pub noindex: u8,
         pub nofollow: u8,
+        pub capture_truncated: u8,
     }
+
+    // Mirrors the `_Static_assert`s in md_engine.h.
+    const _: () = assert!(size_of::<RcBuf>() == 40 && align_of::<RcBuf>() == 8);
+    const _: () = assert!(size_of::<RcDoc>() == 704 && align_of::<RcDoc>() == 8);
 
     impl Default for RcBuf {
         fn default() -> Self {
@@ -280,13 +285,27 @@ pub fn parse_html_to_doc(
             has_main_tag: d.has_main_tag != 0,
             noindex: d.noindex != 0,
             nofollow: d.nofollow != 0,
-            truncated: d.markdown.truncated != 0
-                || d.links.truncated != 0
-                || d.json_ld.truncated != 0
-                || d.feeds.truncated != 0
-                || d.alternates.truncated != 0
-                || d.title.truncated != 0
-                || d.description.truncated != 0,
+            truncated: d.capture_truncated != 0
+                || [
+                    &d.markdown,
+                    &d.title,
+                    &d.description,
+                    &d.canonical,
+                    &d.base_href,
+                    &d.language,
+                    &d.author,
+                    &d.published,
+                    &d.modified,
+                    &d.image,
+                    &d.robots,
+                    &d.meta_refresh,
+                    &d.links,
+                    &d.json_ld,
+                    &d.feeds,
+                    &d.alternates,
+                ]
+                .iter()
+                .any(|b| b.truncated != 0),
         });
     }
     let _ = only_main;
@@ -750,6 +769,247 @@ mod tests {
         let pre_a = r#"<pre>code<a href="/u">link</a>tail</pre>"#;
         let doc = parse_html_to_doc(pre_a, true, 4096).unwrap();
         assert!(!doc.markdown.starts_with("/u"), "md: {:?}", doc.markdown);
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    fn parse(html: &str) -> ParsedHtml {
+        parse_html_to_doc(html, true, 1024 * 1024).unwrap()
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    fn md(html: &str) -> String {
+        parse(html).markdown
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn blockquotes_prefix_every_line() {
+        assert_eq!(
+            md("<blockquote><p>one</p><p>two</p></blockquote>"),
+            "> one\n>\n> two"
+        );
+        assert_eq!(
+            md("<p>a</p><blockquote>q<br>r<blockquote>deep</blockquote></blockquote><p>b</p>"),
+            "a\n\n> q\n> r\n>\n> > deep\n\nb"
+        );
+        assert_eq!(
+            md("<blockquote><pre>x\n\ny</pre></blockquote>"),
+            "> ```\n> x\n>\n> y\n> ```"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn list_items_keep_paragraphs_and_ordered_indent() {
+        assert_eq!(
+            md("<ul><li><p>a</p></li><li><p>b</p></li></ul>"),
+            "- a\n- b"
+        );
+        assert_eq!(
+            md("<ol><li> <p>a</p> <p>more</p> </li><li>b</li></ol>"),
+            "1. a\n\n   more\n2. b"
+        );
+        assert_eq!(
+            md(r#"<ol start="0"><li>zero<ol><li>in</li></ol></li><li>one</li></ol>"#),
+            "0. zero\n   1. in\n1. one"
+        );
+        assert_eq!(md("<ul><li>a<ul><li>b</li></ul></li></ul>"), "- a\n  - b");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn table_cells_stay_on_one_line() {
+        let out = md(concat!(
+            "<table><tr><th>a<br>b</th><th><p>c</p><p>d</p></th></tr>",
+            r#"<tr><td><code>x|y</code></td><td><a href="/p|q">l|m</a></td></tr>"#,
+            "<tr><td><pre>1\n2</pre></td><td><ul><li>i</li><li>j</li></ul></td></tr></table>"
+        ));
+        assert_eq!(
+            out,
+            "| a<br>b | c d |\n| --- | --- |\n| `x\\|y` | [l\\|m](/p%7Cq) |\n| `1 2` | i j |"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn card_links_flatten_blocks_into_link_text() {
+        assert_eq!(
+            md(r#"<p>x</p><a href="/post"><h2>Title</h2><p>desc</p></a><p>y</p>"#),
+            "x\n\n[Title desc](/post)\n\ny"
+        );
+        assert_eq!(
+            md(r#"a<a href="/u"> link </a>b <code><a href="/c">c</a></code>"#),
+            "a [link](/u) b `c`"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn emphasis_skips_empty_pairs_and_moves_edge_spaces_out() {
+        assert_eq!(md("<strong></strong><em> </em><del></del>"), "");
+        assert_eq!(md(r#"<i class="icon"></i>Save"#), "Save");
+        assert_eq!(md("a<strong> Note</strong> b"), "a **Note** b");
+        assert_eq!(md("a<em>x </em>b"), "a*x* b");
+        assert_eq!(md("<b><strong>once</strong></b>"), "**once**");
+        assert_eq!(md(r#"<b><a href="/u">x</a></b>"#), "**[x](/u)**");
+        assert_eq!(md(r#"<a href="/u"><b>x</b></a>"#), "[**x**](/u)");
+        assert_eq!(md("<dl><dt>k<dd>v<dt></dt></dl>"), "**k**: v");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn link_text_and_urls_are_sanitized() {
+        let doc = parse(concat!(
+            r#"<link rel="canonical" href=" /c d ">"#,
+            "<link rel=\"alternate\" hreflang=\"en\n\" href=\"/e\nn\">",
+            "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"/r\r\n\ts s&#10;.xml\">",
+            "<a href=\"/a\nb\tc d\">[x]</a> ",
+            "<a href=\" JavaScript:alert(1)\">js</a> ",
+            "<a href=\"java&#9;script:alert(1)\">js2</a>"
+        ));
+        assert_eq!(doc.markdown, "[\\[x\\]](/abc%20d) js js2");
+        assert_eq!(doc.links, vec![(false, "/abc%20d".to_string())]);
+        assert_eq!(doc.canonical, "/c%20d");
+        assert_eq!(doc.alternates, vec![("en".into(), "/en".into())]);
+        assert_eq!(doc.feeds, vec!["/rs%20s.xml".to_string()]);
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn implicit_end_tags_close_siblings() {
+        assert_eq!(md("<ul><li>a<li>b</ul><p>c<p>d"), "- a\n- b\n\nc\n\nd");
+        assert_eq!(
+            md("<table><tr><th>a<th>b<tr><td>1<td>2</table>"),
+            "| a | b |\n| --- | --- |\n| 1 | 2 |"
+        );
+        assert_eq!(md("<p><b>x<p>y"), "**x**\n\ny");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn deep_nesting_never_leaks_chrome() {
+        for depth in [511, 512, 600] {
+            for tag in ["nav", "footer", "aside", "header"] {
+                let html = format!(
+                    "{}<{tag}><{tag}>IN</{tag}><a href=\"/n\">NAV</a></{tag}><p>AFTER</p>",
+                    "<span>".repeat(depth)
+                );
+                let doc = parse(&html);
+                assert_eq!(doc.markdown, "AFTER", "{tag} at {depth}");
+                assert_eq!(doc.links, vec![(false, "/n".to_string())]);
+            }
+            let html = format!(
+                "{}<script>S</script><style>T</style>ok",
+                "<span>".repeat(depth)
+            );
+            assert_eq!(md(&html), "ok");
+        }
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn closed_elements_release_frames_and_hidden_blocks_end() {
+        let html = format!("{}<h2>T</h2>", "<span>x</span>".repeat(600));
+        assert!(md(&html).ends_with("\n\n## T"));
+        assert_eq!(
+            md(r#"<div aria-hidden="true"><div>h</div>h</div><p>shown</p>"#),
+            "shown"
+        );
+        assert_eq!(
+            md(r#"<span aria-hidden="true"><span>h</span>h</span>shown"#),
+            "shown"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn hidden_regions_end_despite_unclosed_or_implicit_children() {
+        for html in [
+            "<nav><div><ul><li>h</nav><p>shown</p>",
+            "<nav><table><tr><td>h</nav><p>shown</p>",
+            r#"<p aria-hidden="true">h<p>shown</p>"#,
+        ] {
+            assert_eq!(md(html), "shown", "{html}");
+        }
+        assert_eq!(
+            md(r#"<ul><li aria-hidden="true">h<li>shown</ul>"#),
+            "- shown"
+        );
+        assert_eq!(md("<ul><li><a href=/u>a<li>b</ul>"), "- [a](/u)\n- b");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn entities_cover_common_names_and_numeric_edges() {
+        assert_eq!(
+            md(
+                "&times;&divide;&plusmn;&euro;&pound;&yen;&cent;&copy;&reg;&trade;&bull;&middot;&hellip;"
+            ),
+            "×÷±€£¥¢©®™•·…"
+        );
+        assert_eq!(
+            md(
+                "&mdash;&ndash;&lsquo;&rsquo;&ldquo;&rdquo;&laquo;&raquo;&larr;&rarr;&uarr;&darr;&deg;&sect;&para;"
+            ),
+            "—–‘’“”«»←→↑↓°§¶"
+        );
+        assert_eq!(md("&#x1100000;|&#99999999999;"), "\u{FFFD}|\u{FFFD}");
+        assert_eq!(md("&#128;&#x93;&#150;&#159;"), "€“–Ÿ");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn code_language_is_detected_from_wrappers_and_attributes() {
+        for html in [
+            r#"<div class="highlight highlight-source-rust"><pre>x</pre></div>"#,
+            r#"<pre lang="rust">x</pre>"#,
+            r#"<pre data-lang="rust">x</pre>"#,
+            r#"<pre><code data-lang="rust">x</code></pre>"#,
+        ] {
+            assert_eq!(md(html), "```rust\nx\n```", "{html}");
+        }
+        assert_eq!(
+            md(r#"<div class="highlight-source-c"></div><pre>x</pre>"#),
+            "```\nx\n```"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn lazy_images_fall_back_and_huge_data_uris_are_dropped() {
+        assert_eq!(
+            md(r#"<img data-src="/a b.png" alt="A">"#),
+            "![A](/a%20b.png)"
+        );
+        assert_eq!(
+            md(r#"<img src="data:image/gif;base64,R0" data-original="/r.png">"#),
+            "![](/r.png)"
+        );
+        let huge = format!(r#"a<img src="data:image/png;base64,{}">b"#, "A".repeat(400));
+        assert_eq!(md(&huge), "ab");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn capture_truncation_is_reported_with_valid_utf8() {
+        let big = "あ".repeat(100_000);
+        for html in [
+            format!("<pre>{big}</pre>"),
+            format!("<code>{big}</code>"),
+            format!(r#"<a href="/u">{big}</a>"#),
+        ] {
+            let doc = parse(&html);
+            assert!(doc.truncated);
+            assert!(!doc.markdown.contains('\u{FFFD}'));
+        }
+        assert!(!parse("<pre>x</pre>").truncated);
+
+        let long = "é".repeat(20_000);
+        let doc = parse(&format!(
+            r#"<meta name="author" content="{long}"><meta property="og:image" content="{long}">"#
+        ));
+        assert!(doc.truncated);
+        assert!(!doc.author.contains('\u{FFFD}') && !doc.image.contains('\u{FFFD}'));
     }
 
     #[cfg(not(rc_has_native_kernels))]
