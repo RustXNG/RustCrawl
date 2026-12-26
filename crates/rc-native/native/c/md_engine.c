@@ -6,6 +6,9 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #define RC_MAX_DEPTH 512
 #define RC_MAX_ATTRS 256
@@ -199,28 +202,145 @@ uint64_t rc_c_xxh64(const uint8_t *buf, size_t len, uint64_t seed) {
     return rc_asm_xxh64(buf, len, seed);
 }
 
-/* 256-entry LUT for SimHash word separators. */
-static const uint8_t WORD_SEP_LUT[256] = {
-    /* 0x00..0x1F */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-    /* 0x20..0x2F: ' ' ! " ( ) * + , . / */
-                     1,1,1,0,0,0,0,1, 1,1,1,1,1,0,1,1,
-    /* 0x30..0x3F: : ; < = > ? */
-                     0,0,0,0,0,0,0,0, 0,0,1,1,1,1,1,1,
-    /* 0x40..0x4F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    /* 0x50..0x5F: [ \ ] */
-                     0,0,0,0,0,0,0,0, 0,0,0,1,1,1,0,0,
-    /* 0x60..0x6F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    /* 0x70..0x7F: { | } */
-                     0,0,0,0,0,0,0,0, 0,0,0,1,1,1,0,0,
+/* ASCII byte to its lowercased SimHash token byte; 0 ends a token. */
+static const uint8_t TOKEN_LUT[256] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x23, 0x24, 0x25, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2D, 0x00, 0x00,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x40, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x00, 0x00, 0x00, 0x5E, 0x5F,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x00, 0x00, 0x00, 0x7E, 0x7F,
 };
 
-static inline bool is_word_sep(uint8_t c) {
-    return WORD_SEP_LUT[c] != 0;
+#define XXH_P1 0x9E3779B185EBCA87ULL
+#define XXH_P2 0xC2B2AE3D27D4EB4FULL
+#define XXH_P3 0x165667B19E3779F9ULL
+#define XXH_P4 0x85EBCA77C2B2AE63ULL
+#define XXH_P5 0x27D4EB2F165667C5ULL
+
+static inline uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
 }
 
+static inline uint64_t read_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t xxh_round(uint64_t acc, uint64_t inp) {
+    return rotl64(acc + inp * XXH_P2, 31) * XXH_P1;
+}
+
+/* Inline XXH64 so no call clobbers the live SimHash vector registers. */
+static inline __attribute__((always_inline)) uint64_t xxh64_token(const uint8_t *p, size_t len,
+                                                                  uint64_t seed) {
+    const uint8_t *end = p + len;
+    uint64_t h;
+    if (__builtin_expect(len >= 32, 0)) {
+        uint64_t v[4] = { seed + XXH_P1 + XXH_P2, seed + XXH_P2, seed, seed - XXH_P1 };
+        do {
+            for (int k = 0; k < 4; ++k) v[k] = xxh_round(v[k], read_le64(p + 8 * k));
+            p += 32;
+        } while (end - p >= 32);
+        h = rotl64(v[0], 1) + rotl64(v[1], 7) + rotl64(v[2], 12) + rotl64(v[3], 18);
+        for (int k = 0; k < 4; ++k) h = (h ^ xxh_round(0, v[k])) * XXH_P1 + XXH_P4;
+    } else {
+        h = seed + XXH_P5;
+    }
+    h += len;
+    for (; end - p >= 8; p += 8) {
+        h = rotl64(h ^ xxh_round(0, read_le64(p)), 27) * XXH_P1 + XXH_P4;
+    }
+    if (end - p >= 4) {
+        uint32_t w;
+        memcpy(&w, p, sizeof(w));
+        h = rotl64(h ^ ((uint64_t)w * XXH_P1), 23) * XXH_P2 + XXH_P3;
+        p += 4;
+    }
+    for (; p < end; ++p) {
+        h = rotl64(h ^ ((uint64_t)*p * XXH_P5), 11) * XXH_P1;
+    }
+    h = (h ^ (h >> 33)) * XXH_P2;
+    h = (h ^ (h >> 29)) * XXH_P3;
+    return h ^ (h >> 32);
+}
+
+#ifdef __AVX2__
+/* Per-bit set counts; a fingerprint bit is 1 when more than half the features set it. */
+typedef struct SimAcc {
+    __m256i v0, v1, v2, v3, v4, v5, v6, v7;
+} SimAcc;
+
+static inline __attribute__((always_inline)) void sim_init(SimAcc *a) {
+    a->v0 = a->v1 = a->v2 = a->v3 = _mm256_setzero_si256();
+    a->v4 = a->v5 = a->v6 = a->v7 = _mm256_setzero_si256();
+}
+
+static inline __attribute__((always_inline)) __m256i sim_lane(__m256i acc, __m256i word,
+                                                              __m256i mask) {
+    return _mm256_sub_epi32(acc, _mm256_cmpeq_epi32(_mm256_and_si256(word, mask), mask));
+}
+
+static inline __attribute__((always_inline)) void sim_add(SimAcc *a, uint64_t h) {
+    const __m256i m0 = _mm256_setr_epi32(1 << 0, 1 << 1, 1 << 2, 1 << 3,
+                                         1 << 4, 1 << 5, 1 << 6, 1 << 7);
+    const __m256i m1 = _mm256_slli_epi32(m0, 8);
+    const __m256i m2 = _mm256_slli_epi32(m0, 16);
+    const __m256i m3 = _mm256_slli_epi32(m0, 24);
+    const __m256i lo = _mm256_set1_epi32((int)(uint32_t)h);
+    const __m256i hi = _mm256_set1_epi32((int)(uint32_t)(h >> 32));
+    a->v0 = sim_lane(a->v0, lo, m0);
+    a->v1 = sim_lane(a->v1, lo, m1);
+    a->v2 = sim_lane(a->v2, lo, m2);
+    a->v3 = sim_lane(a->v3, lo, m3);
+    a->v4 = sim_lane(a->v4, hi, m0);
+    a->v5 = sim_lane(a->v5, hi, m1);
+    a->v6 = sim_lane(a->v6, hi, m2);
+    a->v7 = sim_lane(a->v7, hi, m3);
+}
+
+static inline __attribute__((always_inline)) uint64_t sim_byte(__m256i acc, __m256i half) {
+    __m256i gt = _mm256_cmpgt_epi32(acc, half);
+    return (uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(gt));
+}
+
+static inline __attribute__((always_inline)) uint64_t sim_finish(const SimAcc *a,
+                                                                 uint64_t features) {
+    const __m256i half = _mm256_set1_epi32((int)(features >> 1));
+    return sim_byte(a->v0, half) | (sim_byte(a->v1, half) << 8) |
+           (sim_byte(a->v2, half) << 16) | (sim_byte(a->v3, half) << 24) |
+           (sim_byte(a->v4, half) << 32) | (sim_byte(a->v5, half) << 40) |
+           (sim_byte(a->v6, half) << 48) | (sim_byte(a->v7, half) << 56);
+}
+#else
+typedef struct SimAcc {
+    int32_t lanes[64];
+} SimAcc;
+
+static inline void sim_init(SimAcc *a) {
+    memset(a, 0, sizeof(*a));
+}
+
+static inline void sim_add(SimAcc *a, uint64_t h) {
+    rc_asm_simhash_acc64(a->lanes, h);
+}
+
+static inline uint64_t sim_finish(const SimAcc *a, uint64_t features) {
+    (void)features;
+    uint64_t out = 0;
+    for (int b = 0; b < 64; ++b) {
+        if (a->lanes[b] > 0) out |= (1ULL << b);
+    }
+    return out;
+}
+#endif
+
 uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
-    _Alignas(32) int32_t acc[64];
-    memset(acc, 0, sizeof(acc));
+    SimAcc acc;
+    sim_init(&acc);
     uint64_t features = 0;
     size_t i = 0;
     while (i < len) {
@@ -238,39 +358,30 @@ uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
                     x += 0x9E3779B97F4A7C15ULL;
                     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
                     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-                    rc_asm_simhash_acc64(acc, x ^ (x >> 31));
+                    sim_add(&acc, x ^ (x >> 31));
                     ++features;
                 }
             }
             continue;
         }
-        if (is_word_sep(buf[i])) {
+        if (TOKEN_LUT[buf[i]] == 0) {
             ++i;
             continue;
         }
         uint8_t tok[64];
         size_t tlen = 0;
-        while (i < len && buf[i] < 0x80 && !is_word_sep(buf[i])) {
-            if (tlen < sizeof(tok)) {
-                tok[tlen++] = to_lower(buf[i]);
-            }
-            ++i;
+        for (uint8_t c; i < len && (c = TOKEN_LUT[buf[i]]) != 0; ++i) {
+            if (tlen < sizeof(tok)) tok[tlen++] = c;
         }
         if (tlen >= 2) {
-            rc_asm_simhash_acc64(acc, rc_asm_xxh64(tok, tlen, 0x51A7A540ULL));
+            sim_add(&acc, xxh64_token(tok, tlen, 0x51A7A540ULL));
             ++features;
         }
     }
     if (features == 0) {
         return rc_asm_xxh64(buf, len, 0);
     }
-    uint64_t out = 0;
-    for (int b = 0; b < 64; ++b) {
-        if (acc[b] > 0) {
-            out |= (1ULL << b);
-        }
-    }
-    return out;
+    return sim_finish(&acc, features);
 }
 
 /* --- Entity Decoder --- */
@@ -421,6 +532,22 @@ static size_t find_raw_close(const uint8_t *src, size_t len, size_t from,
         ++i;
     }
     *content_end = len;
+    return len;
+}
+
+/* Returns the index past the comment opened at `i`, or `len` if it never closes. */
+static size_t skip_comment(const uint8_t *src, size_t len, size_t i) {
+    size_t j = i + 4;
+    if (j < len && src[j] == '>') return j + 1;
+    if (j + 1 < len && src[j] == '-' && src[j + 1] == '>') return j + 2;
+    while (j + 2 < len) {
+        j += rc_asm_find_byte(src + j, len - j, '-');
+        if (j + 2 < len && src[j + 1] == '-') {
+            if (src[j + 2] == '>') return j + 3;
+            if (src[j + 2] == '!' && j + 3 < len && src[j + 3] == '>') return j + 4;
+        }
+        j++;
+    }
     return len;
 }
 
@@ -577,7 +704,10 @@ typedef enum FrameKind {
     FR_CELL,
     FR_DL,
     FR_DT,
-    FR_DD
+    FR_DD,
+    FR_MAIN,
+    FR_SEMANTIC, /* block element that only closes by its own name */
+    FR_KIND_COUNT
 } FrameKind;
 
 #define FR_BIT(kind) (1u << (kind))
@@ -596,7 +726,7 @@ typedef struct Frame {
 typedef struct ParserState {
     RcDoc *doc;
     size_t sp;
-    uint16_t open_kinds[FR_DD + 1]; /* frames on the stack, per kind */
+    uint16_t open_kinds[FR_KIND_COUNT]; /* frames on the stack, per kind */
     uint32_t open_mask;             /* FR_BIT of every kind with a non-zero count */
     const uint8_t *tag_name;
     size_t tag_nlen;
@@ -607,6 +737,7 @@ typedef struct ParserState {
     size_t pending_mark_count;
     uint32_t skip_chrome_depth;
     uint32_t article_depth;
+    uint32_t main_depth;
     uint32_t title_depth;
     uint32_t pre_depth;
     uint32_t code_depth;
@@ -620,6 +751,8 @@ typedef struct ParserState {
     uint32_t table_rows;
     uint32_t row_cols;
     uint32_t header_cols;
+    size_t title_meta_len; /* meta-supplied title bytes that <title> text replaces */
+    bool seen_title;
     bool pending_space;
     bool anchor_lead_space;
     bool anchor_has_block;
@@ -1112,7 +1245,8 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
             push_decoded_attr(&doc->title, content->val, content->vlen);
         }
     } else if (eq_ci(key->val, key->vlen, "author", 6) ||
-               eq_ci(key->val, key->vlen, "article:author", 14)) {
+               eq_ci(key->val, key->vlen, "article:author", 14) ||
+               eq_ci(key->val, key->vlen, "dc.creator", 10)) {
         buf_set_once_decoded(&doc->author, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "article:published_time", 22) ||
                eq_ci(key->val, key->vlen, "publish-date", 12) ||
@@ -1124,6 +1258,14 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
     } else if (eq_ci(key->val, key->vlen, "og:image", 8) ||
                eq_ci(key->val, key->vlen, "twitter:image", 13)) {
         buf_set_once_decoded(&doc->image, content->val, content->vlen);
+    } else if (eq_ci(key->val, key->vlen, "og:site_name", 12)) {
+        buf_set_once_decoded(&doc->site_name, content->val, content->vlen);
+    } else if (eq_ci(key->val, key->vlen, "og:type", 7)) {
+        buf_set_once_decoded(&doc->og_type, content->val, content->vlen);
+    } else if (eq_ci(key->val, key->vlen, "og:url", 6)) {
+        buf_set_once_decoded(&doc->og_url, content->val, content->vlen);
+    } else if (eq_ci(key->val, key->vlen, "article:section", 15)) {
+        buf_set_once_decoded(&doc->section, content->val, content->vlen);
     } else if (eq_ci(key->val, key->vlen, "robots", 6) ||
                eq_ci(key->val, key->vlen, "rustcrawl", 9)) {
         parse_robots_flags(doc, content->val, content->vlen);
@@ -1248,6 +1390,17 @@ static void close_row(ParserState *st) {
     st->row_cols = 0;
 }
 
+static void finish_title(ParserState *st) {
+    RcBuf *t = &st->doc->title;
+    size_t s = st->title_meta_len;
+    st->title_meta_len = 0;
+    if (s == 0 || t->len <= s) return;
+    while (s < t->len && is_ws(t->data[s])) s++;
+    if (s == t->len) return;
+    memmove(t->data, t->data + s, t->len - s);
+    t->len -= s;
+}
+
 static void close_frame(ParserState *st, Frame f) {
     switch (f.kind) {
     case FR_SKIP_CHROME:
@@ -1257,8 +1410,15 @@ static void close_frame(ParserState *st, Frame f) {
         if (st->article_depth > 0) st->article_depth--;
         md_ensure_nl(st, 2);
         break;
+    case FR_MAIN:
+        if (st->main_depth > 0) st->main_depth--;
+        md_ensure_nl(st, 2);
+        break;
+    case FR_SEMANTIC:
+        md_ensure_nl(st, 2);
+        break;
     case FR_TITLE:
-        if (st->title_depth > 0) st->title_depth--;
+        if (st->title_depth > 0 && --st->title_depth == 0) finish_title(st);
         break;
     case FR_HEADING:
     case FR_P:
@@ -1323,6 +1483,14 @@ static void close_frame(ParserState *st, Frame f) {
         break;
     case FR_CELL:
         if (st->cell_depth > 0) st->cell_depth--;
+        /* `counter` holds the colspan of a cell that wrote its separator. */
+        if (f.counter > 1 && st->table_depth == 1 && !skipping(st) && !inline_only(st)) {
+            for (uint32_t c = 1; c < f.counter; ++c) {
+                md_str(st, " | ");
+                st->row_cols++;
+            }
+            st->pending_space = false;
+        }
         break;
     case FR_DT:
         if (close_mark(st, &f)) {
@@ -1335,6 +1503,20 @@ static void close_frame(ParserState *st, Frame f) {
         break;
     default:
         break;
+    }
+}
+
+static bool is_semantic_block(const uint8_t *name, size_t nlen) {
+    switch (nlen) {
+    case 6:
+        return eq_ci(name, 6, "figure", 6);
+    case 7:
+        return eq_ci(name, 7, "details", 7) || eq_ci(name, 7, "summary", 7) ||
+               eq_ci(name, 7, "caption", 7) || eq_ci(name, 7, "address", 7);
+    case 10:
+        return eq_ci(name, 10, "figcaption", 10);
+    default:
+        return false;
     }
 }
 
@@ -1364,7 +1546,7 @@ static uint8_t classify_close(const uint8_t *name, size_t nlen) {
         if (eq_ci(name, 3, "del", 3)) return FR_DEL;
     } else if (nlen == 4) {
         if (eq_ci(name, 4, "code", 4)) return FR_CODE;
-        if (eq_ci(name, 4, "main", 4)) return FR_BLOCK;
+        if (eq_ci(name, 4, "main", 4)) return FR_MAIN;
     } else if (nlen == 5) {
         if (eq_ci(name, 5, "title", 5)) return FR_TITLE;
         if (eq_ci(name, 5, "table", 5)) return FR_TABLE;
@@ -1376,7 +1558,7 @@ static uint8_t classify_close(const uint8_t *name, size_t nlen) {
     } else if (nlen == 10 && eq_ci(name, 10, "blockquote", 10)) {
         return FR_QUOTE;
     }
-    return FR_OTHER;
+    return is_semantic_block(name, nlen) ? FR_SEMANTIC : FR_OTHER;
 }
 
 static bool same_name(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
@@ -1420,7 +1602,8 @@ static void implicit_end_tags(ParserState *st, const uint8_t *name, size_t nlen)
         eq_ci(name, nlen, "section", 7) || eq_ci(name, nlen, "ul", 2) ||
         eq_ci(name, nlen, "ol", 2) || eq_ci(name, nlen, "li", 2) || eq_ci(name, nlen, "dl", 2) ||
         eq_ci(name, nlen, "pre", 3) || eq_ci(name, nlen, "table", 5) ||
-        eq_ci(name, nlen, "blockquote", 10)) {
+        eq_ci(name, nlen, "blockquote", 10) || eq_ci(name, nlen, "main", 4) ||
+        is_semantic_block(name, nlen)) {
         implicit_close(st, FR_BIT(FR_P),
                        table | FR_BIT(FR_CELL) | FR_BIT(FR_TR) | FR_BIT(FR_ANCHOR) |
                            FR_BIT(FR_QUOTE) | FR_BIT(FR_LI));
@@ -1435,6 +1618,112 @@ static void implicit_end_tags(ParserState *st, const uint8_t *name, size_t nlen)
     } else if (eq_ci(name, nlen, "dt", 2) || eq_ci(name, nlen, "dd", 2)) {
         implicit_close(st, FR_BIT(FR_DT) | FR_BIT(FR_DD), table | FR_BIT(FR_CELL) | FR_BIT(FR_DL));
     }
+}
+
+/* --- Boilerplate Detection (only_main) --- */
+
+static const char *const BOILERPLATE_TOKENS[] = {
+    "cookie",        "consent",       "sidebar",         "breadcrumb",    "breadcrumbs",
+    "share-buttons", "social-share",  "related-posts",   "newsletter",    "advertisement",
+    "ad-slot",       "promo-banner",  "comments",        "comment-section", "modal-backdrop",
+};
+
+static const char *const CONTENT_TOKENS[] = {
+    "article", "main", "content", "post-body", "entry-content", "markdown", "prose",
+};
+
+#define TOKEN_COUNT(list) (sizeof(list) / sizeof((list)[0]))
+
+static inline bool is_token_delim(uint8_t c) {
+    return c == '-' || c == '_' || is_ws(c);
+}
+
+/* Layout modifiers such as `has-sidebar` describe the wrapper, not boilerplate. */
+static bool follows_modifier(const uint8_t *v, size_t pos) {
+    static const char *const MODIFIERS[] = { "has", "with", "no", "without" };
+    if (pos == 0 || is_ws(v[pos - 1])) return false;
+    size_t end = pos - 1;
+    size_t start = end;
+    while (start > 0 && !is_token_delim(v[start - 1])) start--;
+    for (size_t k = 0; k < TOKEN_COUNT(MODIFIERS); ++k) {
+        if (eq_ci(v + start, end - start, MODIFIERS[k], strlen(MODIFIERS[k]))) return true;
+    }
+    return false;
+}
+
+/* Matches whole delimited tokens; `-` in a pattern also matches `_`. */
+static bool has_token(const AttrView *a, const char *const *list, size_t count, bool modifiers) {
+    if (!a) return false;
+    const uint8_t *v = a->val;
+    size_t n = a->vlen;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_token_delim(v[i]) || (i > 0 && !is_token_delim(v[i - 1]))) continue;
+        uint8_t first = to_lower(v[i]);
+        for (size_t k = 0; k < count; ++k) {
+            const char *pat = list[k];
+            if ((uint8_t)pat[0] != first) continue;
+            size_t j = 1;
+            while (pat[j] != '\0' && i + j < n &&
+                   (to_lower(v[i + j]) == (uint8_t)pat[j] ||
+                    (pat[j] == '-' && v[i + j] == '_'))) {
+                j++;
+            }
+            if (pat[j] == '\0' && (i + j == n || is_token_delim(v[i + j])) &&
+                !(modifiers && follows_modifier(v, i))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_boilerplate_role(const AttrView *role) {
+    static const char *const ROLES[] = {
+        "navigation", "banner", "complementary", "contentinfo", "search", "dialog", "alertdialog",
+    };
+    if (!role) return false;
+    size_t s = 0;
+    while (s < role->vlen && is_ws(role->val[s])) s++;
+    size_t e = s;
+    while (e < role->vlen && !is_ws(role->val[e])) e++;
+    for (size_t k = 0; k < TOKEN_COUNT(ROLES); ++k) {
+        if (eq_ci(role->val + s, e - s, ROLES[k], strlen(ROLES[k]))) return true;
+    }
+    return false;
+}
+
+static bool has_boilerplate_attrs(const uint8_t *name, size_t nlen, const TagAttrs *attrs) {
+    const AttrView *hidden = NULL, *role = NULL, *cls = NULL, *id = NULL;
+    for (size_t i = 0; i < attrs->count; ++i) {
+        const AttrView *a = &attrs->items[i];
+        if (a->nlen == 2) {
+            if (!id && eq_ci(a->name, 2, "id", 2)) id = a;
+        } else if (a->nlen == 4) {
+            if (!role && eq_ci(a->name, 4, "role", 4)) role = a;
+        } else if (a->nlen == 5) {
+            if (!cls && eq_ci(a->name, 5, "class", 5)) cls = a;
+        } else if (a->nlen == 11) {
+            if (!hidden && eq_ci(a->name, 11, "aria-hidden", 11)) hidden = a;
+        }
+    }
+    if (hidden && eq_ci(hidden->val, hidden->vlen, "true", 4)) return true;
+    if (eq_ci(name, nlen, "main", 4) || eq_ci(name, nlen, "article", 7) ||
+        eq_ci(name, nlen, "body", 4) || eq_ci(name, nlen, "html", 4)) {
+        return false;
+    }
+    if (is_boilerplate_role(role)) return true;
+    if (!cls && !id) return false;
+    if (!(eq_ci(name, nlen, "div", 3) || eq_ci(name, nlen, "section", 7) ||
+          eq_ci(name, nlen, "ul", 2) || eq_ci(name, nlen, "form", 4))) {
+        return false;
+    }
+    size_t np = TOKEN_COUNT(BOILERPLATE_TOKENS);
+    if (!has_token(cls, BOILERPLATE_TOKENS, np, true) &&
+        !has_token(id, BOILERPLATE_TOKENS, np, true)) {
+        return false;
+    }
+    size_t nc = TOKEN_COUNT(CONTENT_TOKENS);
+    return !has_token(cls, CONTENT_TOKENS, nc, false) && !has_token(id, CONTENT_TOKENS, nc, false);
 }
 
 static void record_link(ParserState *st, const TagAttrs *attrs, bool set_anchor) {
@@ -1492,8 +1781,39 @@ static void open_list_item(ParserState *st) {
     if (push_frame(st, FR_LI)) push_line_prefix(st, "                ", n);
 }
 
+static uint32_t parse_colspan(const TagAttrs *attrs) {
+    const AttrView *a = find_attr(attrs, "colspan", 7);
+    if (!a) return 1;
+    uint32_t v = 0;
+    for (size_t i = 0; i < a->vlen && a->val[i] >= '0' && a->val[i] <= '9' && v <= 16; ++i) {
+        v = v * 10 + (uint32_t)(a->val[i] - '0');
+    }
+    return v == 0 ? 1 : v > 16 ? 16 : v;
+}
+
 static bool usable_image_src(const AttrView *a) {
     return a && a->vlen > 0 && !has_scheme(a->val, a->vlen, "data:");
+}
+
+/* Leaves the first usable `srcset` candidate URL in `st->url`. */
+static bool srcset_url(ParserState *st, const AttrView *set) {
+    const uint8_t *v = set->val;
+    size_t n = set->vlen;
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (is_ws(v[i]) || v[i] == ',')) i++;
+        size_t s = i;
+        while (i < n && !is_ws(v[i])) i++;
+        size_t e = i;
+        if (e > s && v[e - 1] == ',') {
+            while (e > s && v[e - 1] == ',') e--;
+        } else {
+            while (i < n && v[i] != ',') i++;
+        }
+        AttrView c = { NULL, 0, v + s, e - s };
+        if (usable_image_src(&c) && clean_link(st, c.val, c.vlen)) return true;
+    }
+    return false;
 }
 
 static void emit_image(ParserState *st, const TagAttrs *attrs) {
@@ -1504,7 +1824,12 @@ static void emit_image(ParserState *st, const TagAttrs *attrs) {
         if (!usable_image_src(lazy)) lazy = find_attr(attrs, "data-original", 13);
         if (usable_image_src(lazy)) src = lazy;
     }
-    if (!src || !clean_link(st, src->val, src->vlen)) return;
+    bool from_set = false;
+    if (!usable_image_src(src)) {
+        const AttrView *set = find_attr(attrs, "srcset", 6);
+        from_set = set && srcset_url(st, set);
+    }
+    if (!from_set && (!src || !clean_link(st, src->val, src->vlen))) return;
     if (has_scheme(st->url.data, st->url.len, "data:") && st->url.len > RC_MAX_DATA_URI_BYTES) return;
 
     RcBuf *dst = active_text_buf(st);
@@ -1539,7 +1864,9 @@ static void handle_close_tag(ParserState *st, const uint8_t *name, size_t nlen) 
         bool named = (f->kind == FR_SKIP_CHROME ||
                       (!blocked && want == FR_OTHER && f->kind == FR_OTHER)) &&
                      same_name(f->name, f->nlen, name, nlen);
-        if (named || (!blocked && want != FR_OTHER && f->kind == want)) {
+        bool kind_match = !blocked && want != FR_OTHER && f->kind == want &&
+                          (want != FR_SEMANTIC || same_name(f->name, f->nlen, name, nlen));
+        if (named || kind_match) {
             pop_to(st, k);
             return;
         }
@@ -1547,7 +1874,8 @@ static void handle_close_tag(ParserState *st, const uint8_t *name, size_t nlen) 
         if ((f->kind == FR_TABLE && want != FR_TABLE) ||
             (want == FR_LI && (f->kind == FR_UL || f->kind == FR_OL)) ||
             (want == FR_OTHER && (f->kind == FR_CELL || f->kind == FR_LI ||
-                                  f->kind == FR_BLOCK || f->kind == FR_P))) {
+                                  f->kind == FR_BLOCK || f->kind == FR_MAIN ||
+                                  f->kind == FR_SEMANTIC || f->kind == FR_P))) {
             blocked = true;
         }
     }
@@ -1584,6 +1912,10 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
     buf_init(&out->json_ld, 0, RC_MAX_JSONLD_BYTES);
     buf_init(&out->feeds, 0, RC_MAX_META_BYTES);
     buf_init(&out->alternates, 0, RC_MAX_META_BYTES);
+    buf_init(&out->site_name, 0, RC_MAX_META_BYTES);
+    buf_init(&out->og_type, 0, 256);
+    buf_init(&out->og_url, 0, RC_MAX_META_BYTES);
+    buf_init(&out->section, 0, RC_MAX_META_BYTES);
 
     ParserState st;
     memset(&st, 0, offsetof(ParserState, stack));
@@ -1624,19 +1956,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         }
         /* c == '<' */
         if (i + 4 <= len && memcmp(html + i, "<!--", 4) == 0) {
-            size_t j = i + 4;
-            bool closed = false;
-            while (j + 2 < len) {
-                size_t d = rc_asm_find_byte(html + j, len - j, '-');
-                j += d;
-                if (j + 2 < len && html[j + 1] == '-' && html[j + 2] == '>') {
-                    i = j + 3;
-                    closed = true;
-                    break;
-                }
-                j++;
-            }
-            if (!closed) break;
+            i = skip_comment(html, len, i);
             continue;
         }
         size_t ns = i + 1;
@@ -1836,32 +2156,38 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         st.tag_nlen = nlen;
         implicit_end_tags(&st, name, nlen);
 
-        if (only_main) {
-            bool aria_hidden = false;
-            const AttrView *ah = find_attr(&attrs, "aria-hidden", 11);
-            if (ah && eq_ci(ah->val, ah->vlen, "true", 4)) aria_hidden = true;
-            if (aria_hidden ||
-                eq_ci(name, nlen, "nav", 3) ||
-                eq_ci(name, nlen, "footer", 6) ||
-                eq_ci(name, nlen, "aside", 5) ||
-                (eq_ci(name, nlen, "header", 6) && st.article_depth == 0)) {
-                if (push_frame(&st, FR_SKIP_CHROME)) {
-                    st.skip_chrome_depth++;
-                } else {
-                    st.overflow_name = name;
-                    st.overflow_nlen = nlen;
-                    st.overflow_depth = 1;
-                }
-                i = after;
-                continue;
+        if (only_main &&
+            (eq_ci(name, nlen, "nav", 3) || eq_ci(name, nlen, "footer", 6) ||
+             eq_ci(name, nlen, "aside", 5) ||
+             (eq_ci(name, nlen, "header", 6) && st.article_depth == 0 && st.main_depth == 0) ||
+             (attrs.count > 0 && has_boilerplate_attrs(name, nlen, &attrs)))) {
+            /* Hidden links still belong to the crawl frontier. */
+            if (eq_ci(name, nlen, "a", 1)) {
+                out->anchor_count++;
+                record_link(&st, &attrs, false);
             }
+            if (push_frame(&st, FR_SKIP_CHROME)) {
+                st.skip_chrome_depth++;
+            } else {
+                st.overflow_name = name;
+                st.overflow_nlen = nlen;
+                st.overflow_depth = 1;
+            }
+            i = after;
+            continue;
         }
 
         bool handled = true;
         switch (tag_key) {
         case (5U << 8) | 't':
             if (eq_ci(name, 5, "title", 5)) {
-                if (push_frame(&st, FR_TITLE)) st.title_depth++;
+                if (push_frame(&st, FR_TITLE)) {
+                    if (st.title_depth == 0) {
+                        st.title_meta_len = st.seen_title ? 0 : out->title.len;
+                        st.seen_title = true;
+                    }
+                    st.title_depth++;
+                }
             } else if (eq_ci(name, 5, "table", 5)) {
                 md_ensure_nl(&st, 2);
                 if (push_frame(&st, FR_TABLE)) {
@@ -1879,7 +2205,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         case (4U << 8) | 'm':
             if (eq_ci(name, 4, "main", 4)) {
                 out->has_main_tag = 1;
-                push_frame(&st, FR_BLOCK);
+                if (push_frame(&st, FR_MAIN)) st.main_depth++;
             } else {
                 handled = false;
             }
@@ -2048,13 +2374,19 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                 }
                 push_frame(&st, FR_TR);
             } else if (eq_ci(name, 2, "td", 2) || eq_ci(name, 2, "th", 2)) {
+                uint32_t span = 0;
                 if (st.table_depth == 1 && !skipping(&st) && !inline_only(&st)) {
                     if (st.row_cols == 0) md_ensure_nl(&st, 1);
                     md_str(&st, st.row_cols == 0 ? "| " : " | ");
                     st.row_cols++;
                     st.pending_space = false;
+                    span = parse_colspan(&attrs);
                 }
-                if (push_frame(&st, FR_CELL) && st.table_depth > 0) st.cell_depth++;
+                Frame *f = push_frame(&st, FR_CELL);
+                if (f) {
+                    f->counter = span;
+                    if (st.table_depth > 0) st.cell_depth++;
+                }
             } else {
                 handled = false;
             }
@@ -2081,8 +2413,13 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             handled = false;
             break;
         }
-        if (!handled && !self_close) {
-            push_frame(&st, FR_OTHER);
+        if (!handled) {
+            if (is_semantic_block(name, nlen)) {
+                md_ensure_nl(&st, 2);
+                if (!self_close) push_frame(&st, FR_SEMANTIC);
+            } else if (!self_close) {
+                push_frame(&st, FR_OTHER);
+            }
         }
 
         i = after;
@@ -2094,6 +2431,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         &out->base_href, &out->language, &out->author,       &out->published,
         &out->modified,  &out->image,    &out->robots,       &out->meta_refresh,
         &out->links,     &out->json_ld,  &out->feeds,        &out->alternates,
+        &out->site_name, &out->og_type,  &out->og_url,       &out->section,
     };
     for (size_t k = 0; k < sizeof(outputs) / sizeof(outputs[0]); ++k) {
         buf_trim_utf8_tail(outputs[k]);
@@ -2122,6 +2460,44 @@ void rc_doc_free(RcDoc *doc) {
     buf_free(&doc->json_ld);
     buf_free(&doc->feeds);
     buf_free(&doc->alternates);
+    buf_free(&doc->site_name);
+    buf_free(&doc->og_type);
+    buf_free(&doc->og_url);
+    buf_free(&doc->section);
+}
+
+/* Appends one byte of stripped text, writing any pending separator first. */
+static inline __attribute__((always_inline)) void strip_put(RcBuf *out, uint8_t c, bool keep_nl,
+                                                            bool *pending_space,
+                                                            int *pending_nl) {
+    if (is_ws(c)) {
+        if (c == '\n' && keep_nl) {
+            if (*pending_nl < 2) ++*pending_nl;
+        } else {
+            *pending_space = true;
+        }
+        return;
+    }
+    uint8_t seq[3];
+    size_t n = 0;
+    if (out->len > 0) {
+        if (*pending_nl > 0) {
+            seq[n++] = '\n';
+            if (*pending_nl > 1) seq[n++] = '\n';
+        } else if (*pending_space) {
+            seq[n++] = ' ';
+        }
+    }
+    seq[n++] = c;
+    *pending_nl = 0;
+    *pending_space = false;
+    for (size_t k = 0; k < n; ++k) {
+        if (out->len >= out->cap) {
+            out->truncated = 1;
+            return;
+        }
+        out->data[out->len++] = seq[k];
+    }
 }
 
 int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
@@ -2166,35 +2542,7 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
                 out.len = (size_t)(dst_p - dst_start);
             } else {
                 for (size_t k = 0; k < rel && !out.truncated; ++k) {
-                    uint8_t c = src[i + k];
-                    if (WS_LUT[c]) {
-                        if (c == '\n') {
-                            if (pending_nl < 2) pending_nl++;
-                        } else {
-                            pending_space = true;
-                        }
-                        continue;
-                    }
-                    if (out.len > 0) {
-                        if (out.len >= out.cap) {
-                            out.truncated = 1;
-                            break;
-                        }
-                        if (pending_nl > 0) {
-                            out.data[out.len++] = '\n';
-                            if (pending_nl > 1 && out.len < out.cap) {
-                                out.data[out.len++] = '\n';
-                            }
-                            if (out.len >= out.cap) { out.truncated = 1; break; }
-                        } else if (pending_space) {
-                            out.data[out.len++] = ' ';
-                            if (out.len >= out.cap) { out.truncated = 1; break; }
-                        }
-                    }
-                    pending_nl = 0;
-                    pending_space = false;
-                    if (out.len >= out.cap) { out.truncated = 1; break; }
-                    out.data[out.len++] = c;
+                    strip_put(&out, src[i + k], true, &pending_space, &pending_nl);
                 }
             }
             i += rel;
@@ -2205,29 +2553,14 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             uint8_t dec[4];
             size_t dlen = 0;
             size_t used = decode_entity(src + i, src_len - i, dec, &dlen);
-            for (size_t k = 0; k < dlen && out.len < out.cap; ++k) {
-                if (is_ws(dec[k])) { pending_space = true; }
-                else {
-                    if (pending_space && out.len > 0) { out.data[out.len++] = ' '; pending_space = false; }
-                    if (out.len < out.cap) out.data[out.len++] = dec[k];
-                    else out.truncated = 1;
-                }
+            /* Decoded whitespace such as `&#10;` is a space, never a line break. */
+            for (size_t k = 0; k < dlen && !out.truncated; ++k) {
+                strip_put(&out, dec[k], false, &pending_space, &pending_nl);
             }
             i += used;
         } else if (c == '<') {
             if (i + 4 <= src_len && memcmp(src + i, "<!--", 4) == 0) {
-                size_t j = i + 4;
-                bool closed = false;
-                while (j + 2 < src_len) {
-                    j += rc_asm_find_byte(src + j, src_len - j, '-');
-                    if (j + 2 < src_len && src[j + 1] == '-' && src[j + 2] == '>') {
-                        i = j + 3;
-                        closed = true;
-                        break;
-                    }
-                    j++;
-                }
-                if (!closed) break;
+                i = skip_comment(src, src_len, i);
                 continue;
             }
             size_t ns = i + 1;
@@ -2236,11 +2569,18 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             size_t ne = ns;
             while (ne < src_len && is_name_char(src[ne])) ne++;
             size_t nlen = ne - ns;
+            if (nlen == 0 && !is_close &&
+                !(ns < src_len && (src[ns] == '!' || src[ns] == '?'))) {
+                strip_put(&out, c, false, &pending_space, &pending_nl);
+                i++;
+                continue;
+            }
             size_t gt = (ne < src_len && src[ne] == '>')
                 ? ne
                 : ne + rc_asm_find_byte(src + ne, src_len - ne, '>');
             size_t after = gt < src_len ? gt + 1 : src_len;
-            if (!is_close && nlen > 0 &&
+            bool self_close = gt > ne && gt < src_len && src[gt - 1] == '/';
+            if (!is_close && !self_close && nlen > 0 &&
                 (eq_ci(src + ns, nlen, "script", 6) ||
                  eq_ci(src + ns, nlen, "style", 5) ||
                  eq_ci(src + ns, nlen, "noscript", 8) ||
@@ -2254,7 +2594,9 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             }
             if (nlen > 0 && (eq_ci(src + ns, nlen, "p", 1) || eq_ci(src + ns, nlen, "div", 3) ||
                              eq_ci(src + ns, nlen, "br", 2) || eq_ci(src + ns, nlen, "li", 2) ||
-                             (nlen == 2 && to_lower(src[ns]) == 'h'))) {
+                             eq_ci(src + ns, nlen, "hr", 2) ||
+                             (nlen == 2 && to_lower(src[ns]) == 'h' &&
+                              src[ns + 1] >= '1' && src[ns + 1] <= '6'))) {
                 if (pending_nl < 1) pending_nl = 1;
             }
             i = after;
@@ -2263,6 +2605,7 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
         }
     }
     buf_trim_utf8_tail(&out);
+    if (out.truncated) buf_trim_ascii_ws_end(&out);
     *out_len = out.len;
     return out.truncated;
 }
