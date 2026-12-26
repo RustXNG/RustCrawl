@@ -1,12 +1,30 @@
 # Changelog
 
-## Unreleased
+## 2026.12.26
 
-- Opt-in egress proxy (`--proxy` / `RUSTCRAWL_PROXY`), `--allow-private-proxy`, and `--allow-cidr` (`RUSTCRAWL_ALLOWED_CIDRS`) network controls
-- Hardened rate-limit `X-Forwarded-For` bucketing (opt-in `--trust-proxy-headers` / `RUSTCRAWL_TRUST_PROXY_HEADERS`) and SPA renderer proxy/SSRF policy
-- Hardened release publishing, expanded CI verification, and fixed `aarch64` release extraction
-- Updated `quick-xml` to `0.43` and Docker builder image to `rust:1.100-bookworm`
-- Added `.gitattributes`, `CHANGELOG.md`, and Discussions link in issue templates
+### Native Engine & Performance (`rustcrawl-native`)
+- Overhauled the C11 HTML-to-Markdown engine for structural fidelity: multi-line blockquotes, `<p>` inside list items, `<ol start="0">` and nested ordered-list indentation, table `<br>`/`<p>`/`colspan` and `|` escaping in inline code and links, card links (`<a><h2>...</h2></a>`), empty emphasis suppression, and edge-space normalization
+- Added implicit end-tag handling (`p`, `li`, `td`, `tr`, `dd`, `dt`), fail-safe frame-stack overflow protection, HTML5 comment closers (`<!-->`, `--!>`), semantic block tags (`figure`, `figcaption`, `details`, `summary`, `caption`, `address`), and `<img data-src>` / `srcset` support
+- Expanded boilerplate filtering in `only_main` mode with `<main><header>` preservation, ARIA landmark role filtering, and safelist-protected container class/id heuristics
+- Expanded metadata extraction with `og:site_name`, `og:type`, `og:url`, `article:section`, `article:author`/`dc.creator`, and `twitter:*` fallbacks, plus expanded named HTML entities and Windows-1252 C1 numeric reference mapping
+- Added `_Static_assert` and Rust `const` FFI ABI checks, full truncation flag propagation, and native-vs-scalar `strip_html` output and fingerprint parity
+- Accelerated x86_64 AVX2/BMI2/FMA assembly kernels (64-byte unrolling with overlapping 32-byte tails, `rc_asm_find_prose_special`, 4-stripe `rc_asm_xxh64`, inline AVX2 scanning, and 4-vector 16-bit AVX2 SimHash) and added `aarch64` NEON implementations for scanning, lowercasing, SimHash, and vector dot/norm kernels
+
+### Crawler, Extraction & Resilience (`rustcrawl-engine`)
+- Replaced batch-barrier crawling with streaming `JoinSet` concurrency, deadline/cancellation-aware per-host `Crawl-delay`, canonical URL deduplication, and minimum-length SimHash gating
+- Hardened `robots.txt` parsing (fail-closed wildcard step limit, no silent dropping of long/excess rules, RFC 9309 500 KiB prefix truncation, true LRU cache, single-flight concurrent fetches)
+- Fixed XML sitemap parsing (`Event::GeneralRef` entity accumulation, direct-child `<loc>` scoping against `<image:loc>`, cycle prevention, gzip magic-byte detection, CDN cross-host sitemap support, and partial recovery on malformed XML)
+- Fixed charset detection by removing the injected default `charset=utf-8` so `<meta charset="shift_jis">` / `EUC-JP` pages decode properly
+- Added exponential backoff with jitter and RFC 7231 HTTP-date `Retry-After` handling, distinct `UnsupportedMedia` (HTTP 415) classification, RFC 4180 multi-line quoted CSV parsing with truncation reporting, oversized code-block and table chunk splitting, and UA-scoped `X-Robots-Tag` parsing
+- Fixed multibyte UTF-8 panic in `filter.rs` and added compound class (`.a.b`), descendant (`nav ul`), and direct-child (`nav > ul`) CSS selector support
+- Hardened SPA renderer and PDF extraction with pre-flight DNS IP validation, Unix process-group (`killpg`) cleanup, and bounded `pdftotext` stdin timeouts
+- Hardened watch persistence (lock-free serialization, corrupt-store `.corrupt-<ts>` preservation, normalized cache keys for `304` revalidation) and stripped LLM `Authorization: Bearer` headers on cross-origin redirects
+
+### Server, CLI, Firecrawl & MCP (`rustcrawl`)
+- Added opt-in egress proxy (`--proxy` / `RUSTCRAWL_PROXY`), `--allow-private-proxy`, `--allow-cidr` (`RUSTCRAWL_ALLOWED_CIDRS`), and `--trust-proxy-headers` (`RUSTCRAWL_TRUST_PROXY_HEADERS`)
+- Added per-IP failed-authentication rate limiting, RAII `RunFinishGuard` to prevent active-run slot leaks, global fetch semaphore enforcement for MCP endpoints, NDJSON disconnect cancellation, and accurate terminal SSE `total` counts
+- Added Firecrawl object-form `formats` support with unsupported-format warnings, MCP ETag/Last-Modified retention, numeric CalVer comparison and `--from=` support in `rustcrawl update`, and 5-trial median/IQR benchmarking in `rustcrawl bench`
+- Updated `quick-xml` to `0.43`, Docker builder image to `rust:1.100-bookworm`, and hardened CI and release publishing workflows
 
 ## 2026.12.24
 
