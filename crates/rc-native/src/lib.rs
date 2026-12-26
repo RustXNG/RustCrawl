@@ -4,6 +4,9 @@
 
 use std::sync::OnceLock;
 
+mod fallback;
+use fallback::{raw_close, scalar_parse_html, skip_nested};
+
 /// Output of the single-pass zero-DOM HTML→Markdown + metadata + links parser.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedHtml {
@@ -212,6 +215,13 @@ mod ffi {
             max_md_bytes: usize,
             out: *mut RcDoc,
         ) -> i32;
+        pub(crate) fn rc_doc_parse_html_text(
+            html: *const u8,
+            len: usize,
+            only_main: i32,
+            max_md_bytes: usize,
+            out: *mut RcDoc,
+        ) -> i32;
         pub(crate) fn rc_doc_free(doc: *mut RcDoc);
     }
 }
@@ -222,12 +232,35 @@ pub fn parse_html_to_doc(
     only_main: bool,
     max_md_bytes: usize,
 ) -> Result<ParsedHtml, &'static str> {
+    parse_document(html, only_main, max_md_bytes, false)
+}
+
+/// Like [`parse_html_to_doc`], but `markdown` holds plain text.
+pub fn parse_html_to_text(
+    html: &str,
+    only_main: bool,
+    max_bytes: usize,
+) -> Result<ParsedHtml, &'static str> {
+    parse_document(html, only_main, max_bytes, true)
+}
+
+fn parse_document(
+    html: &str,
+    only_main: bool,
+    max_md_bytes: usize,
+    plain_text: bool,
+) -> Result<ParsedHtml, &'static str> {
     #[cfg(rc_has_native_kernels)]
     if native_active() {
+        let parse = if plain_text {
+            ffi::rc_doc_parse_html_text
+        } else {
+            ffi::rc_doc_parse_html
+        };
         let mut guard = ffi::DocGuard(ffi::RcDoc::default());
         // SAFETY: `html` is valid for `html.len()` bytes; `guard` frees all buffers on drop.
         let rc = unsafe {
-            ffi::rc_doc_parse_html(
+            parse(
                 html.as_ptr(),
                 html.len(),
                 i32::from(only_main),
@@ -329,13 +362,7 @@ pub fn parse_html_to_doc(
                 .any(|b| b.truncated != 0),
         });
     }
-    let _ = only_main;
-    let (markdown, truncated) = scalar_strip_html(html, max_md_bytes);
-    Ok(ParsedHtml {
-        markdown,
-        truncated,
-        ..Default::default()
-    })
+    scalar_parse_html(html, only_main, max_md_bytes, plain_text)
 }
 
 /// Strips HTML to normalized plain text without constructing a Markdown tree.
@@ -804,25 +831,6 @@ fn skip_comment(src: &[u8], start: usize) -> usize {
         .unwrap_or(src.len())
 }
 
-/// Returns the index past the `</name ...>` that ends a raw-text element.
-fn skip_raw_text(src: &[u8], from: usize, name: &[u8]) -> usize {
-    let mut i = from;
-    while i + 2 + name.len() < src.len() {
-        let after = i + 2 + name.len();
-        if src[i..].starts_with(b"</")
-            && src[i + 2..after].eq_ignore_ascii_case(name)
-            && (matches!(src[after], b'>' | b'/') || is_html_ws(src[after]))
-        {
-            return src[after..]
-                .iter()
-                .position(|&b| b == b'>')
-                .map_or(src.len(), |gt| after + gt + 1);
-        }
-        i += 1;
-    }
-    src.len()
-}
-
 /// Portable twin of `rc_c_strip_html_fast`; output must stay byte-identical.
 fn scalar_strip_html(html: &str, max_bytes: usize) -> (String, bool) {
     let src = html.as_bytes();
@@ -864,9 +872,15 @@ fn scalar_strip_html(html: &str, max_bytes: usize) -> (String, bool) {
                 let is = |tag: &str| name.eq_ignore_ascii_case(tag.as_bytes());
                 if !is_close
                     && !self_close
-                    && ["script", "style", "noscript", "svg"].into_iter().any(is)
+                    && ["script", "style", "textarea", "noscript", "svg", "template"]
+                        .into_iter()
+                        .any(is)
                 {
-                    i = skip_raw_text(src, after, name);
+                    i = if is("svg") || is("template") {
+                        skip_nested(src, after, name)
+                    } else {
+                        raw_close(src, after, name).1
+                    };
                     continue;
                 }
                 let heading = matches!(name, [b'h' | b'H', b'1'..=b'6']);
@@ -1561,6 +1575,7 @@ mod tests {
             "<h1>見出し&mdash;題</h1><p>&amp;lead a &lt; b &#x93;q&#148; &#0;&#xD800;&#x110000;",
             "&#99999999999; &#x; &#; &bogus; &amp &nbsp;x&#10;y</p>",
             "<svg/><SVG><text>no</text></SVG ><noscript>no</noscript>",
+            "<textarea/><TEXTAREA><a href=x>no</a></textareas></TextArea >",
             "<div>1 < 2 and 3 > 2<br/>line\r\n\n\n\tnext<hr><h7>h</h7></div>",
             "<ul><li>一<li>二</ul>\0 end <",
         );
@@ -1572,6 +1587,7 @@ mod tests {
             "<p",
             "<!--open",
             "<script>open",
+            "<textarea>open",
             "a\n<p>&amp;b",
         ];
         for input in edges.into_iter().chain([rich]) {
@@ -1581,8 +1597,38 @@ mod tests {
         }
         // Deterministic fragment soup exercises token boundaries.
         let parts = [
-            "<p>", "</div>", "<br>", "&amp;", "&#128;", "&", ";", "<", ">", "/", " ", "\n", "a",
-            "日本", "<!--", "-->", "--!>", "<svg>", "</svg>", "<script ", "'", "#x", "é",
+            "<p>",
+            "</div>",
+            "<br>",
+            "&amp;",
+            "&#128;",
+            "&",
+            ";",
+            "<",
+            ">",
+            "/",
+            " ",
+            "\n",
+            "a",
+            "日本",
+            "<!--",
+            "-->",
+            "--!>",
+            "<svg>",
+            "</svg>",
+            "<script ",
+            "'",
+            "#x",
+            "é",
+            "<template>",
+            "</template>",
+            "<template a='",
+            "\"",
+            "=",
+            "<style>",
+            "</script>",
+            "<textarea>",
+            "</textarea>",
         ];
         let mut seed = 0x51A7_A540u64;
         for _ in 0..3000 {
@@ -1620,5 +1666,227 @@ mod tests {
                 assert_eq!(simhash64(b), scalar_simhash64(b), "len={len}");
             }
         }
+    }
+
+    /// Runs the public parser and the portable twin, which must satisfy the same checks.
+    fn both(html: &str, only_main: bool, plain: bool) -> [ParsedHtml; 2] {
+        let public = if plain {
+            parse_html_to_text(html, only_main, 1 << 20)
+        } else {
+            parse_html_to_doc(html, only_main, 1 << 20)
+        };
+        [
+            public.unwrap(),
+            scalar_parse_html(html, only_main, 1 << 20, plain).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn robots_directives_match_whole_tokens_and_bot_scope() {
+        for (content, want) in [
+            ("index, follow, max-image-preview:none", (false, false)),
+            ("max-snippet:-1, max-video-preview:none", (false, false)),
+            ("unavailable_after: 2030-01-01, noindex", (true, false)),
+            ("NONE", (true, true)),
+            ("noindex nofollow", (true, true)),
+            ("nonexistent, noindexing", (false, false)),
+            ("googlebot: noindex, nofollow", (false, false)),
+            ("rustcrawl: nofollow", (false, true)),
+            ("otherbot: none, *: noindex", (true, false)),
+        ] {
+            let html = format!(r#"<meta name="robots" content="{content}">"#);
+            for doc in both(&html, true, false) {
+                assert_eq!((doc.noindex, doc.nofollow), want, "{content}");
+                assert_eq!(doc.robots, content);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_template_and_svg_never_leak() {
+        for html in [
+            "a<template><template>in</template>Hidden</template>b",
+            "a<svg><svg>in</svg>Hidden</svg>b",
+            "a<template><!-- </template> --><i title='</template>'></i>Hidden</template>b",
+            "a<svg><svg/><g data-x=\"</svg>\"></g>Hidden</svg>b",
+            "a<template><script>'<template>'</script>Hidden</template>b",
+            "a<TEMPLATE><template></TEMPLATE>Hidden</Template>b",
+        ] {
+            for plain in [false, true] {
+                for doc in both(html, true, plain) {
+                    assert_eq!(doc.markdown, "ab", "{html}");
+                }
+            }
+            assert_eq!(strip_html_fast(html, 4096).0, "ab", "{html}");
+            assert_eq!(scalar::strip_html(html, 4096).0, "ab", "{html}");
+        }
+        for html in ["a<template><template></template>b", "a<svg><svg>b</svg>c"] {
+            assert_eq!(strip_html_fast(html, 4096).0, "a", "{html}");
+            assert_eq!(scalar::strip_html(html, 4096).0, "a", "{html}");
+        }
+    }
+
+    #[test]
+    fn alternate_links_fill_feeds_and_hreflang_independently() {
+        let html = concat!(
+            r#"<link rel="alternate" hreflang="en" type="application/rss+xml" href="/rss.xml">"#,
+            r#"<link rel="alternate" type="application/atom+xml" href="/atom">"#,
+            r#"<link rel="alternate" hreflang="ja" href="/ja">"#,
+        );
+        for doc in both(html, true, false) {
+            assert_eq!(doc.feeds, ["/rss.xml", "/atom"]);
+            assert_eq!(
+                doc.alternates,
+                [
+                    ("en".into(), "/rss.xml".into()),
+                    ("ja".into(), "/ja".into())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn textarea_content_is_never_markup() {
+        let html = r#"<p>a</p><textarea><a href="/sample">Sample</a></textarea><p>b</p>"#;
+        for plain in [false, true] {
+            for doc in both(html, true, plain) {
+                assert_eq!(doc.markdown, "a\n\nb");
+                assert!(doc.links.is_empty());
+                assert_eq!(doc.anchor_count, 0);
+            }
+        }
+        assert_eq!(strip_html_fast(html, 64).0, "a\nb");
+        assert_eq!(scalar_strip_html(html, 64).0, "a\nb");
+    }
+
+    #[test]
+    fn portable_link_capture_never_opens_past_max_depth() {
+        let html = format!("{}<a href=/u>x</a><p>y</p>", "<span>".repeat(512));
+        let doc = scalar_parse_html(&html, true, 64, false).unwrap();
+        assert_eq!(doc.markdown, "x\n\ny");
+    }
+
+    #[test]
+    fn portable_pre_cap_unquoted_slash_and_pre_inside_anchor() {
+        let pre = scalar_parse_html("<pre>\n日本</pre>", true, 5, true).unwrap();
+        assert!(pre.markdown.len() <= 5);
+        assert!(!pre.markdown.contains('\u{FFFD}'));
+        assert!(pre.truncated);
+
+        let unquoted = scalar_parse_html("<a href=/docs/>docs</a>", true, 64, false).unwrap();
+        assert_eq!(unquoted.markdown, "[docs](/docs/)");
+
+        let pre_in_a =
+            scalar_parse_html(r#"<a href="/u">lead<pre>code</pre></a>"#, true, 64, false).unwrap();
+        assert_eq!(pre_in_a.markdown, "[lead code](/u)");
+    }
+
+    const PAGE: &str = concat!(
+        r#"<html lang="en"><head><title>T &amp; U</title><base href="/b/">"#,
+        r#"<meta property="og:title" content="Meta"><meta name="description" content="D">"#,
+        r#"<meta name="author" content="A"><meta name="date" content="2030-01-02">"#,
+        r#"<meta http-equiv="refresh" content="5; url='/next'">"#,
+        r#"<meta property="og:image" content="/i.png"><meta property="og:type" content="article">"#,
+        r#"<link rel="canonical" href="/c">"#,
+        r#"<script type="application/ld+json">{"a":1}</script></head><body>"#,
+        r#"<nav><a href="/nav">Menu</a></nav><header>Top</header>"#,
+        r#"<div id="root"></div><main><header><h1>Head</h1></header>"#,
+        r#"<p>Go <a href="/d" rel="ugc">docs</a> now<br>then</p>"#,
+        r#"<ul><li>one</li><li><p>two</p></li></ul><blockquote>q</blockquote>"#,
+        "<pre>  x\n  y</pre>",
+        r#"<div aria-hidden="true">secret <a href="/hidden">h</a></div>"#,
+        r#"</main><aside>Side</aside><footer>Bye</footer></body></html>"#,
+    );
+
+    #[test]
+    fn portable_parser_matches_native_on_common_pages() {
+        for plain in [false, true] {
+            let [public, portable] = both(PAGE, true, plain);
+            assert_eq!(public.markdown, portable.markdown, "plain={plain}");
+            for doc in [public, portable] {
+                assert_eq!(doc.title, "T & U");
+                assert_eq!(doc.description, "D");
+                assert_eq!(doc.canonical, "/c");
+                assert_eq!(doc.base_href, "/b/");
+                assert_eq!(doc.language, "en");
+                assert_eq!(doc.author, "A");
+                assert_eq!(doc.published, "2030-01-02");
+                assert_eq!(doc.meta_refresh, "/next");
+                assert_eq!(doc.image, "/i.png");
+                assert_eq!(doc.og_type, "article");
+                assert_eq!(doc.json_ld, [r#"{"a":1}"#]);
+                assert!(doc.has_json_ld && doc.has_main_tag && doc.has_spa_root);
+                let links: Vec<_> = doc.links.iter().map(|(n, u)| (*n, u.as_str())).collect();
+                assert_eq!(links, [(false, "/nav"), (true, "/d"), (false, "/hidden")]);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_text_has_no_markdown_syntax() {
+        let html = concat!(
+            "<h2>H</h2><p><b>bold</b> <em>em</em> <del>del</del> <code>`c` [x]</code></p>",
+            r#"<p><a href="/u">li[nk]</a> <a href="/e"></a><img src="/i.png" alt="alt"></p>"#,
+            "<hr><blockquote>q</blockquote><ol><li>one</li><li>two</li></ol>",
+            "<table><tr><th>a</th><th>b</th></tr><tr><td>1|2</td><td>3<br>4</td></tr></table>",
+            "<pre>p  q\nr</pre><dl><dt>k</dt><dd>v</dd></dl>",
+        );
+        let doc = parse_html_to_text(html, true, 4096).unwrap();
+        if native_active() {
+            assert_eq!(
+                doc.markdown,
+                "H\n\nbold em del `c` [x]\n\nli[nk]\n\nq\n\none\ntwo\n\na b\n1|2 3 4\n\np  q\nr\n\nk\nv"
+            );
+        }
+        for doc in both(html, true, true) {
+            for syntax in ["#", "**", "~~", "](", "![", "---", "> ", "- ", "| "] {
+                assert!(
+                    !doc.markdown.contains(syntax),
+                    "{syntax}: {:?}",
+                    doc.markdown
+                );
+            }
+            assert!(doc.markdown.contains("li[nk]"), "{:?}", doc.markdown);
+            assert!(doc.links.iter().any(|(_, u)| u == "/e"));
+        }
+    }
+
+    #[test]
+    fn portable_parser_enforces_limits() {
+        let attrs: String = (0..300).map(|i| format!(" a{i}=1")).collect();
+        let hostile = format!("<div{attrs}>x</div>");
+        for plain in [false, true] {
+            assert!(scalar_parse_html(&hostile, true, 64, plain).is_err());
+            assert!(parse_html_to_text(&hostile, true, 64).is_err());
+        }
+        let ja = "<h1>日本語</h1><p><a href=/u>テキスト</a></p><pre>コード</pre>";
+        for cap in 1..48 {
+            for plain in [false, true] {
+                let docs = [
+                    scalar_parse_html(ja, true, cap, plain).unwrap(),
+                    parse_html_to_text(ja, true, cap).unwrap(),
+                ];
+                for doc in docs {
+                    assert!(doc.markdown.len() <= cap, "cap={cap}");
+                    assert!(!doc.markdown.contains('\u{FFFD}'), "cap={cap}");
+                }
+            }
+        }
+        let text = scalar_parse_html(ja, true, 4, true).unwrap();
+        assert_eq!((text.markdown.as_str(), text.truncated), ("日", true));
+        let deep = format!("{}<nav><nav>n</nav>n</nav>ok", "<span>".repeat(600));
+        assert_eq!(
+            scalar_parse_html(&deep, true, 64, false).unwrap().markdown,
+            "ok"
+        );
+        let skipped = scalar_parse_html(
+            r##"<a href="#x">a</a><a href="mailto:a@b">b</a><a href="DATA:x">c</a>"##,
+            true,
+            64,
+            false,
+        )
+        .unwrap();
+        assert!(skipped.links.is_empty());
+        assert_eq!(skipped.markdown, "abc");
     }
 }

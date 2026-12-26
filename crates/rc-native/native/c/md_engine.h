@@ -78,6 +78,9 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
  * On any return value, calling rc_doc_free(out) is safe and idempotent. */
 int rc_doc_parse_html(const uint8_t *html, size_t len,
                       int only_main, size_t max_md_bytes, RcDoc *out);
+/* Same contract, but `markdown` holds plain text without Markdown syntax. */
+int rc_doc_parse_html_text(const uint8_t *html, size_t len,
+                           int only_main, size_t max_md_bytes, RcDoc *out);
 void rc_doc_free(RcDoc *doc);
 
 #endif

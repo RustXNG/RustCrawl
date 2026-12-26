@@ -41,23 +41,35 @@ pub fn router() -> Router<AppState> {
         .route("/v1/extract", post(extract))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct ScrapeOptions {
-    #[serde(default)]
     formats: Vec<FormatSpec>,
-    #[serde(default = "yes")]
     only_main_content: bool,
-    #[serde(default)]
     headers: HashMap<String, String>,
-    #[serde(default)]
     include_tags: Vec<String>,
-    #[serde(default)]
     exclude_tags: Vec<String>,
     timeout: Option<u64>,
     wait_for: Option<u64>,
-    #[serde(default)]
     actions: Vec<Value>,
+    #[serde(flatten)]
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl Default for ScrapeOptions {
+    fn default() -> Self {
+        Self {
+            formats: Vec::new(),
+            only_main_content: true,
+            headers: HashMap::new(),
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            timeout: None,
+            wait_for: None,
+            actions: Vec::new(),
+            unknown: Default::default(),
+        }
+    }
 }
 
 /// A `formats` entry: `"markdown"` or `{"type": "markdown", ...}`.
@@ -83,10 +95,24 @@ impl ScrapeOptions {
     fn format_names(&self) -> Vec<String> {
         self.formats.iter().map(|f| f.name().to_string()).collect()
     }
-}
 
-fn yes() -> bool {
-    true
+    fn fetch_request(&self, url: String, mode: ExtractMode, max_bytes: Option<usize>) -> FetchReq {
+        FetchReq {
+            url,
+            mode,
+            only_main: self.only_main_content,
+            chunks: false,
+            max_bytes,
+            timeout_ms: self.timeout,
+            ignore_robots: None,
+            headers: self.headers.clone(),
+            include_tags: self.include_tags.clone(),
+            exclude_tags: self.exclude_tags.clone(),
+            if_none_match: None,
+            if_modified_since: None,
+            watch_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +209,28 @@ fn unsupported_warnings(opts: &ScrapeOptions) -> Vec<String> {
     if !opts.actions.is_empty() || opts.wait_for.unwrap_or(0) > 0 {
         w.push("browser actions and waitFor are ignored by the static zero-DOM engine".into());
     }
+    if let Some(name) = opts.unknown.keys().next() {
+        w.push(format!(
+            "ignored {} unsupported scrape option(s), including {name:.32?}",
+            opts.unknown.len()
+        ));
+    }
     w
+}
+
+fn multi_warnings(opts: &ScrapeOptions) -> Vec<String> {
+    let mut warnings = unsupported_warnings(opts);
+    if opts.formats.iter().any(|f| f.name() == "changeTracking") {
+        warnings.push("changeTracking is only supported on /v1/scrape and was ignored".into());
+    }
+    warnings
+}
+
+fn with_warnings(mut body: Value, warnings: &[String]) -> Response {
+    if !warnings.is_empty() {
+        body["warning"] = json!(warnings.join("; "));
+    }
+    Json(body).into_response()
 }
 
 async fn scrape(
@@ -197,23 +244,25 @@ async fn scrape(
     state.counters.fetch_total.fetch_add(1, Ordering::Relaxed);
     let warnings = unsupported_warnings(&req.opts);
     let formats = req.opts.format_names();
-    let mut fr = FetchReq {
-        url: req.url,
-        mode: mode_for_formats(&formats),
-        only_main: req.opts.only_main_content,
-        chunks: false,
-        max_bytes: None,
-        timeout_ms: req.opts.timeout,
-        ignore_robots: None,
-        headers: req.opts.headers,
-        include_tags: req.opts.include_tags,
-        exclude_tags: req.opts.exclude_tags,
-        if_none_match: None,
-        if_modified_since: None,
-    };
+    let mut fr = req
+        .opts
+        .fetch_request(req.url, mode_for_formats(&formats), None);
     let track = formats.iter().any(|f| f == "changeTracking");
+    let watch_scope = if track {
+        rc_engine::watch_scope(
+            fr.mode,
+            &fr.headers,
+            &fr.include_tags,
+            &fr.exclude_tags,
+            None,
+        )
+    } else {
+        String::new()
+    };
     if track {
-        let (etag, lm) = state.watches.validators(&fr.url, fr.only_main);
+        let (etag, lm) = state
+            .watches
+            .validators_scoped(&fr.url, fr.only_main, &watch_scope);
         fr.if_none_match = etag;
         fr.if_modified_since = lm;
     }
@@ -231,9 +280,10 @@ async fn scrape(
         Ok((doc, _, false)) => {
             let mut data = doc_to_firecrawl(&doc, &formats, &warnings);
             if track {
-                let diff = state.watches.record_with_validators(
+                let diff = state.watches.record_scoped(
                     &doc.url,
                     req.opts.only_main_content,
+                    &watch_scope,
                     &doc.xxh64,
                     &doc.sha256,
                     &doc.content,
@@ -305,11 +355,16 @@ async fn batch_scrape(
     let run_id = id.clone();
     let st = state.clone();
     let formats = req.opts.format_names();
-    let warnings = unsupported_warnings(&req.opts);
+    let warnings = multi_warnings(&req.opts);
+    let response = with_warnings(
+        json!({
+            "success": true,
+            "id": id,
+            "url": format!("/v1/batch/scrape/{id}"),
+        }),
+        &warnings,
+    );
     let mode = mode_for_formats(&formats);
-    let only_main = req.opts.only_main_content;
-    let timeout_ms = req.opts.timeout;
-    let custom_headers = req.opts.headers;
     let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
@@ -318,7 +373,7 @@ async fn batch_scrape(
             let s = st.clone();
             let sem_c = sem.clone();
             let c = cancel.clone();
-            let hdrs = custom_headers.clone();
+            let opts = &req.opts;
             futs.push(async move {
                 if c.load(Ordering::Relaxed) {
                     return None;
@@ -329,20 +384,7 @@ async fn batch_scrape(
                 if c.load(Ordering::Relaxed) {
                     return None;
                 }
-                let fr = FetchReq {
-                    url: url.clone(),
-                    mode,
-                    only_main,
-                    chunks: false,
-                    max_bytes: None,
-                    timeout_ms,
-                    ignore_robots: None,
-                    headers: hdrs,
-                    include_tags: Vec::new(),
-                    exclude_tags: Vec::new(),
-                    if_none_match: None,
-                    if_modified_since: None,
-                };
+                let fr = opts.fetch_request(url.clone(), mode, None);
                 Some((url, fetch_doc(&s, &fr).await))
             });
         }
@@ -360,16 +402,18 @@ async fn batch_scrape(
             }
         }
         let cancelled = cancel.load(Ordering::Relaxed);
-        let final_state = if cancelled {
-            RunState::Cancelled
-        } else {
-            RunState::Done
-        };
-        guard.finish(final_state, total);
+        let final_state = guard.finish(
+            if cancelled {
+                RunState::Cancelled
+            } else {
+                RunState::Done
+            },
+            total,
+        );
         if let Some(wh) = req.webhook
             && let Some(snap) = st.runs.get_page(&run_id, 0, 50)
         {
-            let ev = if cancelled {
+            let ev = if final_state == RunState::Cancelled {
                 "batch_scrape.failed"
             } else {
                 "batch_scrape.completed"
@@ -377,12 +421,7 @@ async fn batch_scrape(
             fire_webhook(st.client.http(), &wh, ev, &json!(snap)).await;
         }
     });
-    Json(json!({
-        "success": true,
-        "id": id,
-        "url": format!("/v1/batch/scrape/{id}"),
-    }))
-    .into_response()
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,10 +441,14 @@ struct CrawlReq {
     #[serde(default)]
     allow_external_links: bool,
     #[serde(default)]
+    follow_seed_redirect: bool,
+    #[serde(default)]
     ignore_sitemap: bool,
     #[serde(default)]
     scrape_options: ScrapeOptions,
     webhook: Option<WebhookTarget>,
+    #[serde(flatten)]
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 fn default_limit() -> usize {
@@ -424,20 +467,35 @@ async fn crawl(
         return r;
     }
     let formats = req.scrape_options.format_names();
-    let warnings = unsupported_warnings(&req.scrape_options);
+    let mut warnings = multi_warnings(&req.scrape_options);
+    if let Some(name) = req.unknown.keys().next() {
+        warnings.push(format!(
+            "ignored {} unsupported crawl option(s), including {name:.32?}",
+            req.unknown.len()
+        ));
+    }
+    let scrape = req.scrape_options;
+    if !scrape.include_tags.is_empty()
+        || !scrape.exclude_tags.is_empty()
+        || !scrape.headers.is_empty()
+        || scrape.timeout.is_some()
+    {
+        warnings.push("crawl ignores includeTags, excludeTags, headers and timeout".into());
+    }
     let opts = CrawlOpts {
         pages: req.limit,
         depth: req.max_depth,
         mode: mode_for_formats(&formats),
-        only_main: req.scrape_options.only_main_content,
+        only_main: scrape.only_main_content,
         include: req.include_paths,
         exclude: req.exclude_paths,
         allow_subdomains: req.allow_subdomains,
         allow_external: req.allow_external_links,
+        follow_seed_redirect: req.follow_seed_redirect,
         use_sitemaps: !req.ignore_sitemap,
         ..Default::default()
     };
-    if let Err(e) = validate_crawl(&req.url, &opts) {
+    if let Err(e) = validate_crawl(&state.client, &req.url, &opts) {
         let (st, code, msg) = map_err(&e);
         return (
             st,
@@ -455,6 +513,14 @@ async fn crawl(
     state.counters.crawl_total.fetch_add(1, Ordering::Relaxed);
     let run_id = id.clone();
     let st = state.clone();
+    let response = with_warnings(
+        json!({
+            "success": true,
+            "id": id,
+            "url": format!("/v1/crawl/{id}"),
+        }),
+        &warnings,
+    );
     let seed = req.url;
     let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
@@ -489,14 +555,17 @@ async fn crawl(
         match result {
             Ok(summary) => {
                 let cancelled = cancel.load(Ordering::Relaxed);
-                let final_state = if cancelled {
-                    RunState::Cancelled
-                } else {
-                    RunState::Done
-                };
-                guard.finish(final_state, summary.fetched);
+                let final_state = guard.finish_crawl(
+                    if cancelled {
+                        RunState::Cancelled
+                    } else {
+                        RunState::Done
+                    },
+                    summary.fetched,
+                    summary.truncated,
+                );
                 if let Some(wh) = req.webhook {
-                    let ev = if cancelled {
+                    let ev = if final_state == RunState::Cancelled {
                         "crawl.failed"
                     } else {
                         "crawl.completed"
@@ -512,12 +581,7 @@ async fn crawl(
             }
         }
     });
-    Json(json!({
-        "success": true,
-        "id": id,
-        "url": format!("/v1/crawl/{id}"),
-    }))
-    .into_response()
+    response
 }
 
 fn format_job_status(
@@ -594,14 +658,30 @@ async fn job_cancel(
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
-    if state.runs.cancel(&id) {
-        Json(json!({ "status": "cancelled" })).into_response()
-    } else {
-        (
+    match state.runs.cancel_state(&id) {
+        Some(RunState::Cancelled) => Json(json!({ "status": "cancelled" })).into_response(),
+        Some(other) => {
+            let status = match other {
+                RunState::Running => "scraping",
+                RunState::Done => "completed",
+                RunState::Failed => "failed",
+                RunState::Cancelled => "cancelled",
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "success": false,
+                    "status": status,
+                    "error": "job already finished",
+                })),
+            )
+                .into_response()
+        }
+        None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "success": false, "error": "job not found" })),
         )
-            .into_response()
+            .into_response(),
     }
 }
 
@@ -634,6 +714,7 @@ async fn map_site(
         filter: req.search,
         include_subdomains: req.include_subdomains,
         skip_sitemaps: req.ignore_sitemap,
+        skip_seed_links: false,
         respect_robots: None,
     };
     match discover_site(&state.client, &req.url, &opts).await {
@@ -660,6 +741,13 @@ struct FcSearchReq {
     limit: usize,
     lang: Option<String>,
     tbs: Option<String>,
+    #[serde(alias = "search_mode", alias = "mode")]
+    search_mode: Option<String>,
+    strategy: Option<String>,
+    #[serde(default)]
+    explain: bool,
+    #[serde(default, alias = "include_evidence")]
+    include_evidence: bool,
     scrape_options: Option<ScrapeOptions>,
 }
 
@@ -695,9 +783,14 @@ async fn search(
         limit: req.limit,
         lang: req.lang,
         time_range,
+        search_mode: req.search_mode,
+        strategy: req.strategy,
+        explain: req.explain,
+        include_evidence: req.include_evidence,
+        fetch_content: req.scrape_options.is_some(),
         ..Default::default()
     };
-    let res = match query_rustxng_rich(&state.search_client, base, &q).await {
+    let mut res = match query_rustxng_rich(&state.search_client, base, &q).await {
         Ok(r) => r,
         Err(e) => {
             let (st, code, msg) = map_err(&e);
@@ -708,8 +801,7 @@ async fn search(
                 .into_response();
         }
     };
-    let mut data: Vec<Value> = res
-        .hits
+    let mut data: Vec<Value> = std::mem::take(&mut res.hits)
         .into_iter()
         .map(|h| {
             let mut o = json!({
@@ -720,63 +812,57 @@ async fn search(
             if let Some(s) = h.score {
                 o["score"] = json!(s);
             }
+            if let Some(score) = h.relevance_score {
+                o["relevance_score"] = json!(score);
+            }
             if let Some(p) = h.published_date {
                 o["publishedDate"] = json!(p);
             }
             o
         })
         .collect();
+    let mut warnings = Vec::new();
     if let Some(opts) = req.scrape_options {
         let formats = opts.format_names();
         let mode = mode_for_formats(&formats);
-        let warnings = unsupported_warnings(&opts);
+        warnings = multi_warnings(&opts);
         let sem = Arc::new(tokio::sync::Semaphore::new(6));
         let mut futs = FuturesUnordered::new();
         for (idx, item) in data.iter().enumerate() {
-            let Some(url) = item.get("url").and_then(Value::as_str).map(str::to_string) else {
+            let Some(url) = item.get("url").and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
             let s = state.clone();
             let sem_c = sem.clone();
-            let fmts = formats.clone();
-            let only_main = opts.only_main_content;
-            let timeout_ms = opts.timeout;
+            let fr = opts.fetch_request(url, mode, Some(256 * 1024));
             futs.push(async move {
-                let Ok(_p) = sem_c.acquire_owned().await else {
-                    return (idx, None);
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return (idx, Err(rc_engine::Error::Network("cancelled".into())));
                 };
-                let fr = FetchReq {
-                    url,
-                    mode,
-                    only_main,
-                    chunks: false,
-                    max_bytes: Some(256 * 1024),
-                    timeout_ms,
-                    ignore_robots: None,
-                    headers: HashMap::new(),
-                    include_tags: Vec::new(),
-                    exclude_tags: Vec::new(),
-                    if_none_match: None,
-                    if_modified_since: None,
-                };
-                (
-                    idx,
-                    fetch_doc(&s, &fr).await.ok().map(|(d, _, _)| (d, fmts)),
-                )
+                (idx, fetch_doc(&s, &fr).await.map(|(doc, _, _)| doc))
             });
         }
         while let Some((idx, fetched)) = futs.next().await {
-            if let Some((doc, fmts)) = fetched {
-                let fc = doc_to_firecrawl(&doc, &fmts, &warnings);
-                if let (Some(dst), Some(src)) = (data[idx].as_object_mut(), fc.as_object()) {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
+            match fetched {
+                Ok(doc) => {
+                    let fc = doc_to_firecrawl(&doc, &formats, &warnings);
+                    if let (Some(dst), Value::Object(src)) = (data[idx].as_object_mut(), fc) {
+                        dst.extend(src);
                     }
+                }
+                Err(e) => {
+                    let (_, code, msg) = map_err(&e);
+                    data[idx]["code"] = json!(code);
+                    data[idx]["error"] = json!(msg);
                 }
             }
         }
     }
-    Json(json!({ "success": true, "data": data })).into_response()
+    let mut body = json!(res);
+    body.as_object_mut().unwrap().remove("hits");
+    body["success"] = json!(true);
+    body["data"] = Value::Array(data);
+    with_warnings(body, &warnings)
 }
 
 #[derive(Debug, Deserialize)]
@@ -816,67 +902,78 @@ async fn extract(
             .into_response();
     }
     let mut extracted = Vec::new();
-    for url in &req.urls {
-        let fr = FetchReq {
-            url: url.clone(),
-            mode: ExtractMode::Markdown,
-            only_main: true,
-            chunks: false,
-            max_bytes: None,
-            timeout_ms: None,
-            ignore_robots: None,
-            headers: HashMap::new(),
-            include_tags: Vec::new(),
-            exclude_tags: Vec::new(),
-            if_none_match: None,
-            if_modified_since: None,
+    let mut errors = Vec::new();
+    let opts = ScrapeOptions::default();
+    for url in req.urls {
+        let fr = opts.fetch_request(url, ExtractMode::Markdown, None);
+        let doc = match fetch_doc(&state, &fr).await {
+            Ok((doc, _, _)) => doc,
+            Err(e) => {
+                let (_, code, error) = map_err(&e);
+                errors.push(json!({ "url": fr.url, "code": code, "error": error }));
+                continue;
+            }
         };
-        if let Ok((doc, _, _)) = fetch_doc(&state, &fr).await {
-            if let Some(llm_cfg) = state.llm.as_deref()
-                && (req.prompt.is_some() || req.schema.is_some())
+        if let Some(llm_cfg) = state.llm.as_deref()
+            && (req.prompt.is_some() || req.schema.is_some())
+        {
+            match rc_engine::extract_with_llm(
+                &state.search_client,
+                llm_cfg,
+                &doc.content,
+                req.prompt.as_deref(),
+                req.schema.as_ref(),
+            )
+            .await
             {
-                match rc_engine::extract_with_llm(
-                    &state.search_client,
-                    llm_cfg,
-                    &doc.content,
-                    req.prompt.as_deref(),
-                    req.schema.as_ref(),
-                )
-                .await
-                {
-                    Ok(val) => {
-                        extracted.push(json!({ "url": doc.url, "data": val, "meta": doc.meta }));
-                        continue;
-                    }
-                    Err(e) => {
-                        extracted.push(json!({ "url": doc.url, "error": e.to_string(), "jsonLd": doc.json_ld, "meta": doc.meta }));
-                        continue;
-                    }
+                Ok(val) => {
+                    extracted.push(json!({ "url": doc.url, "data": val, "meta": doc.meta }));
+                    continue;
+                }
+                Err(e) => {
+                    let (_, code, error) = map_err(&e);
+                    errors.push(json!({ "url": fr.url, "code": code, "error": error, "jsonLd": doc.json_ld, "meta": doc.meta }));
+                    continue;
                 }
             }
-            let mut obj = json!({
-                "url": doc.url,
-                "meta": doc.meta,
-                "jsonLd": doc.json_ld,
-            });
-            if let Some(props) = req
-                .schema
-                .as_ref()
-                .and_then(|s| s.get("properties"))
-                .and_then(Value::as_object)
-            {
-                let mut matched = serde_json::Map::new();
-                for key in props.keys() {
-                    if let Some(v) = doc.json_ld.iter().find_map(|ld| ld.get(key)).cloned() {
-                        matched.insert(key.clone(), v);
-                    }
-                }
-                obj["matched"] = Value::Object(matched);
-            }
-            extracted.push(obj);
         }
+        let mut obj = json!({
+            "url": doc.url,
+            "meta": doc.meta,
+            "jsonLd": doc.json_ld,
+        });
+        if let Some(props) = req
+            .schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+        {
+            let mut matched = serde_json::Map::new();
+            for key in props.keys() {
+                if let Some(v) = doc.json_ld.iter().find_map(|ld| ld.get(key)).cloned() {
+                    matched.insert(key.clone(), v);
+                }
+            }
+            obj["matched"] = Value::Object(matched);
+        }
+        extracted.push(obj);
     }
-    Json(json!({ "success": true, "data": extracted })).into_response()
+    if extracted.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "success": false, "error": "extraction failed for all URLs",
+                "data": [], "errors": errors,
+            })),
+        )
+            .into_response();
+    }
+    let mut body = json!({ "success": true, "data": extracted });
+    if !errors.is_empty() {
+        body["partial"] = json!(true);
+        body["errors"] = Value::Array(errors);
+    }
+    Json(body).into_response()
 }
 
 #[cfg(test)]
@@ -909,5 +1006,18 @@ mod tests {
         let data = doc_to_firecrawl(&Document::default(), &names, &warnings);
         assert!(data.get("markdown").is_some() && data.get("links").is_some());
         assert!(data["warning"].as_str().unwrap().contains("json"));
+    }
+
+    #[test]
+    fn crawl_req_accepts_unknown_firecrawl_sdk_fields_with_warning() {
+        let req: CrawlReq = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "origin": "api-sdk",
+            "maxDiscoveryDepth": 3,
+        }))
+        .unwrap();
+        assert!(req.scrape_options.only_main_content);
+        assert!(req.unknown.contains_key("origin"));
+        assert!(req.unknown.contains_key("maxDiscoveryDepth"));
     }
 }

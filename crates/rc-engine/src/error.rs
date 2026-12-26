@@ -16,6 +16,23 @@ pub enum ErrorCode {
     UnsupportedMedia,
 }
 
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::BlockedAddress => "blocked_address",
+            Self::RobotsDenied => "robots_denied",
+            Self::Timeout => "timeout",
+            Self::UpstreamStatus => "upstream_status",
+            Self::RedirectLimit => "redirect_limit",
+            Self::BodyLimit => "body_limit",
+            Self::ParseLimit => "parse_limit",
+            Self::Network => "network",
+            Self::UnsupportedMedia => "unsupported_media",
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{0}")]

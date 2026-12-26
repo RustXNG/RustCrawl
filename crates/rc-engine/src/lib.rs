@@ -15,10 +15,10 @@ pub mod sitemap;
 pub mod url_norm;
 pub mod watch;
 
-pub use crawl::{CrawlOpts, CrawlSummary, PageResult, run_crawl};
+pub use crawl::{CrawlOpts, CrawlSummary, PageResult, run_crawl, validate_crawl_opts};
 pub use doc::{
     Chunk, ChunkKind, Document, ExtractMode, Meta, ParseOpts, chunk_markdown, parse_html_document,
-    render_text_document,
+    render_text_document, render_text_document_with_chunks,
 };
 pub use error::{Error, ErrorCode, Result};
 pub use filter::filter_html_tags;
@@ -33,4 +33,4 @@ pub use robots::Robots;
 pub use runs::{RunEvent, RunKind, RunSnapshot, RunState, RunStore, WebhookTarget};
 pub use search::{SearchHit, SearchQuery, query_rustxng};
 pub use sitemap::{DiscoverOpts, DiscoverReport, DiscoveredUrl, discover_site};
-pub use watch::{DiffEntry, DiffStatus, WatchStore};
+pub use watch::{DiffEntry, DiffStatus, WatchStore, watch_scope};

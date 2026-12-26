@@ -137,7 +137,7 @@ curl -sN http://127.0.0.1:8080/search \
 | `fetch_page` | 메타데이터, 링크, JSON-LD 포함 Markdown / 텍스트 / HTML 추출 |
 | `discover_site` | 사이트맵 및 시드 링크 URL 열거 |
 | `crawl_site` | `robots.txt`, `Crawl-delay`, SimHash64 중복 제거 준수 크롤링 |
-| `watch_page` | `(url, only_main)` 기준 LCS 줄 단위 diff |
+| `watch_page` | URL·추출 설정·사용자 지정 헤더 기준 LCS 줄 단위 diff |
 | `search_and_read` | RustXNG 메타 검색과 병렬 Markdown 추출 |
 
 ## 설치

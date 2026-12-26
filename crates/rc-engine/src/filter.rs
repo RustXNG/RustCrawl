@@ -224,28 +224,35 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         let end = if gt < len { gt + 1 } else { len };
         let tag_slice = &html[i..end];
 
-        if is_close {
-            let was_emitting = emitting(inc_depth, exc_depth, head_depth);
-            let mut matched = false;
-            if let Some(pos) = stack.iter().rposition(|f| f.tag.eq_ignore_ascii_case(tag)) {
-                matched = true;
-                while stack.len() > pos {
-                    let f = stack.pop().unwrap();
-                    if f.inc {
-                        inc_depth = inc_depth.saturating_sub(1);
-                    }
-                    if f.exc {
-                        exc_depth = exc_depth.saturating_sub(1);
-                    }
-                    if f.head {
-                        head_depth = head_depth.saturating_sub(1);
-                    }
+        let close_at = if is_close {
+            stack.iter().rposition(|f| f.tag.eq_ignore_ascii_case(tag))
+        } else if tag.eq_ignore_ascii_case("li") {
+            // A new item ends its sibling, never an item in an enclosing list.
+            stack
+                .iter()
+                .rposition(|f| {
+                    ["li", "ul", "ol", "menu"]
+                        .iter()
+                        .any(|name| f.tag.eq_ignore_ascii_case(name))
+                })
+                .filter(|&pos| stack[pos].tag.eq_ignore_ascii_case("li"))
+        } else {
+            None
+        };
+        if let Some(pos) = close_at {
+            while stack.len() > pos {
+                if is_close && stack.len() == pos + 1 && emitting(inc_depth, exc_depth, head_depth)
+                {
+                    out.push_str(tag_slice);
                 }
-                states.truncate(pos * width);
+                let f = stack.pop().unwrap();
+                inc_depth -= usize::from(f.inc);
+                exc_depth -= usize::from(f.exc);
+                head_depth -= usize::from(f.head);
             }
-            if matched && was_emitting {
-                out.push_str(tag_slice);
-            }
+            states.truncate(pos * width);
+        }
+        if is_close {
             i = end;
             continue;
         }
@@ -275,7 +282,9 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
 
         if is_void {
             states.truncate(base);
-            if !hit_exc && (emitting(inc_depth, exc_depth, head_depth) || hit_inc) {
+            if !hit_exc
+                && (emitting(inc_depth, exc_depth, head_depth) || (hit_inc && exc_depth == 0))
+            {
                 out.push_str(tag_slice);
             }
             i = end;
@@ -308,7 +317,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         i = end;
 
         // Skip raw-text elements safely until their closing tag.
-        if let Some(pat) = ["</script", "</style", "</noscript"]
+        if let Some(pat) = ["</script", "</style", "</noscript", "</textarea", "</title"]
             .into_iter()
             .find(|p| tag.eq_ignore_ascii_case(&p[2..]))
         {
@@ -319,6 +328,9 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
                 if bytes
                     .get(p..p + pat.len())
                     .is_some_and(|s| s.eq_ignore_ascii_case(pat.as_bytes()))
+                    && bytes
+                        .get(p + pat.len())
+                        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
                 {
                     found_end = p;
                     break;
@@ -421,6 +433,26 @@ fn is_void_tag(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_items_restore_parent_selector_state() {
+        let html = "<ul><li class=ad>Ad<ol><li>Nested</ol><b>More<LI>Keep<li class=ad>Last</ul>";
+        assert_eq!(
+            filter_html_tags(html, &[], &["ul > li.ad".into()]),
+            "<ul><LI>Keep</ul>"
+        );
+        assert_eq!(
+            filter_html_tags("<ol><li class=yes>One<li>Two</ol>", &["li.yes".into()], &[]),
+            "<li class=yes>One"
+        );
+    }
+
+    #[test]
+    fn textarea_cannot_introduce_selector_matches() {
+        let html = "<textarea></textareaX><li class=ad>Sample</textarea><li>Keep";
+        assert_eq!(filter_html_tags(html, &[], &[".ad".into()]), html);
+        assert_eq!(filter_html_tags(html, &["li".into()], &[]), "<li>Keep");
+    }
 
     #[test]
     fn filters_include_and_exclude_while_keeping_head() {

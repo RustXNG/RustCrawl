@@ -42,6 +42,7 @@ pub struct DiscoverOpts {
     pub filter: Option<String>,
     pub include_subdomains: bool,
     pub skip_sitemaps: bool,
+    pub skip_seed_links: bool,
     pub respect_robots: Option<bool>,
 }
 
@@ -212,7 +213,7 @@ pub async fn discover_site(
         }
     }
 
-    if urls.is_empty() && Instant::now() < deadline {
+    if urls.is_empty() && !opts.skip_seed_links && Instant::now() < deadline {
         let resp = client
             .get(
                 &norm_seed,
@@ -223,13 +224,18 @@ pub async fn discover_site(
             .await?;
         if let Payload::Html { body, .. } = resp.payload {
             let final_base = Url::parse(&resp.url).unwrap_or(seed_url.clone());
-            if let Ok(parsed) = rc_native::parse_html_to_doc(&body, false, 64 * 1024) {
+            if let Ok(parsed) = rc_native::parse_html_to_doc(&body, false, 64 * 1024)
+                && !parsed.nofollow
+            {
                 let base = if !parsed.base_href.is_empty() {
                     final_base.join(&parsed.base_href).unwrap_or(final_base)
                 } else {
                     final_base
                 };
-                for (_, href) in parsed.links {
+                for (nofollow, href) in parsed.links {
+                    if nofollow {
+                        continue;
+                    }
                     if urls.len() >= limit {
                         truncated = true;
                         break;
