@@ -28,7 +28,7 @@ pub use net::{
     validate_public_url_with_cidrs,
 };
 pub use pdf::{extract_pdf_document, is_pdf};
-pub use render::render_spa_html;
+pub use render::{render_spa_html, render_spa_html_with_config};
 pub use robots::Robots;
 pub use runs::{RunEvent, RunKind, RunSnapshot, RunState, RunStore, WebhookTarget};
 pub use search::{SearchHit, SearchQuery, query_rustxng};

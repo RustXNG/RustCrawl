@@ -246,11 +246,6 @@ impl RunStore {
         Some((id, cancel))
     }
 
-    pub fn create(&self, kind: RunKind, total: usize) -> (String, Arc<AtomicBool>) {
-        self.try_create(kind, total)
-            .expect("run store capacity exhausted")
-    }
-
     pub fn subscribe(&self, id: &str) -> Option<(broadcast::Receiver<RunEvent>, Option<RunState>)> {
         let s = self.inner.read().expect("run store poisoned");
         let e = s.map.get(id)?;

@@ -84,6 +84,7 @@ pub struct AppState {
     pub renderer_cmd: Option<Arc<str>>,
     pub llm: Option<Arc<LlmConfig>>,
     pub bind_host: Option<Arc<str>>,
+    pub trust_proxy_headers: bool,
 }
 
 impl AppState {
@@ -110,6 +111,7 @@ impl AppState {
             renderer_cmd: None,
             llm: None,
             bind_host: None,
+            trust_proxy_headers: false,
         }
     }
 
@@ -140,6 +142,11 @@ impl AppState {
 
     pub fn with_renderer_cmd(mut self, cmd: Option<String>) -> Self {
         self.renderer_cmd = cmd.filter(|s| !s.trim().is_empty()).map(Arc::from);
+        self
+    }
+
+    pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_proxy_headers = trust;
         self
     }
 }

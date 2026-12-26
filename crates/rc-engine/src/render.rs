@@ -9,27 +9,47 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::error::{Error, Result};
-use crate::net::validate_public_url;
+use crate::net::{FetchConfig, validate_public_url_with_cidrs};
 
 const MAX_RENDERED_HTML: usize = 8 * 1024 * 1024;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Runs the operator-configured renderer executable against a validated public URL.
 pub async fn render_spa_html(renderer_cmd: &str, url: &str) -> Result<String> {
-    let checked = validate_public_url(url)?;
+    render_spa_html_with_config(renderer_cmd, url, &FetchConfig::default()).await
+}
+
+/// Runs the operator-configured renderer executable using the active fetch policy.
+pub async fn render_spa_html_with_config(
+    renderer_cmd: &str,
+    url: &str,
+    cfg: &FetchConfig,
+) -> Result<String> {
+    let checked = validate_public_url_with_cidrs(url, &cfg.allowed_cidrs)?;
     let mut parts = renderer_cmd.split_whitespace();
     let Some(program) = parts.next() else {
         return Err(Error::InvalidInput("empty renderer command".into()));
     };
     let extra_args: Vec<&str> = parts.collect();
 
-    let mut child = Command::new(program)
-        .args(extra_args)
+    let mut cmd = Command::new(program);
+    cmd.args(extra_args)
         .arg(checked.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(proxy) = cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("HTTP_PROXY", proxy)
+            .env("HTTPS_PROXY", proxy)
+            .env("ALL_PROXY", proxy);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| Error::Network(format!("renderer spawn failed: {e}")))?;
 

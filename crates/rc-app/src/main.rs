@@ -38,6 +38,7 @@ ENV:\n\
   RUSTCRAWL_PROXY                Optional egress proxy URL (http/https/socks5/socks5h)\n\
   RUSTCRAWL_ALLOW_PRIVATE_PROXY  Set to 1/true to delegate destination IP checks to the configured proxy\n\
   RUSTCRAWL_ALLOWED_CIDRS        Optional comma-separated trusted CIDRs (e.g. 198.18.0.0/15)\n\
+  RUSTCRAWL_TRUST_PROXY_HEADERS  Set to 1/true to trust X-Forwarded-For for unauthenticated rate-limit buckets\n\
   RUSTCRAWL_TOKEN                Optional Bearer token for HTTP endpoints\n\
   RUSTCRAWL_KEYS          Optional comma-separated Bearer API keys\n\
   RUSTCRAWL_RATE_LIMIT    Optional requests/minute per API key or IP\n\
@@ -199,13 +200,16 @@ async fn cmd_serve(args: &[String]) {
             "binding to non-loopback address {bind} without RUSTCRAWL_TOKEN/RUSTCRAWL_KEYS; set a token for remote access"
         );
     }
+    let trust_proxy_headers = args.iter().any(|a| a == "--trust-proxy-headers")
+        || env_truthy("RUSTCRAWL_TRUST_PROXY_HEADERS");
     let state = AppState::new(client, WatchStore::new(watch_file), None, rustxng_url)
         .with_auth(auth)
         .with_limiter(limiter)
         .with_runs_file(runs_file)
         .with_llm(llm)
         .with_renderer_cmd(renderer_cmd)
-        .with_bind_host(bind_host);
+        .with_bind_host(bind_host)
+        .with_trust_proxy_headers(trust_proxy_headers);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .expect("bind failed");

@@ -831,4 +831,97 @@ mod tests {
         });
         assert!(client.is_ok());
     }
+
+    #[tokio::test]
+    async fn allow_private_proxy_routes_through_local_http_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET http://example.invalid/hello HTTP/1.1"));
+            let body = "<html><body><h1>Proxied OK</h1></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = FetchClient::new(FetchConfig {
+            proxy: Some(format!("http://{proxy_addr}")),
+            allow_private_proxy: true,
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let resp = client
+            .get(
+                "http://example.invalid/hello",
+                &FetchHeaders::default(),
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        match resp.payload {
+            Payload::Html { body, .. } => assert!(body.contains("Proxied OK")),
+            other => panic!("expected html payload, got {other:?}"),
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn allow_cidr_permits_explicitly_trusted_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = "<html><body><p>CIDR OK</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let url = format!("http://{addr}/page");
+        let strict = FetchClient::new(FetchConfig {
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            strict
+                .get(&url, &FetchHeaders::default(), Some(false), None)
+                .await
+                .is_err()
+        );
+
+        let allowed = FetchClient::new(FetchConfig {
+            allowed_cidrs: vec!["127.0.0.0/8".parse().unwrap()],
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let resp = allowed
+            .get(&url, &FetchHeaders::default(), Some(false), None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        match resp.payload {
+            Payload::Html { body, .. } => assert!(body.contains("CIDR OK")),
+            other => panic!("expected html payload, got {other:?}"),
+        }
+        server.await.unwrap();
+    }
 }

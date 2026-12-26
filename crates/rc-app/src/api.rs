@@ -90,12 +90,16 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
                 "Host header rejected (set RUSTCRAWL_TOKEN or RUSTCRAWL_KEYS for remote access)",
             ));
         }
-        headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| format!("ip:{}", s.trim()))
-            .unwrap_or_else(|| "ip:local".into())
+        if state.trust_proxy_headers {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| format!("ip:{}", s.trim()))
+                .unwrap_or_else(|| "ip:local".into())
+        } else {
+            "ip:local".into()
+        }
     } else {
         let got = headers
             .get(header::AUTHORIZATION)
@@ -299,7 +303,9 @@ pub(crate) async fn fetch_doc(
             .map_err(|_| Error::ParseLimit("parser task panicked".into()))??;
             if doc.spa_hint
                 && let Some(cmd) = state.renderer_cmd.as_deref()
-                && let Ok(rendered_html) = rc_engine::render_spa_html(cmd, &resp.url).await
+                && let Ok(rendered_html) =
+                    rc_engine::render_spa_html_with_config(cmd, &resp.url, state.client.config())
+                        .await
             {
                 let url2 = resp.url.clone();
                 if let Ok(Ok(rendered_doc)) = tokio::task::spawn_blocking(move || {
