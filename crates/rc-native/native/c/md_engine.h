@@ -32,6 +32,10 @@ typedef struct RcDoc {
     RcBuf json_ld;     /* 0x1E-separated raw JSON-LD payloads */
     RcBuf feeds;       /* newline-separated feed URLs */
     RcBuf alternates;  /* lines: "<hreflang>\t<href>\n" */
+    RcBuf site_name;
+    RcBuf og_type;
+    RcBuf og_url;
+    RcBuf section;
     uint64_t tag_count;
     uint64_t anchor_count;
     uint64_t script_count;
@@ -50,7 +54,7 @@ typedef struct RcDoc {
 /* The Rust bindings mirror this layout; update both together. */
 _Static_assert(sizeof(RcBuf) == 40, "RcBuf size differs from the Rust binding");
 _Static_assert(_Alignof(RcBuf) == 8, "RcBuf alignment differs from the Rust binding");
-_Static_assert(sizeof(RcDoc) == 704, "RcDoc size differs from the Rust binding");
+_Static_assert(sizeof(RcDoc) == 864, "RcDoc size differs from the Rust binding");
 _Static_assert(_Alignof(RcDoc) == 8, "RcDoc alignment differs from the Rust binding");
 
 /* Scan kernels: scan_avx2.S on x86_64, scan_portable.c on aarch64 */

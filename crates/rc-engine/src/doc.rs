@@ -41,6 +41,14 @@ pub struct Meta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub og_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub og_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub robots: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
@@ -492,6 +500,11 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
             .and_then(|b| resolve_href_fast(b, &c))
             .or(Some(c))
     });
+    let og_url = opt(parsed.og_url).and_then(|c| {
+        base.as_ref()
+            .and_then(|b| resolve_href_fast(b, &c))
+            .or(Some(c))
+    });
     let meta_refresh =
         opt(parsed.meta_refresh).and_then(|c| base.as_ref().and_then(|b| resolve_href_fast(b, &c)));
 
@@ -516,6 +529,10 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
             published: opt(parsed.published),
             modified: opt(parsed.modified),
             image,
+            site_name: opt(parsed.site_name),
+            og_type: opt(parsed.og_type),
+            og_url,
+            section: opt(parsed.section),
             robots: robots_raw,
             feeds,
             alternates,
@@ -1545,5 +1562,29 @@ mod tests {
             assert_eq!(chunks[0].kind, ChunkKind::Code);
             assert_eq!(chunks[0].text, input);
         }
+    }
+    #[test]
+    fn rich_meta_propagated_to_document() {
+        let html = r#"<!doctype html><html><head>
+            <title>Article</title>
+            <meta property="og:site_name" content="RustCrawl News">
+            <meta property="og:type" content="article">
+            <meta property="og:url" content="/posts/launch">
+            <meta property="article:section" content="Engineering">
+        </head><body><main><header><h1>Article</h1></header><p>Body</p></main></body></html>"#;
+        let doc = parse_html_document(
+            "https://example.com/posts/launch",
+            html,
+            ParseOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.meta.site_name.as_deref(), Some("RustCrawl News"));
+        assert_eq!(doc.meta.og_type.as_deref(), Some("article"));
+        assert_eq!(
+            doc.meta.og_url.as_deref(),
+            Some("https://example.com/posts/launch")
+        );
+        assert_eq!(doc.meta.section.as_deref(), Some("Engineering"));
+        assert!(doc.content.contains("# Article"));
     }
 }

@@ -23,6 +23,10 @@ pub struct ParsedHtml {
     pub json_ld: Vec<String>,
     pub feeds: Vec<String>,
     pub alternates: Vec<(String, String)>,
+    pub site_name: String,
+    pub og_type: String,
+    pub og_url: String,
+    pub section: String,
     pub tag_count: u64,
     pub anchor_count: u64,
     pub script_count: u64,
@@ -126,6 +130,10 @@ mod ffi {
         pub json_ld: RcBuf,
         pub feeds: RcBuf,
         pub alternates: RcBuf,
+        pub site_name: RcBuf,
+        pub og_type: RcBuf,
+        pub og_url: RcBuf,
+        pub section: RcBuf,
         pub tag_count: u64,
         pub anchor_count: u64,
         pub script_count: u64,
@@ -143,7 +151,7 @@ mod ffi {
 
     // Mirrors the `_Static_assert`s in md_engine.h.
     const _: () = assert!(size_of::<RcBuf>() == 40 && align_of::<RcBuf>() == 8);
-    const _: () = assert!(size_of::<RcDoc>() == 704 && align_of::<RcDoc>() == 8);
+    const _: () = assert!(size_of::<RcDoc>() == 864 && align_of::<RcDoc>() == 8);
 
     impl Default for RcBuf {
         fn default() -> Self {
@@ -278,6 +286,10 @@ pub fn parse_html_to_doc(
             json_ld,
             feeds,
             alternates,
+            site_name: ffi::buf_to_string(&d.site_name),
+            og_type: ffi::buf_to_string(&d.og_type),
+            og_url: ffi::buf_to_string(&d.og_url),
+            section: ffi::buf_to_string(&d.section),
             tag_count: d.tag_count,
             anchor_count: d.anchor_count,
             script_count: d.script_count,
@@ -308,6 +320,10 @@ pub fn parse_html_to_doc(
                     &d.json_ld,
                     &d.feeds,
                     &d.alternates,
+                    &d.site_name,
+                    &d.og_type,
+                    &d.og_url,
+                    &d.section,
                 ]
                 .iter()
                 .any(|b| b.truncated != 0),
@@ -626,47 +642,246 @@ fn scalar_xxh64(buf: &[u8], seed: u64) -> u64 {
     h
 }
 
+const NAMED_ENTITIES: [(&str, char); 34] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("nbsp", ' '),
+    ("mdash", '—'),
+    ("ndash", '–'),
+    ("hellip", '…'),
+    ("copy", '©'),
+    ("reg", '®'),
+    ("trade", '™'),
+    ("laquo", '«'),
+    ("raquo", '»'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("times", '×'),
+    ("divide", '÷'),
+    ("plusmn", '±'),
+    ("euro", '€'),
+    ("pound", '£'),
+    ("yen", '¥'),
+    ("cent", '¢'),
+    ("bull", '•'),
+    ("middot", '·'),
+    ("larr", '←'),
+    ("uarr", '↑'),
+    ("rarr", '→'),
+    ("darr", '↓'),
+    ("deg", '°'),
+    ("sect", '§'),
+    ("para", '¶'),
+];
+
+/// HTML5 maps numeric C1 references through Windows-1252.
+const CP1252_C1: [u16; 32] = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+];
+
+fn is_html_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+/// Decodes the reference at `src[0] == b'&'`, returning it and the bytes used.
+fn scalar_entity(src: &[u8]) -> (char, usize) {
+    let literal = ('&', 1);
+    let end = src
+        .iter()
+        .take(16)
+        .skip(1)
+        .position(|&b| matches!(b, b';' | b'&' | b'<') || is_html_ws(b));
+    let Some(semi) = end.map(|i| i + 1).filter(|&i| src[i] == b';') else {
+        return literal;
+    };
+    let name = &src[1..semi];
+    if name.len() >= 2 && name[0] == b'#' {
+        let hex = matches!(name[1], b'x' | b'X');
+        let base = if hex { 16 } else { 10 };
+        let digits = &name[if hex { 2 } else { 1 }..];
+        let value = digits.iter().try_fold(0u32, |cp, &b| {
+            let d = char::from(b).to_digit(base)?;
+            // Saturate above the Unicode range so later digits cannot wrap back.
+            Some(if cp <= 0x10_FFFF { cp * base + d } else { cp })
+        });
+        if let Some(mut cp) = value.filter(|_| !digits.is_empty()) {
+            if cp == 0 {
+                cp = 0xFFFD;
+            } else if (0x80..=0x9F).contains(&cp) {
+                cp = u32::from(CP1252_C1[(cp - 0x80) as usize]);
+            }
+            return (char::from_u32(cp).unwrap_or('\u{FFFD}'), semi + 1);
+        }
+    }
+    NAMED_ENTITIES
+        .iter()
+        .find(|(n, _)| n.as_bytes() == name)
+        .map_or(literal, |&(_, c)| (c, semi + 1))
+}
+
+#[derive(Default)]
+struct StripOut {
+    buf: Vec<u8>,
+    cap: usize,
+    pending_space: bool,
+    pending_nl: u8,
+    truncated: bool,
+}
+
+impl StripOut {
+    fn put(&mut self, b: u8, keep_nl: bool) {
+        if self.truncated {
+            return;
+        }
+        if is_html_ws(b) {
+            if b == b'\n' && keep_nl {
+                self.pending_nl = (self.pending_nl + 1).min(2);
+            } else {
+                self.pending_space = true;
+            }
+            return;
+        }
+        let sep: &[u8] = match (self.buf.is_empty(), self.pending_nl, self.pending_space) {
+            (true, ..) | (false, 0, false) => b"",
+            (false, 0, true) => b" ",
+            (false, 1, _) => b"\n",
+            (false, ..) => b"\n\n",
+        };
+        self.pending_nl = 0;
+        self.pending_space = false;
+        for &byte in sep.iter().chain(std::iter::once(&b)) {
+            if self.buf.len() >= self.cap {
+                self.truncated = true;
+                return;
+            }
+            self.buf.push(byte);
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        if self.truncated {
+            // Input is UTF-8, so only a split trailing character can be invalid.
+            if let Err(e) = std::str::from_utf8(&self.buf) {
+                self.buf.truncate(e.valid_up_to());
+            }
+            while self.buf.last().is_some_and(|&b| is_html_ws(b)) {
+                self.buf.pop();
+            }
+        }
+        let text = String::from_utf8_lossy(&self.buf).into_owned();
+        (text, self.truncated)
+    }
+}
+
+/// Returns the index past the comment opened at `start`.
+fn skip_comment(src: &[u8], start: usize) -> usize {
+    let from = start + 4;
+    let body = &src[from..];
+    if body.starts_with(b">") {
+        return from + 1;
+    }
+    if body.starts_with(b"->") {
+        return from + 2;
+    }
+    (0..body.len())
+        .find_map(|i| {
+            let rest = &body[i..];
+            if rest.starts_with(b"-->") {
+                Some(from + i + 3)
+            } else if rest.starts_with(b"--!>") {
+                Some(from + i + 4)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(src.len())
+}
+
+/// Returns the index past the `</name ...>` that ends a raw-text element.
+fn skip_raw_text(src: &[u8], from: usize, name: &[u8]) -> usize {
+    let mut i = from;
+    while i + 2 + name.len() < src.len() {
+        let after = i + 2 + name.len();
+        if src[i..].starts_with(b"</")
+            && src[i + 2..after].eq_ignore_ascii_case(name)
+            && (matches!(src[after], b'>' | b'/') || is_html_ws(src[after]))
+        {
+            return src[after..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(src.len(), |gt| after + gt + 1);
+        }
+        i += 1;
+    }
+    src.len()
+}
+
+/// Portable twin of `rc_c_strip_html_fast`; output must stay byte-identical.
 fn scalar_strip_html(html: &str, max_bytes: usize) -> (String, bool) {
-    let mut out = String::new();
-    let mut in_tag = false;
-    let mut truncated = false;
-    let mut prev_ws = true;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !prev_ws {
-                    if out.len() >= max_bytes {
-                        truncated = true;
-                        break;
-                    }
-                    out.push(' ');
-                    prev_ws = true;
+    let src = html.as_bytes();
+    let mut out = StripOut {
+        cap: max_bytes,
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < src.len() && !out.truncated {
+        match src[i] {
+            0 => i += 1,
+            b'&' => {
+                let (c, used) = scalar_entity(&src[i..]);
+                for &b in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    out.put(b, false);
                 }
+                i += used;
             }
-            _ if in_tag => {}
-            c if c.is_ascii_whitespace() => {
-                if !prev_ws && !out.is_empty() {
-                    if out.len() >= max_bytes {
-                        truncated = true;
-                        break;
-                    }
-                    out.push(' ');
-                    prev_ws = true;
+            b'<' if src[i..].starts_with(b"<!--") => i = skip_comment(src, i),
+            b'<' => {
+                let is_close = src.get(i + 1) == Some(&b'/');
+                let ns = i + 1 + usize::from(is_close);
+                let ne = src[ns..]
+                    .iter()
+                    .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-')))
+                    .map_or(src.len(), |n| ns + n);
+                if ne == ns && !is_close && !matches!(src.get(ns), Some(b'!' | b'?')) {
+                    out.put(b'<', false);
+                    i += 1;
+                    continue;
                 }
+                let gt = src[ne..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(src.len(), |n| ne + n);
+                let after = (gt + 1).min(src.len());
+                let self_close = gt > ne && gt < src.len() && src[gt - 1] == b'/';
+                let name = &src[ns..ne];
+                let is = |tag: &str| name.eq_ignore_ascii_case(tag.as_bytes());
+                if !is_close
+                    && !self_close
+                    && ["script", "style", "noscript", "svg"].into_iter().any(is)
+                {
+                    i = skip_raw_text(src, after, name);
+                    continue;
+                }
+                let heading = matches!(name, [b'h' | b'H', b'1'..=b'6']);
+                if heading || ["p", "div", "br", "li", "hr"].into_iter().any(is) {
+                    out.pending_nl = out.pending_nl.max(1);
+                }
+                i = after;
             }
-            c => {
-                if out.len() + c.len_utf8() > max_bytes {
-                    truncated = true;
-                    break;
-                }
-                out.push(c);
-                prev_ws = false;
+            b => {
+                out.put(b, true);
+                i += 1;
             }
         }
     }
-    (out.trim_end().to_string(), truncated)
+    out.finish()
 }
 
 #[cfg(test)]
@@ -1203,6 +1418,206 @@ mod tests {
                         "len={len} pos={pos} target={t:#x}"
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn news_article_keeps_main_content_and_drops_boilerplate() {
+        let doc = parse(
+            r#"<html lang="en"><head>
+<meta property="og:title" content="Meta Title">
+<title>Quake hits coast</title>
+<meta property="og:site_name" content="The Daily &amp; Co">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://example.com/news/quake">
+<meta property="article:section" content="World">
+<meta name="dc.creator" content="A. Writer">
+<meta name="twitter:image" content="https://example.com/q.jpg">
+<meta name="twitter:description" content="Summary">
+</head><body>
+<div class="cookie-banner">We use cookies</div>
+<div id="cookie_consent"><p>Accept all</p></div>
+<header>Site header</header>
+<div class="sidebar"><ul><li><a href="/trending">Trending</a></li></ul></div>
+<main>
+  <header><h1>Quake hits coast</h1></header>
+  <ul class="breadcrumbs"><li>Home</li></ul>
+  <p>Residents reported shaking.</p>
+  <div role="complementary">Most read</div>
+  <section class="newsletter"><p>Subscribe</p></section>
+  <form class="share_buttons">Share</form>
+  <div class="ad-slot"><div>Buy now</div></div>
+  <a role="search" href="/search">Search</a>
+  <p>Aftershocks are expected.</p>
+</main>
+<div role="contentinfo">Legal</div>
+</body></html>"#,
+        );
+        assert_eq!(
+            doc.markdown,
+            "# Quake hits coast\n\nResidents reported shaking.\n\nAftershocks are expected."
+        );
+        assert_eq!(doc.title, "Quake hits coast");
+        assert_eq!(doc.site_name, "The Daily & Co");
+        assert_eq!(doc.og_type, "article");
+        assert_eq!(doc.og_url, "https://example.com/news/quake");
+        assert_eq!(doc.section, "World");
+        assert_eq!(doc.author, "A. Writer");
+        assert_eq!(doc.image, "https://example.com/q.jpg");
+        assert_eq!(doc.description, "Summary");
+        assert!(doc.links.iter().any(|(_, u)| u == "/trending"));
+        assert!(doc.links.iter().any(|(_, u)| u == "/search"));
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn boilerplate_matching_keeps_content_containers() {
+        for attrs in [
+            r#"class="main-content sidebar-layout""#,
+            r#"class="entry-content comments""#,
+            r#"class="page has-sidebar""#,
+            r#"class="layout no_sidebar""#,
+            r#"class="sidebars cookiecutter""#,
+            r#"class="x" id="prose-newsletter""#,
+        ] {
+            assert_eq!(md(&format!("<div {attrs}>keep</div>")), "keep", "{attrs}");
+        }
+        for attrs in [
+            r#"class="Sidebar""#,
+            r#"id="comments""#,
+            r#"class="a promo_banner""#,
+            r#"class="x-modal-backdrop-y""#,
+            r#"role="alertdialog""#,
+        ] {
+            assert_eq!(md(&format!("<div {attrs}>drop</div>ok")), "ok", "{attrs}");
+            let all = parse_html_to_doc(&format!("<div {attrs}>kept</div>"), false, 4096).unwrap();
+            assert_eq!(all.markdown, "kept", "{attrs}");
+        }
+        assert_eq!(md(r#"<body class="sidebar">b</body>"#), "b");
+        assert_eq!(md(r#"<span class="sidebar">s</span>"#), "s");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn comments_semantic_blocks_colspan_and_srcset() {
+        assert_eq!(
+            md("a<!-->b<!--->c<!-- x --!>d<!---->e<!-- -- > -->f"),
+            "abcdef"
+        );
+        assert_eq!(
+            md("x<figure><img src=/i.png alt=i><figcaption>cap</figcaption></figure>y"),
+            "x\n\n![i](/i.png)\n\ncap\n\ny"
+        );
+        assert_eq!(
+            md("<details><summary>More</summary>body</details><address>addr</address>z"),
+            "More\n\nbody\n\naddr\n\nz"
+        );
+        assert_eq!(
+            md(concat!(
+                r#"<table><caption>T</caption><tr><th colspan="2">ab</th><th>c</th></tr>"#,
+                "<tr><td>1<td>2<td>3</table>"
+            )),
+            "T\n\n| ab |  | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |"
+        );
+        let wide = md(r#"<table><tr><td colspan="999">w</td></tr></table>"#);
+        assert_eq!(wide.matches("---").count(), 16);
+        assert_eq!(
+            md(r#"<img srcset="data:image/gif;base64,R0 1w, /a.jpg 2x, /b.jpg 3x" alt=s>"#),
+            "![s](/a.jpg)"
+        );
+        assert_eq!(
+            md(r#"<img src="data:image/gif;base64,R0" srcset="/c.jpg, /d.jpg 2x">"#),
+            "![](/c.jpg)"
+        );
+        assert_eq!(
+            md(r#"<img src="/real.png" srcset="/e.jpg 2x">"#),
+            "![](/real.png)"
+        );
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn japanese_article_with_entities_dl_and_card_links() {
+        let doc = parse(concat!(
+            r#"<html lang="ja"><body><main><header><h1>大阪の天気&nbsp;速報</h1></header>"#,
+            "<dl><dt>気温</dt><dd>12&#8451;</dd></dl>",
+            r#"<a href="/weather"><h2>週間予報</h2><p>雨&amp;風</p></a></main></body></html>"#
+        ));
+        assert_eq!(
+            doc.markdown,
+            "# 大阪の天気 速報\n\n**気温**: 12℃\n\n[週間予報 雨&風](/weather)"
+        );
+        assert_eq!(doc.language, "ja");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    #[test]
+    fn native_and_scalar_strip_html_are_identical() {
+        let rich = concat!(
+            "<!DOCTYPE html><html><head><title>T &amp; U</title><style>p{}</style>",
+            "<script>if (a<b) x()</script></head><body><!--> a <!---> b <!-- c --!> d",
+            "<h1>見出し&mdash;題</h1><p>&amp;lead a &lt; b &#x93;q&#148; &#0;&#xD800;&#x110000;",
+            "&#99999999999; &#x; &#; &bogus; &amp &nbsp;x&#10;y</p>",
+            "<svg/><SVG><text>no</text></SVG ><noscript>no</noscript>",
+            "<div>1 < 2 and 3 > 2<br/>line\r\n\n\n\tnext<hr><h7>h</h7></div>",
+            "<ul><li>一<li>二</ul>\0 end <",
+        );
+        let edges = [
+            "",
+            "<",
+            "&",
+            "</>x",
+            "<p",
+            "<!--open",
+            "<script>open",
+            "a\n<p>&amp;b",
+        ];
+        for input in edges.into_iter().chain([rich]) {
+            for cap in (0..64).chain([input.len(), 4096]) {
+                assert_strip_parity(input, cap);
+            }
+        }
+        // Deterministic fragment soup exercises token boundaries.
+        let parts = [
+            "<p>", "</div>", "<br>", "&amp;", "&#128;", "&", ";", "<", ">", "/", " ", "\n", "a",
+            "日本", "<!--", "-->", "--!>", "<svg>", "</svg>", "<script ", "'", "#x", "é",
+        ];
+        let mut seed = 0x51A7_A540u64;
+        for _ in 0..3000 {
+            let mut html = String::new();
+            for _ in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                html.push_str(parts[(seed % parts.len() as u64) as usize]);
+            }
+            assert_strip_parity(&html, 4096);
+            assert_strip_parity(&html, (seed % 48) as usize);
+        }
+        assert_eq!(strip_html_fast("a\n<p>&amp;b", 64).0, "a\n&b");
+    }
+
+    #[cfg(rc_has_native_kernels)]
+    fn assert_strip_parity(html: &str, cap: usize) {
+        let native = strip_html_fast(html, cap);
+        let portable = scalar::strip_html(html, cap);
+        assert_eq!(native, portable, "{html:?} cap={cap}");
+        let (a, b) = (native.0.as_bytes(), portable.0.as_bytes());
+        assert_eq!(xxh64(a, 7), scalar::xxh64(b, 7));
+        assert_eq!(simhash64(a), scalar::simhash64(b), "{html:?}");
+    }
+
+    #[test]
+    fn simhash64_matches_scalar_for_every_token_length() {
+        for len in 1..=130usize {
+            let word: String = (0..len)
+                .map(|i| char::from(b'A' + (i % 26) as u8))
+                .collect();
+            for text in [word.clone(), format!("{word} {word}x tail {word}")] {
+                let b = text.as_bytes();
+                assert_eq!(simhash64(b), scalar_simhash64(b), "len={len}");
             }
         }
     }
