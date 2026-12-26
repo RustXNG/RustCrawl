@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
-use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
+use rc_engine::doc::{
+    ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
+};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{FetchClient, FetchConfig, FetchHeaders, Payload, WatchStore};
 use tokio::sync::mpsc;
@@ -28,9 +30,9 @@ USAGE:\n\
   rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--trust-proxy-headers] [--no-robots]\n\
   rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
-  rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text] [--follow-seed-redirect] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl discover <url> [--limit N] [--filter KEYWORD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
-  rustcrawl watch <url> [--watch-file FILE] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl watch <url> [--watch-file FILE] [--mode markdown|text|full] [--full-page] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl update [--check] [--from REPO_DIR]\n\
   rustcrawl bench\n\
 \n\
@@ -266,9 +268,13 @@ async fn cmd_fetch(args: &[String]) {
             },
         )
         .expect("parse failed"),
-        Payload::Text { body, content_type } => {
-            render_text_document(&resp.url, &content_type, &body, 2 * 1024 * 1024)
-        }
+        Payload::Text { body, content_type } => render_text_document_with_chunks(
+            &resp.url,
+            &content_type,
+            &body,
+            2 * 1024 * 1024,
+            chunks,
+        ),
         Payload::Binary {
             content_type,
             bytes,
@@ -305,6 +311,7 @@ async fn cmd_crawl(args: &[String]) {
             .and_then(|s| s.parse().ok())
             .unwrap_or(8),
         mode,
+        follow_seed_redirect: args.iter().any(|a| a == "--follow-seed-redirect"),
         ..Default::default()
     };
     let client = build_client(args);
@@ -317,7 +324,12 @@ async fn cmd_crawl(args: &[String]) {
         println!("{}", serde_json::to_string(&item).unwrap());
     }
     match handle.await.unwrap() {
-        Ok(summary) => eprintln!("{}", serde_json::to_string(&summary).unwrap()),
+        Ok(summary) => {
+            eprintln!("{}", serde_json::to_string(&summary).unwrap());
+            if summary.fetched == 0 && summary.errors > 0 {
+                std::process::exit(1);
+            }
+        }
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
@@ -352,28 +364,110 @@ async fn cmd_watch(args: &[String]) {
         eprintln!("missing <url>");
         std::process::exit(2);
     };
+    let mode = match flag(args, "--mode").as_deref() {
+        Some("text") => ExtractMode::Text,
+        Some("full") => ExtractMode::Full,
+        _ => ExtractMode::Markdown,
+    };
+    let only_main = !args.iter().any(|a| a == "--full-page");
     let store = WatchStore::new(flag(args, "--watch-file").map(PathBuf::from));
+    let scope = rc_engine::watch_scope(mode, &std::collections::HashMap::new(), &[], &[], None);
+    let (if_none_match, if_modified_since) = store.validators_scoped(url, only_main, &scope);
     let client = build_client(args);
-    let resp = match client.get(url, &FetchHeaders::default(), None, None).await {
+    let resp = match client
+        .get(
+            url,
+            &FetchHeaders {
+                custom: std::collections::HashMap::new(),
+                if_none_match,
+                if_modified_since,
+            },
+            None,
+            None,
+        )
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
     };
-    if let Payload::Html { body, .. } = resp.payload {
-        let doc = parse_html_document(
+    let doc = match resp.payload {
+        Payload::NotModified => {
+            let diff = serde_json::json!({
+                "url": resp.url,
+                "status": "unchanged",
+                "recorded_at": chrono::Utc::now().to_rfc3339(),
+                "hamming_distance": 0,
+            });
+            println!("{}", serde_json::to_string_pretty(&diff).unwrap());
+            return;
+        }
+        Payload::Html {
+            body,
+            x_robots,
+            link,
+            ..
+        } => match parse_html_document(
             &resp.url,
             &body,
             ParseOpts {
+                mode,
+                only_main,
                 max_bytes: 2 * 1024 * 1024,
-                ..Default::default()
+                include_chunks: false,
+                x_robots_tag: x_robots.as_deref(),
+                link_header: link.as_deref(),
             },
-        )
-        .expect("parse failed");
-        let diff = store.record(&doc.url, true, &doc.xxh64, &doc.sha256, &doc.content);
-        println!("{}", serde_json::to_string_pretty(&diff).unwrap());
-    }
+        ) {
+            Ok(doc) => doc,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Payload::Text { body, content_type } => render_text_document_with_chunks(
+            &resp.url,
+            &content_type,
+            &body,
+            2 * 1024 * 1024,
+            false,
+        ),
+        Payload::Binary {
+            content_type,
+            bytes,
+        } if rc_engine::is_pdf(&content_type, &bytes) => {
+            match rc_engine::extract_pdf_document(&resp.url, &bytes, 2 * 1024 * 1024, false).await {
+                Ok(doc) => doc,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Payload::Binary {
+            content_type,
+            bytes,
+        } => {
+            eprintln!(
+                "error: unsupported media: {content_type} ({} bytes)",
+                bytes.len()
+            );
+            std::process::exit(1);
+        }
+    };
+    let diff = store.record_scoped(
+        &doc.url,
+        only_main,
+        &scope,
+        &doc.xxh64,
+        &doc.sha256,
+        &doc.content,
+        resp.etag,
+        resp.last_modified,
+    );
+    println!("{}", serde_json::to_string_pretty(&diff).unwrap());
 }
 
 #[cfg(test)]
@@ -403,7 +497,7 @@ mod tests {
         assert_eq!(h.status(), StatusCode::OK);
         let hj: serde_json::Value =
             serde_json::from_slice(&h.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(hj["engine"], "zero-dom-c11-avx2");
+        assert_eq!(hj["engine"], api::engine_name());
 
         let unauth = app
             .clone()

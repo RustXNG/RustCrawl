@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -110,12 +110,17 @@ impl StoreInner {
 pub struct RunStore {
     inner: Arc<RwLock<StoreInner>>,
     persist_path: Option<PathBuf>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl Default for RunStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn value_bytes(v: &Value) -> usize {
+    serde_json::to_vec(v).map_or(0, |data| data.len())
 }
 
 impl RunStore {
@@ -133,7 +138,15 @@ impl RunStore {
             && let Ok(snaps) = serde_json::from_slice::<Vec<RunSnapshot>>(&bytes)
         {
             for snap in snaps.into_iter().take(MAX_RUNS) {
-                let sz = serde_json::to_vec(&snap.items).map_or(0, |v| v.len());
+                let sz = snap
+                    .items
+                    .iter()
+                    .chain(&snap.errors)
+                    .map(value_bytes)
+                    .fold(0usize, usize::saturating_add);
+                if sz > MAX_RUN_BYTES || map.contains_key(&snap.id) {
+                    continue;
+                }
                 if total_bytes.saturating_add(sz) > MAX_STORE_BYTES {
                     break;
                 }
@@ -170,6 +183,7 @@ impl RunStore {
                 total_bytes,
             })),
             persist_path,
+            pending: Arc::default(),
         }
     }
 
@@ -177,36 +191,48 @@ impl RunStore {
         let Some(path) = self.persist_path.clone() else {
             return;
         };
-        let snaps: Vec<RunSnapshot> = {
-            let s = self.inner.read().expect("run store poisoned");
-            s.order
-                .iter()
-                .filter_map(|id| s.map.get(id))
-                .filter(|e| e.state != RunState::Running)
-                .map(|e| RunSnapshot {
-                    id: e.id.clone(),
-                    kind: e.kind,
-                    state: e.state,
-                    count: e.items.len(),
-                    total: e.total,
-                    items: e.items.clone(),
-                    errors: e.errors.clone(),
-                    truncated: e.truncated,
-                    created_at: e.created_at.clone(),
-                })
-                .collect()
-        };
-        let Ok(data) = serde_json::to_vec(&snaps) else {
+        if self.pending.fetch_add(1, Ordering::AcqRel) != 0 {
             return;
+        }
+        let store = self.clone();
+        let persist = move || loop {
+            // A single writer drains all completions, including arrivals during disk I/O.
+            let batch = store.pending.load(Ordering::Acquire);
+            let snaps: Vec<RunSnapshot> = {
+                let s = store.inner.read().unwrap_or_else(|e| e.into_inner());
+                s.order
+                    .iter()
+                    .filter_map(|id| s.map.get(id))
+                    .filter(|e| e.state != RunState::Running)
+                    .map(|e| RunSnapshot {
+                        id: e.id.clone(),
+                        kind: e.kind,
+                        state: e.state,
+                        count: e.items.len(),
+                        total: e.total,
+                        items: e.items.clone(),
+                        errors: e.errors.clone(),
+                        truncated: e.truncated,
+                        created_at: e.created_at.clone(),
+                    })
+                    .collect()
+            };
+            match serde_json::to_vec(&snaps) {
+                Ok(data) => {
+                    if let Err(e) = save_runs_atomic(&path, &data) {
+                        tracing::warn!("run store persist failed: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("run serialization failed: {e}"),
+            }
+            if store.pending.fetch_sub(batch, Ordering::AcqRel) == batch {
+                break;
+            }
         };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(move || {
-                if let Err(e) = save_runs_atomic(&path, &data) {
-                    tracing::warn!("run store persist failed: {e}");
-                }
-            });
+            rt.spawn_blocking(persist);
         } else {
-            let _ = save_runs_atomic(&path, &data);
+            persist();
         }
     }
 
@@ -254,112 +280,104 @@ impl RunStore {
     }
 
     pub fn push_item(&self, id: &str, item: Value) {
-        let size = serde_json::to_vec(&item).map_or(0, |v| v.len());
-        let mut s = self.inner.write().expect("run store poisoned");
-        while s.total_bytes.saturating_add(size) > MAX_STORE_BYTES && s.evict_one_terminal() {}
-        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
-        let mut added = false;
-        if let Some(e) = s.map.get_mut(id) {
-            if over_store || e.bytes.saturating_add(size) > MAX_RUN_BYTES {
-                e.truncated = true;
-                return;
-            }
-            e.bytes += size;
-            added = true;
-            let _ = e.events.send(RunEvent::Item { item: item.clone() });
-            e.items.push(item);
-            if e.total < e.items.len() {
-                e.total = e.items.len();
-            }
-        }
-        if added {
-            s.total_bytes += size;
-        }
+        self.push(id, item, false);
     }
 
     pub fn push_error(&self, id: &str, error: Value) {
-        let size = serde_json::to_vec(&error).map_or(0, |v| v.len());
+        self.push(id, error, true);
+    }
+
+    fn push(&self, id: &str, value: Value, is_error: bool) {
+        let size = value_bytes(&value);
         let mut s = self.inner.write().expect("run store poisoned");
-        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
-        let mut added = false;
-        if let Some(e) = s.map.get_mut(id) {
-            let _ = e.events.send(RunEvent::Error {
-                error: error.clone(),
-            });
-            if !over_store
-                && e.bytes.saturating_add(size) <= MAX_RUN_BYTES
-                && e.errors.len() < MAX_RUN_ERRORS
-            {
-                e.bytes += size;
-                added = true;
-                e.errors.push(error);
-            }
+        let Some(e) = s.map.get_mut(id) else { return };
+        if e.state != RunState::Running {
+            return;
         }
-        if added {
-            s.total_bytes += size;
-        }
-    }
-
-    pub fn finish(&self, id: &str, state: RunState, total: usize) {
+        if e.bytes.saturating_add(size) > MAX_RUN_BYTES
+            || (is_error && e.errors.len() >= MAX_RUN_ERRORS)
         {
-            let mut s = self.inner.write().expect("run store poisoned");
-            if let Some(e) = s.map.get_mut(id) {
-                e.state = state;
-                e.total = total.max(e.items.len());
-                let _ = e.events.send(RunEvent::Finished {
-                    state,
-                    total: e.total,
-                });
-            }
+            e.truncated = true;
+            return;
         }
-        self.persist_async();
+        while s.total_bytes.saturating_add(size) > MAX_STORE_BYTES && s.evict_one_terminal() {}
+        let over = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
+        let e = s
+            .map
+            .get_mut(id)
+            .expect("running entries cannot be evicted");
+        if over {
+            e.truncated = true;
+            return;
+        }
+        if is_error {
+            let _ = e.events.send(RunEvent::Error {
+                error: value.clone(),
+            });
+            e.errors.push(value);
+        } else {
+            let _ = e.events.send(RunEvent::Item {
+                item: value.clone(),
+            });
+            e.items.push(value);
+            e.total = e.total.max(e.items.len());
+        }
+        e.bytes += size;
+        s.total_bytes += size;
     }
 
-    // Runs inside `Drop`, so it must not panic on a poisoned lock.
-    fn abandon(&self, id: &str) {
-        let poisoned = self.inner.is_poisoned();
+    pub fn finish(&self, id: &str, state: RunState, total: usize) -> RunState {
+        self.transition(id, state, Some(total), false)
+            .unwrap_or(state)
+    }
+
+    fn transition(
+        &self,
+        id: &str,
+        state: RunState,
+        total: Option<usize>,
+        truncated: bool,
+    ) -> Option<RunState> {
         {
             let mut s = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = s.map.get_mut(id) else {
-                return;
-            };
-            if e.state == RunState::Running {
-                e.state = RunState::Failed;
+            let e = s.map.get_mut(id)?;
+            if e.state != RunState::Running || state == RunState::Running {
+                return Some(e.state);
             }
+            if state == RunState::Cancelled {
+                e.cancel.store(true, Ordering::Relaxed);
+            }
+            e.state = state;
+            e.truncated |= truncated;
+            e.total = total.unwrap_or(e.total).max(e.items.len());
             let _ = e.events.send(RunEvent::Finished {
-                state: e.state,
+                state,
                 total: e.total,
             });
         }
-        if !poisoned {
+        if !self.inner.is_poisoned() {
             self.persist_async();
         }
+        Some(state)
+    }
+
+    fn abandon(&self, id: &str) {
+        self.transition(id, RunState::Failed, None, false);
+    }
+
+    pub fn cancel_state(&self, id: &str) -> Option<RunState> {
+        self.transition(id, RunState::Cancelled, None, false)
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let ok = {
-            let mut s = self.inner.write().expect("run store poisoned");
-            if let Some(e) = s.map.get_mut(id) {
-                e.cancel.store(true, Ordering::Relaxed);
-                if e.state == RunState::Running {
-                    e.state = RunState::Cancelled;
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if ok {
-            self.persist_async();
-        }
-        ok
+        self.cancel_state(id) == Some(RunState::Cancelled)
     }
 
     pub fn get_page(&self, id: &str, offset: usize, limit: usize) -> Option<RunSnapshot> {
         let s = self.inner.read().expect("run store poisoned");
         let e = s.map.get(id)?;
         let start = offset.min(e.items.len());
-        let end = (start + limit).min(e.items.len());
+        let end = start.saturating_add(limit).min(e.items.len());
         Some(RunSnapshot {
             id: e.id.clone(),
             kind: e.kind,
@@ -421,9 +439,16 @@ impl RunFinishGuard {
         }
     }
 
-    pub fn finish(mut self, state: RunState, total: usize) {
+    pub fn finish_crawl(mut self, state: RunState, total: usize, truncated: bool) -> RunState {
         self.armed = false;
-        self.store.finish(&self.id, state, total);
+        self.store
+            .transition(&self.id, state, Some(total), truncated)
+            .unwrap_or(state)
+    }
+
+    pub fn finish(mut self, state: RunState, total: usize) -> RunState {
+        self.armed = false;
+        self.store.finish(&self.id, state, total)
     }
 }
 
@@ -572,6 +597,58 @@ pub async fn fire_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_runs_are_immutable() {
+        let store = RunStore::new();
+        let (id, _) = store.try_create(RunKind::Batch, 1).unwrap();
+        let (mut rx, _) = store.subscribe(&id).unwrap();
+        assert!(store.cancel(&id));
+        store.push_item(&id, Value::Null);
+        store.push_error(&id, Value::Null);
+        store.finish(&id, RunState::Done, 2);
+        let snap = store.get_page(&id, 0, 10).unwrap();
+        assert_eq!(snap.state, RunState::Cancelled);
+        assert_eq!((snap.count, snap.errors.len(), snap.total), (0, 0, 1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RunEvent::Finished {
+                state: RunState::Cancelled,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn concurrent_completions_restore_items_errors_and_totals() {
+        let path = std::env::temp_dir().join(gen_id());
+        let store = RunStore::with_persist(Some(path.clone()));
+        let ids: Vec<_> = (0..16)
+            .map(|_| store.try_create(RunKind::Crawl, 2).unwrap().0)
+            .collect();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut workers = Vec::new();
+        for id in ids.clone() {
+            let s = store.clone();
+            workers.push(rt.spawn_blocking(move || {
+                s.push_item(&id, Value::Bool(true));
+                s.push_error(&id, Value::Null);
+                RunFinishGuard::new(s, id).finish_crawl(RunState::Done, 1, true);
+            }));
+        }
+        for worker in workers {
+            rt.block_on(worker).unwrap();
+        }
+        drop(rt);
+        let restored = RunStore::with_persist(Some(path.clone()));
+        for id in ids {
+            assert!(restored.get_page(&id, 0, 10).unwrap().truncated);
+            assert!(!restored.cancel(&id));
+        }
+        assert!(restored.list().iter().all(|e| e["bytes"] == 8));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn guard_releases_slot_on_panic_and_abort() {

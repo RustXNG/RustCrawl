@@ -11,8 +11,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
-use rc_engine::doc::{ExtractMode, ParseOpts, parse_html_document, render_text_document};
-use rc_engine::search::{SearchClient, SearchQuery, query_rustxng, rustxng_client};
+use rc_engine::doc::{
+    ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
+};
+use rc_engine::search::{SearchClient, SearchQuery, query_rustxng_rich, rustxng_client};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{FetchClient, FetchHeaders, Payload, WatchStore};
 use serde_json::{Value, json};
@@ -316,6 +318,7 @@ fn tool_list(has_search: bool) -> Value {
                     "pages": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
                     "depth": { "type": "integer", "minimum": 0, "maximum": 5, "default": 2 },
                     "only_main": { "type": "boolean", "default": true },
+                    "follow_seed_redirect": { "type": "boolean", "default": false },
                     "include": { "type": "array", "items": { "type": "string" } },
                     "exclude": { "type": "array", "items": { "type": "string" } }
                 }
@@ -337,7 +340,7 @@ fn tool_list(has_search: bool) -> Value {
     if has_search {
         tools.push(json!({
             "name": "search_and_read",
-            "description": "Search via RustXNG and optionally extract Markdown from the top results in parallel.",
+            "description": "Search via RustXNG and return hits, suggestions, answers, and diagnostics. Optionally fetch and extract the top pages in parallel.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
@@ -345,7 +348,23 @@ fn tool_list(has_search: bool) -> Value {
                     "query": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
                     "lang": { "type": "string" },
-                    "fetch_content": { "type": "boolean", "default": true }
+                    "categories": { "type": "string" },
+                    "time_range": { "type": "string" },
+                    "engines": { "type": "string" },
+                    "safesearch": { "type": "integer", "minimum": 0, "maximum": 2 },
+                    "pageno": { "type": "integer", "minimum": 1, "maximum": 20 },
+                    "include_domains": { "type": "array", "items": { "type": "string" } },
+                    "exclude_domains": { "type": "array", "items": { "type": "string" } },
+                    "search_mode": { "type": "string", "description": "RustXNG search mode" },
+                    "strategy": { "type": "string" },
+                    "explain": { "type": "boolean", "default": false },
+                    "include_evidence": { "type": "boolean", "default": false },
+                    "fetch_content": { "type": "boolean", "default": true },
+                    "mode": { "type": "string", "enum": ["markdown", "text", "full"], "default": "markdown", "description": "Page extraction mode" },
+                    "only_main": { "type": "boolean", "default": true },
+                    "chunks": { "type": "boolean", "default": false },
+                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 4194304, "default": 131072 },
+                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 6, "default": 6 }
                 }
             }
         }));
@@ -436,12 +455,17 @@ async fn call_tool(
                 .get("only_main")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let follow_seed_redirect = args
+                .get("follow_seed_redirect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let include = str_array(&args, "include");
             let exclude = str_array(&args, "exclude");
             let opts = CrawlOpts {
                 pages,
                 depth,
                 only_main,
+                follow_seed_redirect,
                 include,
                 exclude,
                 ..Default::default()
@@ -462,14 +486,32 @@ async fn call_tool(
                 run_crawl(&c, &seed, &opts, Arc::new(AtomicBool::new(false)), tx).await
             });
             let mut items = Vec::new();
+            let mut errors = Vec::new();
             while let Some(ev) = rx.recv().await {
-                if let PageResult::Ok { doc, depth, .. } = ev {
-                    items.push(json!({ "url": doc.url, "depth": depth, "title": doc.meta.title, "content": doc.content }));
+                match ev {
+                    PageResult::Ok { doc, depth, .. } => {
+                        items.push(json!({ "url": doc.url, "depth": depth, "title": doc.meta.title, "content": doc.content }));
+                    }
+                    PageResult::Error {
+                        url,
+                        depth,
+                        code,
+                        message,
+                    } => {
+                        errors.push(
+                            json!({ "url": url, "depth": depth, "code": code, "message": message }),
+                        );
+                    }
+                    PageResult::Duplicate { .. } => {}
                 }
             }
             match handle.await {
                 Ok(Ok(summary)) => {
-                    text_result(json!({ "summary": summary, "pages": items }), false)
+                    let mut out = json!({ "summary": summary, "pages": items });
+                    if !errors.is_empty() {
+                        out["errors"] = Value::Array(errors);
+                    }
+                    text_result(out, false)
                 }
                 Ok(Err(e)) => text_result(json!({ "error": e.to_string() }), true),
                 Err(_) => text_result(json!({ "error": "crawl task failed" }), true),
@@ -513,34 +555,27 @@ async fn call_tool(
             let Some(base) = rustxng_url else {
                 return text_result(json!({ "error": "RUSTXNG_URL is not configured" }), true);
             };
-            let Some(query) = args.get("query").and_then(Value::as_str) else {
-                return text_result(json!({ "error": "missing query" }), true);
+            let default_fetch = args.get("fetch_content").is_none();
+            let mut sq: SearchQuery = match serde_json::from_value(args) {
+                Ok(q) => q,
+                Err(e) => return text_result(json!({ "error": e.to_string() }), true),
             };
-            let sq = SearchQuery {
-                query: query.to_string(),
-                limit: args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(5)
-                    .clamp(1, 20) as usize,
-                lang: args.get("lang").and_then(Value::as_str).map(str::to_string),
-                fetch_content: args
-                    .get("fetch_content")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                mode: ExtractMode::Markdown,
-                only_main: true,
-                chunks: false,
-                max_bytes: Some(128 * 1024),
-                concurrency: Some(6),
-                ..Default::default()
-            };
-            let mut hits = match query_rustxng(search_client, base, &sq).await {
-                Ok(h) => h,
+            if sq.stream {
+                return text_result(json!({ "error": "stream is unsupported over MCP" }), true);
+            }
+            sq.fetch_content |= default_fetch;
+            sq.limit = sq.limit.clamp(1, 20);
+            let mut response = match query_rustxng_rich(search_client, base, &sq).await {
+                Ok(r) => r,
                 Err(e) => return text_result(json!({ "error": e.to_string() }), true),
             };
             if sq.fetch_content {
-                let sem = Arc::new(tokio::sync::Semaphore::new(6));
+                let hits = &mut response.hits;
+                let max_bytes = sq
+                    .max_bytes
+                    .unwrap_or(128 * 1024)
+                    .clamp(256, 4 * 1024 * 1024);
+                let sem = Arc::new(Semaphore::new(sq.concurrency.unwrap_or(6).clamp(1, 6)));
                 let mut futs = FuturesUnordered::new();
                 for (idx, hit) in hits.iter().enumerate() {
                     let c = client.clone();
@@ -557,10 +592,10 @@ async fn call_tool(
                                 &c,
                                 &global,
                                 &u,
-                                ExtractMode::Markdown,
-                                true,
-                                false,
-                                128 * 1024,
+                                sq.mode,
+                                sq.only_main,
+                                sq.chunks,
+                                max_bytes,
                             )
                             .await,
                         )
@@ -570,13 +605,15 @@ async fn call_tool(
                     match res {
                         Ok(d) => {
                             hits[idx].content = Some(d.content);
+                            hits[idx].raw = d.raw;
                             hits[idx].meta = Some(d.meta);
+                            hits[idx].chunks = d.chunks;
                         }
                         Err(e) => hits[idx].fetch_error = Some(e),
                     }
                 }
             }
-            text_result(json!({ "hits": hits }), false)
+            text_result(json!(response), false)
         }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
@@ -643,7 +680,7 @@ async fn fetch_one_doc(
             .map_err(|_| "html parser task panicked".to_string())?
         }
         Payload::Text { body, content_type } => tokio::task::spawn_blocking(move || {
-            render_text_document(&resp.url, &content_type, &body, max_bytes)
+            render_text_document_with_chunks(&resp.url, &content_type, &body, max_bytes, chunks)
         })
         .await
         .map_err(|_| "text renderer task panicked".to_string()),

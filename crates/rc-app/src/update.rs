@@ -12,23 +12,70 @@ use serde_json::Value;
 const REPO: &str = "RustXNG/RustCrawl";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub async fn run(args: &[String]) {
-    let check_only = args.iter().any(|a| a == "--check");
-    let from_dir = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--from=").map(PathBuf::from))
-        .or_else(|| {
-            args.windows(2)
-                .find(|w| w[0] == "--from")
-                .map(|w| PathBuf::from(&w[1]))
-        });
+const USAGE: &str = "Usage: rustcrawl update [--check] [--from DIR]
+  --check     Check the release or source revision without installing
+  --from DIR  Fast-forward a clean checkout of origin's default branch,
+              then build and install even if the checkout is current
+  -h, --help  Show this help";
 
-    if let Some(dir) = from_dir {
-        update_from_source(&dir, check_only);
-        return;
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    check_only: bool,
+    from: Option<PathBuf>,
+}
+
+fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Ok(None);
     }
+    let mut opts = Options::default();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--check" {
+            if opts.check_only {
+                return Err("duplicate --check".into());
+            }
+            opts.check_only = true;
+            continue;
+        }
+        let dir = if arg == "--from" {
+            args.next().unwrap_or_default()
+        } else {
+            arg.strip_prefix("--from=")
+                .ok_or_else(|| format!("unexpected argument: {arg}"))?
+        };
+        if dir.trim().is_empty() || dir.starts_with('-') {
+            return Err("--from requires a directory".into());
+        }
+        if opts.from.replace(PathBuf::from(dir)).is_some() {
+            return Err("duplicate --from".into());
+        }
+    }
+    Ok(Some(opts))
+}
 
-    match check_github_release(check_only).await {
+pub async fn run(args: &[String]) {
+    let opts = match parse_args(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            println!("{USAGE}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let result = if let Some(dir) = opts.from {
+        if !dir.join("Cargo.toml").is_file() {
+            eprintln!("not a RustCrawl source directory: {}", dir.display());
+            std::process::exit(2);
+        }
+        update_from_source(&dir, opts.check_only)
+    } else {
+        check_github_release(opts.check_only).await
+    };
+    match result {
         Ok(msg) => println!("{msg}"),
         Err(e) => {
             eprintln!("update failed: {e}");
@@ -37,79 +84,101 @@ pub async fn run(args: &[String]) {
     }
 }
 
-fn update_from_source(dir: &Path, check_only: bool) {
-    if !dir.join("Cargo.toml").exists() {
-        eprintln!("not a RustCrawl source directory: {}", dir.display());
-        std::process::exit(2);
-    }
-    let st = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["fetch", "--quiet", "origin"])
-        .status();
-    if !st.is_ok_and(|s| s.success()) {
-        eprintln!("git fetch failed in {}", dir.display());
-        std::process::exit(1);
-    }
-    let (local, target_ref, remote) = match resolve_revs(dir) {
-        Ok(revs) => revs,
-        Err(e) => {
-            eprintln!("cannot check for updates: {e}");
-            std::process::exit(1);
-        }
-    };
-    println!("local={local} {target_ref}={remote}");
-    if local == remote {
-        println!("already up to date");
-        return;
-    }
+fn update_from_source(dir: &Path, check_only: bool) -> Result<String, String> {
+    let (local, branch, remote) = resolve_revs(dir)?;
     if check_only {
-        println!("update available: {local} -> {remote}");
-        return;
+        return Ok(if local == remote {
+            format!("source up to date ({local})")
+        } else {
+            format!("source differs: {local} -> {remote}")
+        });
     }
-    let pull = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["pull", "--ff-only"])
-        .status();
-    if !pull.is_ok_and(|s| s.success()) {
-        eprintln!("git pull --ff-only failed");
-        std::process::exit(1);
+    verify_checkout(dir, &branch, &local)?;
+    if local != remote {
+        git(dir, &["fetch", "--quiet", "origin", &branch])?;
+        git(dir, &["merge", "--ff-only", &remote])?;
+        // A fast-forward-only merge also succeeds if the checkout is ahead.
+        verify_checkout(dir, &branch, &remote)?;
     }
-    let build = Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--locked")
-        .current_dir(dir)
-        .status();
-    if !build.is_ok_and(|s| s.success()) {
-        eprintln!("cargo build --release --locked failed");
-        std::process::exit(1);
-    }
-    let built = dir.join("target/release/rustcrawl");
-    match std::env::current_exe().and_then(|exe| atomic_install(&built, &exe)) {
-        Ok(exe) => println!("updated {} ({local} -> {remote})", exe.display()),
-        Err(e) => {
-            eprintln!("failed to replace binary: {e}");
-            std::process::exit(1);
-        }
-    }
+    // HEAD cannot tell us whether a previous build or install succeeded.
+    let built = build_binary(dir)?;
+    verify_checkout(dir, &branch, &remote)?;
+    let exe = std::env::current_exe()
+        .and_then(|exe| atomic_install(&built, &exe))
+        .map_err(|e| format!("failed to replace binary: {e}"))?;
+    Ok(format!("installed {} from {remote}", exe.display()))
 }
 
-/// Returns `(local, target_ref, remote)`, failing rather than comparing blanks.
+fn build_binary(dir: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "rustcrawl",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(dir)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cargo build: {e}"))?;
+    if !output.status.success() {
+        return Err("cargo build --release --locked failed".into());
+    }
+    // Cargo configuration can redirect artifacts outside target/release.
+    output
+        .stdout
+        .split(|&b| b == b'\n')
+        .find_map(|line| {
+            let msg: Value = serde_json::from_slice(line).ok()?;
+            if msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "rustcrawl" {
+                return msg["executable"].as_str().map(PathBuf::from);
+            }
+            None
+        })
+        .ok_or_else(|| "cargo did not report a rustcrawl executable".into())
+}
+
+fn verify_checkout(dir: &Path, branch: &str, commit: &str) -> Result<(), String> {
+    if git_out(dir, &["symbolic-ref", "HEAD"])? != branch
+        || git_out(dir, &["rev-parse", "--verify", "HEAD"])? != commit
+    {
+        return Err(format!("expected {branch} at {commit}"));
+    }
+    if !git(dir, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        return Err("source checkout must be clean".into());
+    }
+    Ok(())
+}
+
 fn resolve_revs(dir: &Path) -> Result<(String, String, String), String> {
-    let local = git_out(dir, &["rev-parse", "--short", "HEAD"])?;
-    // `origin/HEAD` is unset in some clones.
-    let target_ref = git_out(
-        dir,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    )
-    .unwrap_or_else(|_| "origin/main".into());
-    let remote = git_out(dir, &["rev-parse", "--short", &target_ref])?;
-    Ok((local, target_ref, remote))
+    let local = git_out(dir, &["rev-parse", "--verify", "HEAD"])?;
+    let head = git_out(dir, &["ls-remote", "--symref", "origin", "HEAD"])?;
+    let mut lines = head.lines();
+    let branch = lines
+        .next()
+        .and_then(|s| s.strip_prefix("ref: "))
+        .and_then(|s| s.strip_suffix("\tHEAD"))
+        .filter(|s| s.starts_with("refs/heads/"))
+        .ok_or("cannot determine origin's default branch")?;
+    let remote = lines
+        .next()
+        .and_then(|s| s.strip_suffix("\tHEAD"))
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("cannot determine origin's HEAD commit")?;
+    Ok((local, branch.into(), remote.into()))
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let text = git(dir, args)?;
+    if text.is_empty() {
+        return Err(format!("git {} returned no output", args.join(" ")));
+    }
+    Ok(text)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let cmd = args.join(" ");
     let out = Command::new("git")
         .arg("-C")
@@ -118,7 +187,7 @@ fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("git {cmd}: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || text.is_empty() {
+    if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git {cmd} failed: {}", err.trim()));
     }
@@ -336,6 +405,43 @@ fn atomic_install(src: &Path, dst: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_are_resolved_before_update() {
+        let parse =
+            |args: &[&str]| parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for args in [
+            &["--from", "repo", "--help"][..],
+            &["-h"],
+            &["--from", "--help"],
+        ] {
+            assert_eq!(parse(args), Ok(None));
+        }
+        for args in [
+            &["--from"][..],
+            &["--from="],
+            &["--from", "--check"],
+            &["--from=--check"],
+            &["--from", ""],
+            &["--from=a", "--from", "b"],
+            &["--check", "--check"],
+            &["--chek"],
+            &["repo"],
+            &["--from=a", "--bogus"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&[]), Ok(Some(Options::default())));
+        let check = Options {
+            check_only: true,
+            from: Some("repo".into()),
+        };
+        assert_eq!(parse(&["--check", "--from", "repo"]), Ok(Some(check)));
+        assert_eq!(
+            parse(&["--from=repo", "--check"]),
+            parse(&["--check", "--from", "repo"])
+        );
+    }
 
     #[test]
     fn calver_is_compared_numerically() {
