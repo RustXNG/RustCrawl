@@ -469,8 +469,15 @@ async fn call_tool(
             .await
             {
                 Ok(doc) => {
-                    let diff =
-                        watches.record(&doc.url, only_main, &doc.xxh64, &doc.sha256, &doc.content);
+                    let diff = watches.record_with_validators(
+                        &doc.url,
+                        only_main,
+                        &doc.xxh64,
+                        &doc.sha256,
+                        &doc.content,
+                        doc.meta.etag,
+                        doc.meta.last_modified,
+                    );
                     text_result(json!({ "diff": diff, "title": doc.meta.title }), false)
                 }
                 Err(e) => text_result(json!({ "error": e }), true),
@@ -569,7 +576,7 @@ async fn fetch_one_doc(
         .get(url, &hdrs, None, None)
         .await
         .map_err(|e| e.to_string())?;
-    match resp.payload {
+    let mut doc = match resp.payload {
         Payload::Html {
             body,
             x_robots,
@@ -609,5 +616,51 @@ async fn fetch_one_doc(
                 .map_err(|e| e.to_string())
         }
         _ => Err("unsupported binary content type".into()),
+    }?;
+    doc.meta.etag = resp.etag;
+    doc.meta.last_modified = resp.last_modified;
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn watch_page_records_validators() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                (
+                    [
+                        ("etag", "\"v2\""),
+                        ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                    ],
+                    axum::response::Html("<p>ok</p>"),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = FetchClient::new(rc_engine::FetchConfig {
+            allow_private_for_tests: true,
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let store = WatchStore::default();
+        let params = json!({"name":"watch_page","arguments":{"url":url}});
+        call_tool(&client, &rustxng_client().unwrap(), &store, None, &params)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.validators(&url, true),
+            (
+                Some("\"v2\"".into()),
+                Some("Thu, 01 Jan 1970 00:00:00 GMT".into())
+            )
+        );
     }
 }

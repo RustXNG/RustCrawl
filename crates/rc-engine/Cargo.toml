@@ -19,7 +19,6 @@ path = "src/lib.rs"
 chrono.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
-futures.workspace = true
 getrandom.workspace = true
 quick-xml.workspace = true
 rc-native.workspace = true

@@ -323,9 +323,15 @@ impl RobotsLru {
         }
     }
 
-    fn get(&self, origin: &str) -> Option<Arc<Robots>> {
+    fn get(&mut self, origin: &str) -> Option<Arc<Robots>> {
         let (ts, ttl, r) = self.map.get(origin)?;
-        (ts.elapsed() < *ttl).then(|| Arc::clone(r))
+        if ts.elapsed() >= *ttl {
+            return None;
+        }
+        let index = self.order.iter().position(|k| k == origin)?;
+        let key = self.order.remove(index)?;
+        self.order.push_back(key);
+        Some(Arc::clone(r))
     }
 
     fn put(&mut self, origin: String, robots: Arc<Robots>, ttl: Duration) {
@@ -557,25 +563,36 @@ impl FetchClient {
                 });
             }
 
-            let content_type = hdr_val(&hdrs, header::CONTENT_TYPE)
-                .unwrap_or_else(|| "text/html; charset=utf-8".into());
+            let content_type =
+                hdr_val(&hdrs, header::CONTENT_TYPE).unwrap_or_else(|| "text/html".into());
             let x_robots = hdrs
-                .get("x-robots-tag")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+                .get_all("x-robots-tag")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .reduce(|mut headers, value| {
+                    headers.push('\n');
+                    headers.push_str(&value);
+                    headers
+                });
             let link = hdrs
                 .get(header::LINK)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = read_capped(resp, self.cfg.max_body_bytes).await?;
+            let bytes = read_capped(resp, self.cfg.max_body_bytes, hop_timeout, false).await?;
             let media = content_type
                 .split(';')
                 .next()
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let payload = if media.contains("html") || media.is_empty() {
+            let payload = if bytes.starts_with(&[0x1f, 0x8b]) {
+                Payload::Binary {
+                    bytes,
+                    content_type,
+                }
+            } else if media.contains("html") || media.is_empty() {
                 Payload::Html {
                     body: decode_body(&bytes, &content_type),
                     content_type,
@@ -609,7 +626,12 @@ impl FetchClient {
 
     pub async fn robots_for(&self, url: &Url) -> Arc<Robots> {
         let origin = url.origin().ascii_serialization();
-        if let Some(hit) = self.robots.lock().expect("robots poisoned").get(&origin) {
+        if let Some(hit) = self
+            .robots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&origin)
+        {
             return hit;
         }
         let robots_url = format!("{origin}/robots.txt");
@@ -621,7 +643,7 @@ impl FetchClient {
         };
         self.robots
             .lock()
-            .expect("robots poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .put(origin, Arc::clone(&parsed), ttl);
         parsed
     }
@@ -660,7 +682,7 @@ impl FetchClient {
             if !status.is_success() {
                 return Ok(None);
             }
-            let bytes = read_capped(resp, ROBOTS_CAP).await?;
+            let bytes = read_capped(resp, ROBOTS_CAP, Duration::from_secs(5), true).await?;
             return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }
         Err(Error::RedirectLimit("robots exceeded redirect cap".into()))
@@ -708,18 +730,30 @@ fn retry_after(hdrs: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-async fn read_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len as usize > max_bytes
+async fn read_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    prefix_only: bool,
+) -> Result<Vec<u8>> {
+    if !prefix_only
+        && let Some(len) = resp.content_length()
+        && len > max_bytes as u64
     {
         return Err(Error::BodyLimit(format!("body exceeds {max_bytes} bytes")));
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| Error::BodyLimit(e.to_string()))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            Error::Timeout(timeout.as_millis() as u64)
+        } else {
+            Error::Network(e.to_string())
+        }
+    })? {
+        if prefix_only && chunk.len() >= max_bytes - out.len() {
+            out.extend_from_slice(&chunk[..max_bytes - out.len()]);
+            break;
+        }
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(Error::BodyLimit(format!("body exceeds {max_bytes} bytes")));
         }
@@ -923,5 +957,117 @@ mod tests {
             other => panic!("expected html payload, got {other:?}"),
         }
         server.await.unwrap();
+    }
+
+    async fn serve_raw(response: Vec<u8>, stall: bool) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert!(sock.read(&mut [0; 2048]).await.unwrap() > 0);
+            sock.write_all(&response).await.unwrap();
+            if stall {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        url
+    }
+    fn local_client() -> FetchClient {
+        FetchClient::new(FetchConfig {
+            allow_private_for_tests: true,
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn absent_content_type_sniffs_shift_jis() {
+        let url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<meta charset=\"shift_jis\">\x82\xa0"
+                .to_vec(),
+            false,
+        )
+        .await;
+        let r = local_client()
+            .get(url.as_str(), &FetchHeaders::default(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(r.payload,Payload::Html{body,..} if body.ends_with('あ')));
+        assert_eq!(
+            decode_body(b"\xef\xbb\xbfabc", "text/html; charset=shift_jis"),
+            "abc"
+        );
+    }
+    #[tokio::test]
+    async fn oversized_robots_keeps_only_prefix() {
+        let body = format!(
+            "User-agent: *\nDisallow: /private\n#{}\nDisallow: /after",
+            "a".repeat(ROBOTS_CAP)
+        );
+        let url = serve_raw(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+            false,
+        )
+        .await;
+        let robots = local_client().robots_for(&url).await;
+        assert!(!robots.is_allowed("/private"));
+        assert!(robots.is_allowed("/after"));
+    }
+    #[tokio::test]
+    async fn read_failures_are_distinct_from_size_limits() {
+        for (len, stall) in [(100, false), (100, true), (999999999, false)] {
+            let url = serve_raw(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\nabc").into_bytes(),
+                stall,
+            )
+            .await;
+            let err = local_client()
+                .get(
+                    url.as_str(),
+                    &FetchHeaders::default(),
+                    None,
+                    Some(Duration::from_millis(300)),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                (len, stall, err),
+                (100, true, Error::Timeout(_))
+                    | (100, false, Error::Network(_))
+                    | (_, false, Error::BodyLimit(_))
+            ));
+        }
+    }
+    #[test]
+    fn cache_hit_refreshes_eviction_order() {
+        let mut lru = RobotsLru::new();
+        for i in 0..MAX_ROBOTS_HOSTS {
+            lru.put(i.to_string(), Arc::default(), ROBOTS_TTL);
+        }
+        assert!(lru.get("0").is_some());
+        lru.put("extra".into(), Arc::default(), ROBOTS_TTL);
+        assert!(lru.get("0").is_some() && lru.get("1").is_none());
+    }
+    #[tokio::test]
+    async fn poisoned_robots_cache_recovers() {
+        let client = local_client();
+        let cache = client.robots.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = cache.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            false,
+        )
+        .await;
+        let first = client.robots_for(&url).await;
+        assert!(first.is_allowed("/") && Arc::ptr_eq(&first, &client.robots_for(&url).await));
     }
 }

@@ -147,6 +147,39 @@ impl Default for ParseOpts<'_> {
     }
 }
 
+fn robots_directives(header: &str) -> (bool, bool) {
+    let (mut noindex, mut nofollow) = (false, false);
+    for hdr in header.lines() {
+        let mut applies = true;
+        for part in hdr.split(',') {
+            let mut directive = part.trim();
+            if let Some((agent, rest)) = directive.split_once(':') {
+                let agent = agent.trim();
+                if ![
+                    "unavailable_after",
+                    "max-snippet",
+                    "max-image-preview",
+                    "max-video-preview",
+                ]
+                .iter()
+                .any(|k| agent.eq_ignore_ascii_case(k))
+                {
+                    applies = agent == "*" || agent.eq_ignore_ascii_case("rustcrawl");
+                    directive = rest.trim();
+                }
+            }
+            if applies {
+                for token in directive.split_ascii_whitespace() {
+                    let none = token.eq_ignore_ascii_case("none");
+                    noindex |= none || token.eq_ignore_ascii_case("noindex");
+                    nofollow |= none || token.eq_ignore_ascii_case("nofollow");
+                }
+            }
+        }
+    }
+    (noindex, nofollow)
+}
+
 /// Parses HTML in a single linear pass using the C11 + AVX2 zero-DOM engine.
 pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result<Document> {
     let ParseOpts {
@@ -161,6 +194,7 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
     let cap = max_bytes.clamp(256, 8 * 1024 * 1024);
     let digest = sha256_hex(html.as_bytes());
 
+    let (header_noindex, header_nofollow) = x_robots_tag.map(robots_directives).unwrap_or_default();
     if mode == ExtractMode::Text {
         let (text, truncated) = rc_native::strip_html_fast(html, cap);
         let fp = rc_native::xxh64(text.as_bytes(), 0);
@@ -169,7 +203,12 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
             url: url.to_string(),
             content: text,
             raw: None,
-            meta: Meta::default(),
+            meta: Meta {
+                robots: x_robots_tag.map(str::to_owned),
+                noindex: header_noindex,
+                nofollow: header_nofollow,
+                ..Default::default()
+            },
             links: Vec::new(),
             follow_links: Vec::new(),
             json_ld: Vec::new(),
@@ -236,21 +275,9 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
         }
     }
 
-    let mut noindex = parsed.noindex;
-    let mut nofollow = parsed.nofollow;
-    let mut robots_raw = parsed.robots;
-    if let Some(hdr) = x_robots_tag {
-        let lower = hdr.to_ascii_lowercase();
-        if lower.contains("noindex") || lower.contains("none") {
-            noindex = true;
-        }
-        if lower.contains("nofollow") || lower.contains("none") {
-            nofollow = true;
-        }
-        if robots_raw.is_empty() {
-            robots_raw = hdr.to_string();
-        }
-    }
+    let noindex = parsed.noindex || header_noindex;
+    let nofollow = parsed.nofollow || header_nofollow;
+    let robots_raw = opt(parsed.robots).or_else(|| x_robots_tag.map(str::to_owned));
     if nofollow {
         follow_links.clear();
     }
@@ -308,7 +335,7 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
             published: opt(parsed.published),
             modified: opt(parsed.modified),
             image,
-            robots: opt(robots_raw),
+            robots: robots_raw,
             feeds,
             alternates,
             next,
@@ -367,6 +394,21 @@ pub fn render_text_document(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let mut truncated = false;
+    let mut fenced = |lang: &str, text: &str| {
+        let fence = dynamic_fence(text);
+        let overhead = 2 * fence.len() + lang.len() + 2;
+        let budget = max_bytes.saturating_sub(overhead);
+        truncated = overhead > max_bytes || text.len() > budget;
+        if overhead > max_bytes {
+            return String::new();
+        }
+        let mut end = budget.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{fence}{lang}\n{}\n{fence}", &text[..end])
+    };
     let mut md = if media == "application/json" || media.ends_with("+json") {
         // Skip pretty-printing large payloads to prevent whitespace amplification.
         let pretty = if body.len() <= 64 * 1024 {
@@ -378,20 +420,18 @@ pub fn render_text_document(
         } else {
             body.to_string()
         };
-        let fence = dynamic_fence(&pretty);
-        format!("{fence}json\n{pretty}\n{fence}")
+        fenced("json", &pretty)
     } else if media == "text/csv" || media == "text/tab-separated-values" || media == "text/tsv" {
         let delim = if media == "text/csv" { ',' } else { '\t' };
         csv_to_markdown(body, delim, max_bytes)
     } else if media == "application/xml" || media == "text/xml" || media.ends_with("+xml") {
-        let fence = dynamic_fence(body);
-        format!("{fence}xml\n{body}\n{fence}")
+        fenced("xml", body)
     } else {
         body.to_string()
     };
 
-    let truncated = md.len() > max_bytes;
-    if truncated {
+    if md.len() > max_bytes {
+        truncated = true;
         let mut end = max_bytes;
         while !md.is_char_boundary(end) {
             end -= 1;
@@ -593,11 +633,13 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             continue;
         }
         if t.starts_with("```") || t.starts_with("~~~") {
-            let fence = &t[..3];
+            let marker = t.as_bytes()[0];
+            let width = t.bytes().take_while(|&b| b == marker).count();
             let mut end = pos;
             while let Some(next) = next_line(&mut pos) {
                 end = pos;
-                if next.trim_start().starts_with(fence) {
+                let close = next.trim();
+                if close.len() >= width && close.bytes().all(|b| b == marker) {
                     break;
                 }
             }
@@ -710,5 +752,57 @@ mod tests {
         let md = csv_to_markdown(csv, ',', 1024 * 1024);
         assert!(md.contains("| alpha, beta | x\\|y |"), "{md}");
         assert!(md.contains("| gamma | he said \"hi\" |"), "{md}");
+    }
+
+    #[test]
+    fn truncated_fences_stay_balanced() {
+        for media in ["application/json", "text/xml"] {
+            for cap in 0..35 {
+                let d = render_text_document("", media, &"あ".repeat(32), cap);
+                assert!(d.truncated && d.content.len() <= cap);
+                assert!(
+                    d.content.is_empty()
+                        || (d.content.starts_with("```") && d.content.ends_with("\n```"))
+                );
+                if cap >= 16 {
+                    assert!(d.content.contains('あ'));
+                }
+            }
+        }
+    }
+    #[test]
+    fn scoped_robots_headers() {
+        for (header, index, follow) in [
+            ("googlebot: noindex, nofollow", false, false),
+            ("googlebot: none, RustCrawl: noindex", true, false),
+            ("*: nofollow, googlebot: none", false, true),
+            ("none", true, true),
+            ("noindexing", false, false),
+            ("googlebot: noindex\nnofollow", false, true),
+        ] {
+            for mode in [ExtractMode::Text, ExtractMode::Markdown] {
+                let doc = parse_html_document(
+                    "https://example.com/",
+                    "<p>text</p>",
+                    ParseOpts {
+                        mode,
+                        x_robots_tag: Some(header),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!((doc.meta.noindex, doc.meta.nofollow), (index, follow));
+            }
+        }
+    }
+    #[test]
+    fn short_fences_do_not_end_code() {
+        for c in ["`", "~"] {
+            let input = "````js\n```\n# still code\n`````".replace('`', c);
+            let chunks = chunk_markdown(&input, 32, 0);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].kind, ChunkKind::Code);
+            assert_eq!(chunks[0].text, input);
+        }
     }
 }
