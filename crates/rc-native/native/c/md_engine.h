@@ -57,6 +57,7 @@ _Static_assert(_Alignof(RcDoc) == 8, "RcDoc alignment differs from the Rust bind
 size_t rc_asm_find_byte(const uint8_t *buf, size_t len, uint8_t needle);
 size_t rc_asm_find_html_delim(const uint8_t *buf, size_t len);
 size_t rc_asm_find_text_break(const uint8_t *buf, size_t len);
+extern size_t rc_asm_find_prose_special(const uint8_t *buf, size_t len);
 void rc_asm_ascii_lower(const uint8_t *src, size_t len, uint8_t *dst);
 uint32_t rc_asm_popcnt_xor64(uint64_t a, uint64_t b);
 float rc_asm_dot_f32(const float *a, const float *b, size_t n);
