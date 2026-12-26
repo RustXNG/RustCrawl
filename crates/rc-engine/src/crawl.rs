@@ -160,25 +160,23 @@ pub async fn run_crawl(
     let max_depth = opts.depth.min(MAX_DEPTH);
     let concurrency = opts.concurrency.clamp(1, 32);
 
-    let in_scope = |cand: &str| -> bool {
-        let Ok(u) = Url::parse(cand) else {
-            return false;
-        };
+    let url_in_scope = |u: &Url| -> bool {
         if !opts.allow_external {
             if opts.allow_subdomains {
-                if !same_or_subdomain(&seed_url, &u) {
+                if !same_or_subdomain(&seed_url, u) {
                     return false;
                 }
-            } else if !same_origin(&seed_url, &u) {
+            } else if !same_origin(&seed_url, u) {
                 return false;
             }
         }
-        let pq = path_and_query(&u);
+        let pq = path_and_query(u);
         if exclude_re.iter().any(|r| r.is_match(&pq)) {
             return false;
         }
         include_re.is_empty() || include_re.iter().any(|r| r.is_match(&pq))
     };
+    let in_scope = |cand: &str| Url::parse(cand).is_ok_and(|u| url_in_scope(&u));
 
     let mut frontier = BinaryHeap::new();
     frontier.push(Entry {
@@ -211,7 +209,8 @@ pub async fn run_crawl(
             .await
         {
             for item in report.urls {
-                if in_scope(&item.url) && seen.insert(item.url.clone()) {
+                if !seen.contains(&item.url) && in_scope(&item.url) {
+                    seen.insert(item.url.clone());
                     frontier.push(Entry {
                         priority: 5_000,
                         depth: 1,
@@ -292,8 +291,9 @@ pub async fn run_crawl(
                 }
                 seen.insert(doc.url.clone());
                 if let Some(canonical) = doc.meta.canonical.as_deref().and_then(normalize)
-                    && in_scope(&canonical)
-                    && let (Ok(page), Ok(target)) = (Url::parse(&doc.url), Url::parse(&canonical))
+                    && let Ok(target) = Url::parse(&canonical)
+                    && url_in_scope(&target)
+                    && let Ok(page) = Url::parse(&doc.url)
                     && same_origin(&page, &target)
                 {
                     seen.insert(canonical.clone());
@@ -329,7 +329,8 @@ pub async fn run_crawl(
                             if seen.len() >= 10_000 {
                                 break;
                             }
-                            if in_scope(&next) && seen.insert(next.clone()) {
+                            if !seen.contains(&next) && in_scope(&next) {
+                                seen.insert(next.clone());
                                 frontier.push(Entry {
                                     priority: 1_000u32.saturating_sub((depth as u32 + 1) * 50),
                                     depth: depth + 1,
@@ -495,15 +496,18 @@ async fn fetch_one(
                 Vec::new(),
             )
         }
-        _ => (
-            PageResult::Error {
-                url: resp.url,
-                depth,
-                code: "body_limit".into(),
-                message: "unsupported binary response".into(),
-            },
-            Vec::new(),
-        ),
+        _ => {
+            let error = Error::UnsupportedMedia("binary response".into());
+            (
+                PageResult::Error {
+                    url: resp.url,
+                    depth,
+                    code: "unsupported_media".into(),
+                    message: error.to_string(),
+                },
+                Vec::new(),
+            )
+        }
     }
 }
 
@@ -660,5 +664,26 @@ mod tests {
             (summary.fetched, summary.duplicates, summary.errors),
             (4, 1, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn binary_responses_report_unsupported_media() {
+        let app = Router::new().route(
+            "/",
+            get(|| async { ([("content-type", "image/png")], "PNG") }),
+        );
+        let (client, url) = site(app).await;
+        let opts = CrawlOpts {
+            use_sitemaps: false,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        run_crawl(&client, &url, &opts, Arc::default(), tx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(PageResult::Error { code, .. }) if code == "unsupported_media"
+        ));
     }
 }

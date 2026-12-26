@@ -13,6 +13,7 @@ pub enum ErrorCode {
     BodyLimit,
     ParseLimit,
     Network,
+    UnsupportedMedia,
 }
 
 #[derive(Debug, Error)]
@@ -38,6 +39,8 @@ pub enum Error {
     ParseLimit(String),
     #[error("network error: {0}")]
     Network(String),
+    #[error("unsupported media: {0}")]
+    UnsupportedMedia(String),
 }
 
 impl Error {
@@ -52,8 +55,25 @@ impl Error {
             Self::BodyLimit(_) => ErrorCode::BodyLimit,
             Self::ParseLimit(_) => ErrorCode::ParseLimit,
             Self::Network(_) => ErrorCode::Network,
+            Self::UnsupportedMedia(_) => ErrorCode::UnsupportedMedia,
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_media_has_a_stable_code() {
+        let err = Error::UnsupportedMedia("image/png".into());
+        assert_eq!(err.code(), ErrorCode::UnsupportedMedia);
+        assert_eq!(err.to_string(), "unsupported media: image/png");
+        assert_eq!(
+            serde_json::to_string(&err.code()).unwrap(),
+            "\"unsupported_media\""
+        );
+    }
+}
