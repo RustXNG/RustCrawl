@@ -112,7 +112,7 @@ impl WatchStore {
 
     /// Returns stored `(etag, last_modified)` validators for conditional revalidation.
     pub fn validators(&self, url: &str, only_main: bool) -> (Option<String>, Option<String>) {
-        let key = format!("{}|{url}", u8::from(only_main));
+        let key = watch_key(url, only_main);
         self.inner
             .read()
             .expect("watch lock poisoned")
@@ -145,7 +145,7 @@ impl WatchStore {
         etag: Option<String>,
         last_modified: Option<String>,
     ) -> DiffEntry {
-        let key = format!("{}|{url}", u8::from(only_main));
+        let key = watch_key(url, only_main);
         let simhash = rc_native::simhash64(content.as_bytes());
         let now = Utc::now().to_rfc3339();
         let preview = utf8_prefix(content, MAX_SNAP_TEXT_BYTES).to_string();
@@ -244,6 +244,13 @@ impl WatchStore {
         }
         entry
     }
+}
+
+// Lookups use the caller's URL, records the fetched one; both must agree.
+fn watch_key(url: &str, only_main: bool) -> String {
+    let parsed = url::Url::parse(url);
+    let url = parsed.as_ref().map_or(url, url::Url::as_str);
+    format!("{}|{url}", u8::from(only_main))
 }
 
 fn save_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -354,6 +361,23 @@ mod tests {
         let r2 = store.record("https://example.com", true, "h2", "s2", "NEW\na\nb\nc\nd");
         assert_eq!(r2.status, DiffStatus::Changed);
         assert_eq!(r2.diff.as_deref(), Some("+ NEW"));
+    }
+
+    #[test]
+    fn validators_match_unnormalized_urls() {
+        let store = WatchStore::new(None);
+        store.record_with_validators(
+            "https://example.com/",
+            true,
+            "h",
+            "s",
+            "text",
+            Some("\"v1\"".into()),
+            Some("date".into()),
+        );
+        let want = (Some("\"v1\"".into()), Some("date".into()));
+        assert_eq!(store.validators("https://example.com", true), want);
+        assert_eq!(store.validators("HTTPS://EXAMPLE.com:443", true), want);
     }
 
     #[test]

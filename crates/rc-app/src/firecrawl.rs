@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{Document, ExtractMode};
-use rc_engine::runs::{RunKind, RunState, WebhookTarget, fire_webhook};
+use rc_engine::runs::{RunFinishGuard, RunKind, RunState, WebhookTarget, fire_webhook};
 use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use serde::Deserialize;
@@ -45,7 +45,7 @@ pub fn router() -> Router<AppState> {
 #[serde(rename_all = "camelCase")]
 struct ScrapeOptions {
     #[serde(default)]
-    formats: Vec<String>,
+    formats: Vec<FormatSpec>,
     #[serde(default = "yes")]
     only_main_content: bool,
     #[serde(default)]
@@ -58,6 +58,31 @@ struct ScrapeOptions {
     wait_for: Option<u64>,
     #[serde(default)]
     actions: Vec<Value>,
+}
+
+/// A `formats` entry: `"markdown"` or `{"type": "markdown", ...}`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum FormatSpec {
+    Name(String),
+    Object {
+        #[serde(rename = "type")]
+        kind: String,
+    },
+}
+
+impl FormatSpec {
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Object { kind: name } => name,
+        }
+    }
+}
+
+impl ScrapeOptions {
+    fn format_names(&self) -> Vec<String> {
+        self.formats.iter().map(|f| f.name().to_string()).collect()
+    }
 }
 
 fn yes() -> bool {
@@ -80,7 +105,7 @@ fn mode_for_formats(formats: &[String]) -> ExtractMode {
     }
 }
 
-fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[&str]) -> Value {
+fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[String]) -> Value {
     let want_all = formats.is_empty();
     let want_md = want_all || formats.iter().any(|f| f == "markdown");
     let want_html = formats.iter().any(|f| f == "html" || f == "rawHtml");
@@ -130,7 +155,7 @@ fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[&str]) -> Va
     meta.insert("xxh64".into(), json!(doc.xxh64));
     meta.insert("simhash64".into(), json!(doc.simhash64));
     data.insert("metadata".into(), Value::Object(meta));
-    let mut all_warnings: Vec<&str> = warnings.to_vec();
+    let mut all_warnings: Vec<&str> = warnings.iter().map(String::as_str).collect();
     if doc.spa_hint {
         all_warnings.push("page appears to require JavaScript rendering (spaHint=true)");
     }
@@ -140,17 +165,23 @@ fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[&str]) -> Va
     Value::Object(data)
 }
 
-fn unsupported_warnings(opts: &ScrapeOptions) -> Vec<&'static str> {
-    let mut w = Vec::new();
-    if opts
-        .formats
-        .iter()
-        .any(|f| f == "screenshot" || f == "screenshot@fullPage")
-    {
-        w.push("screenshot format is not supported without a headless browser");
+fn unsupported_warnings(opts: &ScrapeOptions) -> Vec<String> {
+    let mut w: Vec<String> = Vec::new();
+    for format in &opts.formats {
+        let warning = match format.name() {
+            "markdown" | "html" | "rawHtml" | "links" | "changeTracking" => continue,
+            "screenshot" | "screenshot@fullPage" => {
+                "screenshot format is not supported without a headless browser".into()
+            }
+            // Capped because the warning is repeated on every result.
+            other => format!("format {other:.32?} is not supported and was ignored"),
+        };
+        if w.len() < 8 && !w.contains(&warning) {
+            w.push(warning);
+        }
     }
     if !opts.actions.is_empty() || opts.wait_for.unwrap_or(0) > 0 {
-        w.push("browser actions and waitFor are ignored by the static zero-DOM engine");
+        w.push("browser actions and waitFor are ignored by the static zero-DOM engine".into());
     }
     w
 }
@@ -165,9 +196,10 @@ async fn scrape(
     }
     state.counters.fetch_total.fetch_add(1, Ordering::Relaxed);
     let warnings = unsupported_warnings(&req.opts);
+    let formats = req.opts.format_names();
     let mut fr = FetchReq {
         url: req.url,
-        mode: mode_for_formats(&req.opts.formats),
+        mode: mode_for_formats(&formats),
         only_main: req.opts.only_main_content,
         chunks: false,
         max_bytes: None,
@@ -179,7 +211,7 @@ async fn scrape(
         if_none_match: None,
         if_modified_since: None,
     };
-    let track = req.opts.formats.iter().any(|f| f == "changeTracking");
+    let track = formats.iter().any(|f| f == "changeTracking");
     if track {
         let (etag, lm) = state.watches.validators(&fr.url, fr.only_main);
         fr.if_none_match = etag;
@@ -187,7 +219,7 @@ async fn scrape(
     }
     match fetch_doc(&state, &fr).await {
         Ok((doc, _, true)) => {
-            let mut data = doc_to_firecrawl(&doc, &req.opts.formats, &warnings);
+            let mut data = doc_to_firecrawl(&doc, &formats, &warnings);
             if track {
                 data["changeTracking"] = json!({
                     "changeStatus": "same",
@@ -197,7 +229,7 @@ async fn scrape(
             Json(json!({ "success": true, "data": data })).into_response()
         }
         Ok((doc, _, false)) => {
-            let mut data = doc_to_firecrawl(&doc, &req.opts.formats, &warnings);
+            let mut data = doc_to_firecrawl(&doc, &formats, &warnings);
             if track {
                 let diff = state.watches.record_with_validators(
                     &doc.url,
@@ -272,12 +304,13 @@ async fn batch_scrape(
     state.counters.batch_total.fetch_add(1, Ordering::Relaxed);
     let run_id = id.clone();
     let st = state.clone();
-    let formats = req.opts.formats.clone();
+    let formats = req.opts.format_names();
     let warnings = unsupported_warnings(&req.opts);
     let mode = mode_for_formats(&formats);
     let only_main = req.opts.only_main_content;
     let timeout_ms = req.opts.timeout;
     let custom_headers = req.opts.headers;
+    let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let mut futs = FuturesUnordered::new();
@@ -332,7 +365,7 @@ async fn batch_scrape(
         } else {
             RunState::Done
         };
-        st.runs.finish(&run_id, final_state, total);
+        guard.finish(final_state, total);
         if let Some(wh) = req.webhook
             && let Some(snap) = st.runs.get_page(&run_id, 0, 50)
         {
@@ -390,7 +423,7 @@ async fn crawl(
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
-    let formats = req.scrape_options.formats.clone();
+    let formats = req.scrape_options.format_names();
     let warnings = unsupported_warnings(&req.scrape_options);
     let opts = CrawlOpts {
         pages: req.limit,
@@ -423,6 +456,7 @@ async fn crawl(
     let run_id = id.clone();
     let st = state.clone();
     let seed = req.url;
+    let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::channel::<PageResult>(64);
         let st_rx = st.clone();
@@ -460,7 +494,7 @@ async fn crawl(
                 } else {
                     RunState::Done
                 };
-                st.runs.finish(&run_id, final_state, summary.fetched);
+                guard.finish(final_state, summary.fetched);
                 if let Some(wh) = req.webhook {
                     let ev = if cancelled {
                         "crawl.failed"
@@ -474,7 +508,7 @@ async fn crawl(
                 let (_, code, msg) = map_err(&e);
                 st.runs
                     .push_error(&run_id, json!({ "url": seed, "code": code, "error": msg }));
-                st.runs.finish(&run_id, RunState::Failed, 0);
+                guard.finish(RunState::Failed, 0);
             }
         }
     });
@@ -693,7 +727,8 @@ async fn search(
         })
         .collect();
     if let Some(opts) = req.scrape_options {
-        let mode = mode_for_formats(&opts.formats);
+        let formats = opts.format_names();
+        let mode = mode_for_formats(&formats);
         let warnings = unsupported_warnings(&opts);
         let sem = Arc::new(tokio::sync::Semaphore::new(6));
         let mut futs = FuturesUnordered::new();
@@ -703,7 +738,7 @@ async fn search(
             };
             let s = state.clone();
             let sem_c = sem.clone();
-            let fmts = opts.formats.clone();
+            let fmts = formats.clone();
             let only_main = opts.only_main_content;
             let timeout_ms = opts.timeout;
             futs.push(async move {
@@ -842,4 +877,37 @@ async fn extract(
         }
     }
     Json(json!({ "success": true, "data": extracted })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_formats_are_accepted_and_unsupported_ones_warn() {
+        let req: ScrapeReq = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "formats": [
+                { "type": "markdown" },
+                "links",
+                { "type": "json", "schema": {} },
+                "summary",
+                { "type": "screenshot", "fullPage": true },
+            ],
+        }))
+        .unwrap();
+        let names = req.opts.format_names();
+        assert_eq!(
+            names,
+            ["markdown", "links", "json", "summary", "screenshot"]
+        );
+        let warnings = unsupported_warnings(&req.opts);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("\"json\""));
+        assert!(warnings[1].contains("\"summary\""));
+        assert!(warnings[2].contains("screenshot"));
+        let data = doc_to_firecrawl(&Document::default(), &names, &warnings);
+        assert!(data.get("markdown").is_some() && data.get("links").is_some());
+        assert!(data["warning"].as_str().unwrap().contains("json"));
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,15 +10,16 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{Document, ExtractMode, ParseOpts, parse_html_document, render_text_document};
-use rc_engine::runs::{RunKind, RunState, WebhookTarget, fire_webhook};
+use rc_engine::runs::{RunFinishGuard, RunKind, RunState, WebhookTarget, fire_webhook};
 use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{Error, ErrorCode, FetchHeaders, Payload};
@@ -34,6 +36,8 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_BATCH: usize = 256;
 const DEFAULT_MAX_BYTES: usize = 1024 * 1024;
 const HARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+// Set only by `stamp_peer_ip`, which discards any client-supplied value.
+const PEER_IP_HEADER: &str = "x-rustcrawl-peer-ip";
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -58,7 +62,48 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(firecrawl::router())
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(stamp_peer_ip))
         .with_state(state)
+}
+
+async fn stamp_peer_ip(mut req: Request, next: Next) -> Response {
+    req.headers_mut().remove(PEER_IP_HEADER);
+    if let Some(&ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
+        && let Ok(value) = HeaderValue::from_str(&peer.ip().to_string())
+    {
+        req.headers_mut().insert(PEER_IP_HEADER, value);
+    }
+    next.run(req).await
+}
+
+fn auth_failure_bucket(state: &AppState, headers: &HeaderMap) -> String {
+    // The last hop is the one our proxy appended; earlier entries are client-controlled.
+    let forwarded = state
+        .trust_proxy_headers
+        .then(|| headers.get_all("x-forwarded-for").iter().next_back())
+        .flatten()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit(',').next());
+    let ip = forwarded
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .or_else(|| headers.get(PEER_IP_HEADER)?.to_str().ok()?.parse().ok());
+    match ip.map(|ip| ip.to_canonical()) {
+        // One IPv6 client usually controls a whole /64.
+        Some(IpAddr::V6(v6)) => {
+            format!("ip:{}/64", Ipv6Addr::from_bits(v6.to_bits() & (!0 << 64)))
+        }
+        Some(ip) => format!("ip:{ip}"),
+        None => "ip:local".into(),
+    }
+}
+
+fn rate_limited(wait: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, wait.to_string())],
+        Json(json!({ "code": "rate_limited", "message": "rate limit exceeded", "retry_after": wait })),
+    )
+        .into_response()
 }
 
 fn host_is_allowed_no_auth(state: &AppState, headers: &HeaderMap) -> bool {
@@ -101,14 +146,19 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
             "ip:local".into()
         }
     } else {
-        let got = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                let (scheme, tok) = v.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
-            });
-        match got.and_then(|s| state.auth.verify(s)) {
+        let supplied = headers.get(header::AUTHORIZATION);
+        let got = supplied.and_then(|v| v.to_str().ok()).and_then(|v| {
+            let (scheme, tok) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+        });
+        let id = got.and_then(|s| state.auth.verify(s));
+        // A request without credentials is not a guess and does not count.
+        let succeeded = id.is_some() || supplied.is_none();
+        let bucket = auth_failure_bucket(state, headers);
+        if let Err(wait) = state.limiter.check_auth(&bucket, succeeded) {
+            return Some(rate_limited(wait));
+        }
+        match id {
             Some(id) => id,
             None => {
                 return Some(err_resp(
@@ -119,17 +169,7 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
             }
         }
     };
-    if let Err(wait) = state.limiter.check(&bucket) {
-        return Some(
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, wait.to_string())],
-                Json(json!({ "code": "rate_limited", "message": "rate limit exceeded", "retry_after": wait })),
-            )
-                .into_response(),
-        );
-    }
-    None
+    state.limiter.check(&bucket).err().map(rate_limited)
 }
 
 pub(crate) fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -548,6 +588,7 @@ async fn batch_post(
     };
     let run_id = id.clone();
     let st = state.clone();
+    let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
         let mut futs = FuturesUnordered::new();
@@ -608,7 +649,7 @@ async fn batch_post(
         } else {
             RunState::Done
         };
-        st.runs.finish(&run_id, final_state, total);
+        guard.finish(final_state, total);
         if let Some(wh) = req.webhook
             && let Some(snap) = st.runs.get_page(&run_id, 0, 50)
         {
@@ -677,6 +718,31 @@ pub(crate) fn validate_crawl(seed: &str, opts: &CrawlOpts) -> Result<(), Error> 
     Ok(())
 }
 
+/// Forwards pages as NDJSON, cancelling the crawl once the client disconnects.
+async fn forward_pages(
+    mut rx: mpsc::Receiver<PageResult>,
+    out: &mpsc::Sender<String>,
+    cancel: &AtomicBool,
+) {
+    let forward = async {
+        while let Some(item) = rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&item)
+                && out.send(format!("{line}\n")).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = forward => {}
+        _ = out.closed() => {}
+    }
+    if out.is_closed() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    // Returning drops `rx`, so a crawl blocked on a full channel can exit.
+}
+
 async fn crawl_post(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -708,21 +774,16 @@ async fn crawl_post(
     }
 
     if wants_ndjson(&headers, req.stream) {
-        let (tx, mut rx) = mpsc::channel::<PageResult>(64);
+        let (tx, rx) = mpsc::channel::<PageResult>(64);
         let (out_tx, out_rx) = mpsc::channel::<String>(64);
         let client = state.client.clone();
         let seed = req.url;
         let cancel = Arc::new(AtomicBool::new(false));
         tokio::spawn(async move {
+            let flag = cancel.clone();
             let handle =
-                tokio::spawn(async move { run_crawl(&client, &seed, &opts, cancel, tx).await });
-            while let Some(item) = rx.recv().await {
-                if let Ok(line) = serde_json::to_string(&item)
-                    && out_tx.send(format!("{line}\n")).await.is_err()
-                {
-                    break;
-                }
-            }
+                tokio::spawn(async move { run_crawl(&client, &seed, &opts, flag, tx).await });
+            forward_pages(rx, &out_tx, &cancel).await;
             if let Ok(Ok(summary)) = handle.await {
                 let _ = out_tx
                     .send(format!(
@@ -749,6 +810,7 @@ async fn crawl_post(
     let run_id = id.clone();
     let st = state.clone();
     let seed = req.url;
+    let guard = RunFinishGuard::new(state.runs.clone(), id.clone());
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::channel::<PageResult>(64);
         let st_rx = st.clone();
@@ -791,7 +853,7 @@ async fn crawl_post(
                 } else {
                     RunState::Done
                 };
-                st.runs.finish(&run_id, final_state, summary.fetched);
+                guard.finish(final_state, summary.fetched);
                 if let Some(wh) = req.webhook {
                     let ev = if cancelled {
                         "crawl.cancelled"
@@ -807,7 +869,7 @@ async fn crawl_post(
                     &run_id,
                     json!({ "url": seed, "code": code, "message": msg }),
                 );
-                st.runs.finish(&run_id, RunState::Failed, 0);
+                guard.finish(RunState::Failed, 0);
             }
         }
     });
@@ -1146,11 +1208,9 @@ async fn run_stream(
         return err_resp(StatusCode::NOT_FOUND, "not_found", "run not found");
     };
     if let Some(st) = terminal {
-        let data = serde_json::to_string(&rc_engine::runs::RunEvent::Finished {
-            state: st,
-            total: 0,
-        })
-        .unwrap_or_default();
+        let total = state.runs.get_page(&id, 0, 0).map_or(0, |s| s.total);
+        let data = serde_json::to_string(&rc_engine::runs::RunEvent::Finished { state: st, total })
+            .unwrap_or_default();
         return Sse::new(stream::once(async move {
             Ok::<_, Infallible>(Event::default().data(data))
         }))
@@ -1181,4 +1241,77 @@ async fn run_stream(
     )
     .keep_alive(KeepAlive::default())
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ratelimit::{ApiAuth, RateLimiter};
+    use http_body_util::BodyExt;
+    use rc_engine::{FetchClient, FetchConfig, WatchStore};
+    use tower::ServiceExt;
+
+    fn state() -> AppState {
+        let client = FetchClient::new(FetchConfig::default()).unwrap();
+        AppState::new(client, WatchStore::default(), None, None)
+            .with_auth(ApiAuth::from_keys(["good".into()]))
+    }
+
+    async fn status(app: &Router, token: Option<&str>, peer: &str, spoof: &str) -> StatusCode {
+        let mut req = Request::get("/runs").header(PEER_IP_HEADER, spoof);
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let peer: SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn repeated_bad_tokens_lock_out_the_peer_ip() {
+        let app = router(state().with_limiter(RateLimiter::new(Some(3))));
+        let (a, b) = ("192.0.2.1:1000", "192.0.2.2:1000");
+        for _ in 0..5 {
+            assert_eq!(status(&app, None, a, "x").await, StatusCode::UNAUTHORIZED);
+        }
+        for i in 0..3 {
+            // A forged peer header must not select a fresh bucket.
+            let got = status(&app, Some("bad"), a, &format!("198.51.100.{i}")).await;
+            assert_eq!(got, StatusCode::UNAUTHORIZED);
+        }
+        for token in ["bad", "good"] {
+            let got = status(&app, Some(token), a, "x").await;
+            assert_eq!(got, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(status(&app, Some("good"), b, "x").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn finished_stream_reports_the_run_total() {
+        let state = state();
+        let (id, _) = state.runs.try_create(RunKind::Batch, 7).unwrap();
+        state.runs.finish(&id, RunState::Done, 7);
+        let req = Request::get(format!("/runs/{id}/stream"))
+            .header(header::AUTHORIZATION, "Bearer good")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("\"total\":7"));
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_cancels_an_idle_crawl() {
+        let (tx, rx) = mpsc::channel::<PageResult>(1);
+        let (out, out_rx) = mpsc::channel::<String>(1);
+        drop(out_rx);
+        let cancel = AtomicBool::new(false);
+        let idle = forward_pages(rx, &out, &cancel);
+        tokio::time::timeout(Duration::from_secs(1), idle)
+            .await
+            .unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(tx.is_closed());
+    }
 }

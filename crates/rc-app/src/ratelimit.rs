@@ -68,6 +68,8 @@ impl ApiAuth {
 pub struct RateLimiter {
     limit_per_min: Option<u32>,
     buckets: Mutex<HashMap<String, (Instant, u32)>>,
+    // Kept apart so failed logins cannot crowd authenticated keys out of `buckets`.
+    failures: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
 impl RateLimiter {
@@ -83,7 +85,36 @@ impl RateLimiter {
         Self {
             limit_per_min,
             buckets: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Counts failed logins; a locked-out bucket is refused even if `succeeded`.
+    pub fn check_auth(&self, bucket: &str, succeeded: bool) -> Result<(), u64> {
+        let Some(limit) = self.limit_per_min else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let mut map = self.failures.lock().expect("rate limiter poisoned");
+        if let Some(&(since, count)) = map.get(bucket) {
+            let elapsed = now.duration_since(since);
+            if elapsed >= WINDOW {
+                map.remove(bucket);
+            } else if count >= limit {
+                return Err(WINDOW.saturating_sub(elapsed).as_secs().max(1));
+            }
+        }
+        if succeeded {
+            return Ok(());
+        }
+        if map.len() >= MAX_BUCKETS && !map.contains_key(bucket) {
+            map.retain(|_, (ts, _)| now.duration_since(*ts) < WINDOW);
+            if map.len() >= MAX_BUCKETS {
+                return Err(5);
+            }
+        }
+        map.entry(bucket.to_string()).or_insert((now, 0)).1 += 1;
+        Ok(())
     }
 
     /// Returns `Ok(())` when allowed or `Err(retry_after_secs)` when throttled.
