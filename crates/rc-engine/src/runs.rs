@@ -67,13 +67,29 @@ pub struct RunSnapshot {
     pub created_at: String,
 }
 
+// Shared so persist snapshots copy pointers instead of payloads.
+type Values = Arc<Vec<Arc<Value>>>;
+
+#[derive(Serialize)]
+struct PersistSnapshot {
+    id: String,
+    kind: RunKind,
+    state: RunState,
+    count: usize,
+    total: usize,
+    items: Values,
+    errors: Values,
+    truncated: bool,
+    created_at: String,
+}
+
 struct Entry {
     id: String,
     kind: RunKind,
     state: RunState,
     total: usize,
-    items: Vec<Value>,
-    errors: Vec<Value>,
+    items: Values,
+    errors: Values,
     bytes: usize,
     truncated: bool,
     created_at: String,
@@ -119,10 +135,6 @@ impl Default for RunStore {
     }
 }
 
-fn value_bytes(v: &Value) -> usize {
-    serde_json::to_vec(v).map_or(0, |data| data.len())
-}
-
 impl RunStore {
     pub fn new() -> Self {
         Self::with_persist(None)
@@ -142,7 +154,7 @@ impl RunStore {
                     .items
                     .iter()
                     .chain(&snap.errors)
-                    .map(value_bytes)
+                    .map(json_size)
                     .fold(0usize, usize::saturating_add);
                 if sz > MAX_RUN_BYTES || map.contains_key(&snap.id) {
                     continue;
@@ -165,8 +177,8 @@ impl RunStore {
                         kind: snap.kind,
                         state,
                         total: snap.total,
-                        items: snap.items,
-                        errors: snap.errors,
+                        items: share(snap.items),
+                        errors: share(snap.errors),
                         bytes: sz,
                         truncated: snap.truncated,
                         created_at: snap.created_at,
@@ -191,40 +203,14 @@ impl RunStore {
         let Some(path) = self.persist_path.clone() else {
             return;
         };
+        // Only the first requester starts a worker; changes during I/O trigger another pass.
         if self.pending.fetch_add(1, Ordering::AcqRel) != 0 {
             return;
         }
         let store = self.clone();
         let persist = move || loop {
-            // A single writer drains all completions, including arrivals during disk I/O.
             let batch = store.pending.load(Ordering::Acquire);
-            let snaps: Vec<RunSnapshot> = {
-                let s = store.inner.read().unwrap_or_else(|e| e.into_inner());
-                s.order
-                    .iter()
-                    .filter_map(|id| s.map.get(id))
-                    .filter(|e| e.state != RunState::Running)
-                    .map(|e| RunSnapshot {
-                        id: e.id.clone(),
-                        kind: e.kind,
-                        state: e.state,
-                        count: e.items.len(),
-                        total: e.total,
-                        items: e.items.clone(),
-                        errors: e.errors.clone(),
-                        truncated: e.truncated,
-                        created_at: e.created_at.clone(),
-                    })
-                    .collect()
-            };
-            match serde_json::to_vec(&snaps) {
-                Ok(data) => {
-                    if let Err(e) = save_runs_atomic(&path, &data) {
-                        tracing::warn!("run store persist failed: {e}");
-                    }
-                }
-                Err(e) => tracing::warn!("run serialization failed: {e}"),
-            }
+            store.persist_once(&path);
             if store.pending.fetch_sub(batch, Ordering::AcqRel) == batch {
                 break;
             }
@@ -233,6 +219,37 @@ impl RunStore {
             rt.spawn_blocking(persist);
         } else {
             persist();
+        }
+    }
+
+    fn persist_once(&self, path: &Path) {
+        let snaps: Vec<PersistSnapshot> = {
+            // Never panic here: a dead worker would leave `pending` stuck.
+            let s = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            s.order
+                .iter()
+                .filter_map(|id| s.map.get(id))
+                .filter(|e| e.state != RunState::Running)
+                .map(|e| PersistSnapshot {
+                    id: e.id.clone(),
+                    kind: e.kind,
+                    state: e.state,
+                    count: e.items.len(),
+                    total: e.total,
+                    items: Arc::clone(&e.items),
+                    errors: Arc::clone(&e.errors),
+                    truncated: e.truncated,
+                    created_at: e.created_at.clone(),
+                })
+                .collect()
+        };
+        match serde_json::to_vec(&snaps) {
+            Ok(data) => {
+                if let Err(e) = save_runs_atomic(path, &data) {
+                    tracing::warn!("run store persist failed: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("run store serialization failed: {e}"),
         }
     }
 
@@ -259,8 +276,8 @@ impl RunStore {
             kind,
             state: RunState::Running,
             total,
-            items: Vec::new(),
-            errors: Vec::new(),
+            items: Values::default(),
+            errors: Values::default(),
             bytes: 0,
             truncated: false,
             created_at: Utc::now().to_rfc3339(),
@@ -288,7 +305,10 @@ impl RunStore {
     }
 
     fn push(&self, id: &str, value: Value, is_error: bool) {
-        let size = value_bytes(&value);
+        let size = json_size(&value);
+        // Declared before the lock so an unused clone is also dropped outside it.
+        let mut live = self.has_subscribers(id).then(|| value.clone());
+        let value = Arc::new(value);
         let mut s = self.inner.write().expect("run store poisoned");
         let Some(e) = s.map.get_mut(id) else { return };
         if e.state != RunState::Running {
@@ -310,20 +330,38 @@ impl RunStore {
             e.truncated = true;
             return;
         }
+        if e.events.receiver_count() > 0 {
+            // Falls back only if a subscriber joined after the check above.
+            let payload = live.take().unwrap_or_else(|| Value::clone(&value));
+            let _ = e.events.send(if is_error {
+                RunEvent::Error { error: payload }
+            } else {
+                RunEvent::Item { item: payload }
+            });
+        }
         if is_error {
-            let _ = e.events.send(RunEvent::Error {
-                error: value.clone(),
-            });
-            e.errors.push(value);
+            Arc::make_mut(&mut e.errors).push(value);
         } else {
-            let _ = e.events.send(RunEvent::Item {
-                item: value.clone(),
-            });
-            e.items.push(value);
+            Arc::make_mut(&mut e.items).push(value);
             e.total = e.total.max(e.items.len());
         }
         e.bytes += size;
         s.total_bytes += size;
+    }
+
+    fn has_subscribers(&self, id: &str) -> bool {
+        self.inner
+            .read()
+            .expect("run store poisoned")
+            .map
+            .get(id)
+            .is_some_and(|e| e.events.receiver_count() > 0)
+    }
+
+    /// Returns a run's total without cloning its items or errors.
+    pub fn run_total(&self, id: &str) -> Option<usize> {
+        let s = self.inner.read().expect("run store poisoned");
+        s.map.get(id).map(|e| e.total)
     }
 
     pub fn finish(&self, id: &str, state: RunState, total: usize) -> RunState {
@@ -378,17 +416,24 @@ impl RunStore {
         let e = s.map.get(id)?;
         let start = offset.min(e.items.len());
         let end = start.saturating_add(limit).min(e.items.len());
-        Some(RunSnapshot {
+        let items: Vec<Arc<Value>> = e.items[start..end].to_vec();
+        let errors = Arc::clone(&e.errors);
+        let mut page = RunSnapshot {
             id: e.id.clone(),
             kind: e.kind,
             state: e.state,
             count: e.items.len(),
             total: e.total,
-            items: e.items[start..end].to_vec(),
-            errors: e.errors.clone(),
+            items: Vec::new(),
+            errors: Vec::new(),
             truncated: e.truncated,
             created_at: e.created_at.clone(),
-        })
+        };
+        // Deep-clone payloads only after releasing the lock.
+        drop(s);
+        page.items = items.iter().map(|v| Value::clone(v)).collect();
+        page.errors = errors.iter().map(|v| Value::clone(v)).collect();
+        Some(page)
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -458,6 +503,26 @@ impl Drop for RunFinishGuard {
             self.store.abandon(&self.id);
         }
     }
+}
+
+fn share(values: Vec<Value>) -> Values {
+    Arc::new(values.into_iter().map(Arc::new).collect())
+}
+
+// Counts serialized bytes without allocating the encoding.
+fn json_size<T: Serialize + ?Sized>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_or(0, |()| counter.0)
 }
 
 fn save_runs_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -683,5 +748,35 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(store.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn pushes_reach_subscribers_and_persisted_file() {
+        let path = std::env::temp_dir().join(format!("rc-runs-{}.json", gen_id()));
+        let store = RunStore::with_persist(Some(path.clone()));
+        let (id, _) = store.try_create(RunKind::Batch, 0).unwrap();
+        store.push_item(&id, Value::from("before"));
+        let (mut rx, _) = store.subscribe(&id).unwrap();
+        store.push_item(&id, Value::from("after"));
+        store.push_error(&id, Value::from("bad"));
+        assert!(matches!(rx.try_recv(), Ok(RunEvent::Item { item }) if item == "after"));
+        assert!(matches!(rx.try_recv(), Ok(RunEvent::Error { error }) if error == "bad"));
+        assert_eq!(store.run_total(&id), Some(2));
+        assert_eq!(store.run_total("missing"), None);
+        let page = store.get_page(&id, 1, usize::MAX).unwrap();
+        assert_eq!(page.items, ["after"]);
+        store.finish(&id, RunState::Done, 2);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.pending.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let loaded = RunStore::with_persist(Some(path.clone()));
+        let page = loaded.get_page(&id, 0, 10).unwrap();
+        assert_eq!(page.items, ["before", "after"]);
+        assert_eq!(page.errors, ["bad"]);
+        std::fs::remove_file(path).unwrap();
     }
 }

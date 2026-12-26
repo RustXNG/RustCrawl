@@ -53,7 +53,7 @@ const MAX_LCS_LINES: usize = 256;
 
 #[derive(Clone)]
 pub struct WatchStore {
-    inner: Arc<RwLock<BTreeMap<String, StoredSnapshot>>>,
+    inner: Arc<RwLock<BTreeMap<String, Arc<StoredSnapshot>>>>,
     path: Option<PathBuf>,
     pending: Arc<AtomicUsize>,
 }
@@ -69,22 +69,24 @@ impl WatchStore {
         let mut writable = true;
         let initial = match persist_path.as_deref() {
             Some(p) if p.exists() => match std::fs::read(p) {
-                Ok(b) => match serde_json::from_slice::<BTreeMap<String, StoredSnapshot>>(&b) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let mut backup = p.as_os_str().to_owned();
-                        backup.push(format!(
-                            ".corrupt-{}",
-                            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                        ));
-                        tracing::warn!("watch file parse failed: {e}");
-                        if let Err(err) = std::fs::rename(p, backup) {
-                            writable = false;
-                            tracing::warn!("watch backup failed, disabling persistence: {err}");
+                Ok(b) => {
+                    match serde_json::from_slice::<BTreeMap<String, Arc<StoredSnapshot>>>(&b) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let mut backup = p.as_os_str().to_owned();
+                            backup.push(format!(
+                                ".corrupt-{}",
+                                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                            ));
+                            tracing::warn!("watch file parse failed: {e}");
+                            if let Err(err) = std::fs::rename(p, backup) {
+                                writable = false;
+                                tracing::warn!("watch backup failed, disabling persistence: {err}");
+                            }
+                            BTreeMap::new()
                         }
-                        BTreeMap::new()
                     }
-                },
+                }
                 Err(e) => {
                     writable = false;
                     tracing::warn!("watch file read failed: {e}");
@@ -189,8 +191,7 @@ impl WatchStore {
         let preview = utf8_prefix(content, MAX_SNAP_TEXT_BYTES).to_string();
         let truncated_tail = content.len() > MAX_SNAP_TEXT_BYTES;
 
-        let mut map = self.inner.write().expect("watch lock poisoned");
-        let entry = match map.get(&key) {
+        let compare = |prev: Option<&Arc<StoredSnapshot>>| match prev {
             None => DiffEntry {
                 url: url.to_string(),
                 status: DiffStatus::FirstSeen,
@@ -200,35 +201,44 @@ impl WatchStore {
                 diff: None,
             },
             Some(prev) => {
-                let dist = rc_native::hamming64(prev.simhash64, simhash);
                 let same = prev.sha256 == sha256 && prev.xxh64 == xxh64;
-                if same {
-                    DiffEntry {
-                        url: url.to_string(),
-                        status: DiffStatus::Unchanged,
-                        previous_at: Some(prev.recorded_at.clone()),
-                        recorded_at: now.clone(),
-                        hamming_distance: Some(dist),
-                        diff: None,
-                    }
-                } else {
+                let diff = (!same).then(|| {
                     let raw_diff = lcs_unified_diff(&prev.text, &preview);
-                    let diff = if raw_diff.is_empty() && truncated_tail {
+                    if raw_diff.is_empty() && truncated_tail {
                         "(change occurred beyond 64 KiB diff preview window)".to_string()
                     } else {
                         raw_diff
-                    };
-                    DiffEntry {
-                        url: url.to_string(),
-                        status: DiffStatus::Changed,
-                        previous_at: Some(prev.recorded_at.clone()),
-                        recorded_at: now.clone(),
-                        hamming_distance: Some(dist),
-                        diff: Some(diff),
                     }
+                });
+                DiffEntry {
+                    url: url.to_string(),
+                    status: if same {
+                        DiffStatus::Unchanged
+                    } else {
+                        DiffStatus::Changed
+                    },
+                    previous_at: Some(prev.recorded_at.clone()),
+                    recorded_at: now.clone(),
+                    hamming_distance: Some(rc_native::hamming64(prev.simhash64, simhash)),
+                    diff,
                 }
             }
         };
+
+        // Diff outside the lock; redo it only if the snapshot changed meanwhile.
+        let prev = self
+            .inner
+            .read()
+            .expect("watch lock poisoned")
+            .get(&key)
+            .cloned();
+        let mut entry = compare(prev.as_ref());
+
+        let mut map = self.inner.write().expect("watch lock poisoned");
+        let current = map.get(&key);
+        if current.map(Arc::as_ptr) != prev.as_ref().map(Arc::as_ptr) {
+            entry = compare(current);
+        }
 
         if !map.contains_key(&key)
             && map.len() >= MAX_WATCH_ENTRIES
@@ -241,7 +251,7 @@ impl WatchStore {
         }
         map.insert(
             key,
-            StoredSnapshot {
+            Arc::new(StoredSnapshot {
                 url: url.to_string(),
                 only_main,
                 xxh64: xxh64.to_string(),
@@ -249,9 +259,9 @@ impl WatchStore {
                 simhash64: simhash,
                 etag,
                 last_modified,
-                recorded_at: now,
+                recorded_at: now.clone(),
                 text: preview,
-            },
+            }),
         );
         drop(map);
         if let Some(path) = self.path.clone()

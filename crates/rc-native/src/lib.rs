@@ -177,17 +177,25 @@ mod ffi {
         }
     }
 
-    pub(crate) fn buf_as_str<'a>(b: &'a RcBuf) -> std::borrow::Cow<'a, str> {
+    fn buf_as_bytes(b: &RcBuf) -> &[u8] {
         if b.data.is_null() || b.len == 0 {
-            return std::borrow::Cow::Borrowed("");
+            return &[];
         }
         // SAFETY: `b.data` is valid for `b.len` initialized bytes until `DocGuard` drops.
-        let slice = unsafe { std::slice::from_raw_parts(b.data, b.len) };
-        String::from_utf8_lossy(slice)
+        unsafe { std::slice::from_raw_parts(b.data, b.len) }
+    }
+
+    pub(crate) fn buf_as_str(b: &RcBuf) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(buf_as_bytes(b))
     }
 
     pub(crate) fn buf_to_string(b: &RcBuf) -> String {
-        buf_as_str(b).into_owned()
+        let bytes = buf_as_bytes(b);
+        // Whole-slice validation is cheaper than the chunked lossy walk for valid output.
+        std::str::from_utf8(bytes).map_or_else(
+            |_| String::from_utf8_lossy(bytes).into_owned(),
+            str::to_owned,
+        )
     }
 
     unsafe extern "C" {
@@ -196,7 +204,6 @@ mod ffi {
         pub(crate) fn rc_asm_find_text_break(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_find_prose_special(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_ascii_lower(src: *const u8, len: usize, dst: *mut u8);
-        pub(crate) fn rc_asm_popcnt_xor64(a: u64, b: u64) -> u32;
         pub(crate) fn rc_asm_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
         pub(crate) fn rc_asm_norm2_f32(a: *const f32, n: usize) -> f32;
         pub(crate) fn rc_c_xxh64(buf: *const u8, len: usize, seed: u64) -> u64;
@@ -436,42 +443,40 @@ pub fn find_prose_special(buf: &[u8]) -> usize {
     scalar::find_prose_special(buf)
 }
 
+/// Below this length the FFI and feature-check overhead outweighs SIMD.
+#[cfg(rc_has_native_kernels)]
+const MIN_FFI_LOWER_LEN: usize = 64;
+
 #[inline]
 pub fn ascii_lower_into(src: &[u8], dst: &mut [u8]) {
     assert!(dst.len() >= src.len(), "dst buffer smaller than src");
     #[cfg(rc_has_native_kernels)]
-    if native_active() {
+    if src.len() >= MIN_FFI_LOWER_LEN && native_active() {
         // SAFETY: `src` is valid for `src.len()` bytes and `dst` is valid for `src.len()` writable bytes.
         unsafe { ffi::rc_asm_ascii_lower(src.as_ptr(), src.len(), dst.as_mut_ptr()) };
         return;
     }
-    scalar::ascii_lower(src, &mut dst[..src.len()]);
+    let dst = &mut dst[..src.len()];
+    dst.copy_from_slice(src);
+    dst.make_ascii_lowercase();
 }
 
 #[inline]
 pub fn ascii_lower_in_place(buf: &mut [u8]) {
     #[cfg(rc_has_native_kernels)]
-    if native_active() {
+    if buf.len() >= MIN_FFI_LOWER_LEN && native_active() {
         let len = buf.len();
         let ptr = buf.as_mut_ptr();
         // SAFETY: byte-independent loop supports in-place operation.
         unsafe { ffi::rc_asm_ascii_lower(ptr, len, ptr) };
         return;
     }
-    for b in buf {
-        if b.is_ascii_uppercase() {
-            *b |= 0x20;
-        }
-    }
+    buf.make_ascii_lowercase();
 }
 
 #[inline]
 pub fn hamming64(a: u64, b: u64) -> u32 {
-    #[cfg(rc_has_native_kernels)]
-    if native_active() {
-        // SAFETY: `native_active` gates x86_64 popcnt; portable kernel needs no ISA check.
-        return unsafe { ffi::rc_asm_popcnt_xor64(a, b) };
-    }
+    // Not worth an FFI call: the dispatch costs more than the popcount.
     (a ^ b).count_ones()
 }
 
@@ -591,9 +596,14 @@ fn scalar_simhash64(buf: &[u8]) -> u64 {
             while i < buf.len() && buf[i] < 0x80 && !is_sep(buf[i]) {
                 i += 1;
             }
-            let token = buf[start..i.min(start + MAX_TOKEN)].to_ascii_lowercase();
-            if token.len() >= 2 {
-                add_hash(scalar_xxh64(&token, SEED));
+            let raw = &buf[start..i.min(start + MAX_TOKEN)];
+            if raw.len() >= 2 {
+                // Stack buffer keeps the per-token path allocation-free.
+                let mut token = [0u8; MAX_TOKEN];
+                let token = &mut token[..raw.len()];
+                token.copy_from_slice(raw);
+                token.make_ascii_lowercase();
+                add_hash(scalar_xxh64(token, SEED));
             }
         }
     }

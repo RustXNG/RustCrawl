@@ -1,27 +1,23 @@
 use url::Url;
 
 pub fn is_tracking_param(name: &str) -> bool {
-    let mut lower = name.as_bytes().to_vec();
-    rc_native::ascii_lower_in_place(&mut lower);
-    lower.starts_with(b"utm_")
-        || matches!(
-            lower.as_slice(),
-            b"fbclid"
-                | b"gclid"
-                | b"msclkid"
-                | b"mc_cid"
-                | b"mc_eid"
-                | b"yclid"
-                | b"ref_src"
-                | b"igshid"
-                | b"_ga"
-                | b"mkt_tok"
-                | b"_hsenc"
-        )
+    const EXACT: [&str; 11] = [
+        "fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "yclid", "ref_src", "igshid", "_ga",
+        "mkt_tok", "_hsenc",
+    ];
+    name.as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"utm_"))
+        || EXACT.iter().any(|k| name.eq_ignore_ascii_case(k))
 }
 
 /// Normalizes an HTTP(S) URL by removing fragments, credentials, and tracking parameters.
 pub fn normalize(raw: &str) -> Option<String> {
+    normalize_url(raw).map(String::from)
+}
+
+// For callers that also inspect the URL, avoiding a second parse.
+pub(crate) fn normalize_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -44,7 +40,7 @@ pub fn normalize(raw: &str) -> Option<String> {
             pairs.extend_pairs(kept.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
     }
-    Some(url.to_string())
+    Some(url)
 }
 
 pub fn same_origin(a: &Url, b: &Url) -> bool {

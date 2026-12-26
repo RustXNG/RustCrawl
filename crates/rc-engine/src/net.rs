@@ -25,6 +25,8 @@ const MAX_ROBOTS_HOSTS: usize = 512;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
 const RETRY_JITTER_MS: u64 = 100;
+const DNS_TTL: Duration = Duration::from_secs(30);
+const MAX_DNS_ENTRIES: usize = 512;
 
 /// CIDR network prefix (IPv4 or IPv6) for operator-trusted egress allowlists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,15 +288,50 @@ pub fn validate_public_url_with_cidrs(raw: &str, allowed_cidrs: &[IpNet]) -> Res
     Ok(url)
 }
 
+/// Caches policy-approved addresses only, so a hit needs no re-validation.
+#[derive(Default)]
+struct DnsCache(Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>);
+
+impl DnsCache {
+    fn get(&self, host: &str) -> Option<Vec<SocketAddr>> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(host)
+            .filter(|(at, _)| at.elapsed() < DNS_TTL)
+            .map(|(_, addrs)| addrs.clone())
+    }
+
+    fn put(&self, host: String, addrs: Vec<SocketAddr>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_DNS_ENTRIES && !map.contains_key(&host) {
+            map.retain(|_, (at, _)| at.elapsed() < DNS_TTL);
+            if map.len() >= MAX_DNS_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(host, (Instant::now(), addrs));
+    }
+}
+
 struct PolicyResolver {
     allowed_cidrs: Arc<[IpNet]>,
+    cache: Arc<DnsCache>,
 }
 
 impl Resolve for PolicyResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         let allowed = Arc::clone(&self.allowed_cidrs);
+        let cache = Arc::clone(&self.cache);
         Box::pin(async move {
+            if let Some(hit) = cache.get(&host) {
+                let iter: Addrs = Box::new(hit.into_iter());
+                return Ok(iter);
+            }
             let addrs = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
@@ -307,6 +344,7 @@ impl Resolve for PolicyResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
+            cache.put(host, global.clone());
             let iter: Addrs = Box::new(global.into_iter());
             Ok(iter)
         })
@@ -427,6 +465,7 @@ impl FetchClient {
         if !cfg.allow_private_for_tests && !cfg.allow_private_proxy {
             b = b.dns_resolver(Arc::new(PolicyResolver {
                 allowed_cidrs: Arc::from(cfg.allowed_cidrs.as_slice()),
+                cache: Arc::default(),
             }));
         }
         let client = b
@@ -656,7 +695,7 @@ impl FetchClient {
                 }
             } else if media.contains("html") || media.is_empty() {
                 Payload::Html {
-                    body: decode_body(&bytes, &content_type),
+                    body: decode_body_owned(bytes, &content_type),
                     content_type,
                     x_robots,
                     link,
@@ -664,7 +703,7 @@ impl FetchClient {
             } else if media.starts_with("text/") || media.contains("json") || media.contains("xml")
             {
                 Payload::Text {
-                    body: decode_body(&bytes, &content_type),
+                    body: decode_body_owned(bytes, &content_type),
                     content_type,
                 }
             } else {
@@ -859,7 +898,8 @@ async fn read_capped(
     {
         return Err(Error::BodyLimit(format!("body exceeds {max_bytes} bytes")));
     }
-    let mut out = Vec::new();
+    let expected = resp.content_length().unwrap_or(0).min(max_bytes as u64);
+    let mut out = Vec::with_capacity(expected as usize);
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         if e.is_timeout() {
             Error::Timeout(timeout.as_millis() as u64)
@@ -880,13 +920,29 @@ async fn read_capped(
 }
 
 pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
+    body_encoding(bytes, content_type)
+        .decode(bytes)
+        .0
+        .into_owned()
+}
+
+// Moves valid UTF-8 without copying; BOMs and other charsets take the decoder.
+fn decode_body_owned(bytes: Vec<u8>, content_type: &str) -> String {
+    let enc = body_encoding(&bytes, content_type);
+    if enc != encoding_rs::UTF_8 || bytes.starts_with(b"\xef\xbb\xbf") {
+        return enc.decode(&bytes).0.into_owned();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| enc.decode(e.as_bytes()).0.into_owned())
+}
+
+fn body_encoding(bytes: &[u8], content_type: &str) -> &'static encoding_rs::Encoding {
     let label = content_type.split(';').skip(1).find_map(|p| {
         let (k, v) = p.trim().split_once('=')?;
         k.trim()
             .eq_ignore_ascii_case("charset")
             .then(|| v.trim().trim_matches(['"', '\'']))
     });
-    let enc = label
+    label
         .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
         .or_else(|| {
             let media = content_type.split(';').next()?.trim();
@@ -899,8 +955,7 @@ pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
                 None
             }
         })
-        .unwrap_or(encoding_rs::UTF_8);
-    enc.decode(bytes).0.into_owned()
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 fn extract_charset_param(val: &[u8]) -> Option<&'static encoding_rs::Encoding> {
@@ -1254,6 +1309,35 @@ mod tests {
             "abc"
         );
     }
+    #[test]
+    fn owned_decode_matches_borrowed_decode() {
+        let cases: [&[u8]; 5] = [
+            b"plain \xe3\x81\x82",
+            b"\xef\xbb\xbfbom",
+            b"\xff\xfea\x00",
+            b"bad \xff utf8",
+            b"\x82\xa0",
+        ];
+        for bytes in cases {
+            for ct in ["text/html", "text/html; charset=shift_jis"] {
+                assert_eq!(
+                    decode_body_owned(bytes.to_vec(), ct),
+                    decode_body(bytes, ct)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dns_cache_stays_bounded() {
+        let cache = DnsCache::default();
+        for i in 0..=MAX_DNS_ENTRIES {
+            cache.put(i.to_string(), Vec::new());
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), MAX_DNS_ENTRIES);
+        assert!(cache.get(&MAX_DNS_ENTRIES.to_string()).is_some());
+    }
+
     #[tokio::test]
     async fn oversized_robots_keeps_only_prefix() {
         let body = format!(
