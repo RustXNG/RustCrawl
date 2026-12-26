@@ -14,9 +14,13 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub async fn run(args: &[String]) {
     let check_only = args.iter().any(|a| a == "--check");
     let from_dir = args
-        .windows(2)
-        .find(|w| w[0] == "--from")
-        .map(|w| PathBuf::from(&w[1]));
+        .iter()
+        .find_map(|a| a.strip_prefix("--from=").map(PathBuf::from))
+        .or_else(|| {
+            args.windows(2)
+                .find(|w| w[0] == "--from")
+                .map(|w| PathBuf::from(&w[1]))
+        });
 
     if let Some(dir) = from_dir {
         update_from_source(&dir, check_only);

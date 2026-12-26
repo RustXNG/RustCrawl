@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Opt-in egress proxy (`--proxy` / `RUSTCRAWL_PROXY`), `--allow-private-proxy`, and `--allow-cidr` (`RUSTCRAWL_ALLOWED_CIDRS`) network controls
+- Hardened rate-limit `X-Forwarded-For` bucketing (opt-in `--trust-proxy-headers` / `RUSTCRAWL_TRUST_PROXY_HEADERS`) and SPA renderer proxy/SSRF policy
+- Hardened release publishing, expanded CI verification, and fixed `aarch64` release extraction
+- Updated `quick-xml` to `0.43` and Docker builder image to `rust:1.100-bookworm`
+- Added `.gitattributes`, `CHANGELOG.md`, and Discussions link in issue templates
+
 ## 2026.12.24
 
 - Zero-DOM single-pass HTML-to-Markdown engine (`rustcrawl-native`, C11 + x86_64 AVX2/FMA/POPCNT/BMI1/BMI2 with safe Rust fallback and ASan/UBSan CI)

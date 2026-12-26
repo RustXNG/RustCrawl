@@ -154,6 +154,8 @@ curl -sN http://127.0.0.1:8080/search \
   docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rustxng/rustcrawl:latest
   ```
 
+  *（最小構成イメージのため `pdftotext` および `tools/renderer.mjs` 用の Node/Playwright は同梱していません。）*
+
 - **ソース**:
 
   ```bash
@@ -178,6 +180,7 @@ CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `
 | `POST /search` | RustXNG 連携（`full=1`・`relevance_score`・`search_mode`・`explain`・`include_evidence`） |
 | `GET /runs`, `GET` / `DELETE /runs/{id}` | 一覧・ページング・キャンセル（同時 32 件・全体 128 MiB 上限） |
 | `GET /runs/{id}/stream` | SSE 配信（完了時終了・遅延時 `lagged` 通知） |
+| `POST /mcp` | Streamable HTTP MCP エンドポイント（`rustcrawl mcp` stdio と同一ツール） |
 | `GET /health`, `GET /metrics` | 実行環境情報と Prometheus カウンター |
 
 <details>
@@ -185,7 +188,9 @@ CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `
 
 - `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: 任意 Bearer API キー（単一またはカンマ区切り、SHA-256 定数時間比較）。未設定時は DNS リバインディング対策としてループバック / バインド先の `Host` ヘッダーのみ許可します。
 - `RUSTCRAWL_RATE_LIMIT`: 任意レート制限（キー / IP あたり req/分、超過時 `429` + `Retry-After`）。
-- `RUSTCRAWL_RUNS_FILE`: 完了済み非同期ジョブを原子保存する任意パス（`0600`）。
+- `RUSTCRAWL_TRUST_PROXY_HEADERS` / `--trust-proxy-headers`: `X-Forwarded-For` によるレート制限バケット分割を有効化（信頼できるリバースプロキシ背後でのみ使用）。
+- `RUSTCRAWL_PROXY` / `--proxy`, `RUSTCRAWL_ALLOW_PRIVATE_PROXY` / `--allow-private-proxy`, `RUSTCRAWL_ALLOWED_CIDRS` / `--allow-cidr`: オプトインの送信プロキシおよび許可対象 CIDR 設定。
+- `RUSTCRAWL_RUNS_FILE`: 完了済み非同期ジョブを原子保存する任意パス（`0600`）。`/crawl`・`/batch`・`/v1/crawl`・`/v1/batch/scrape` は `x-rustcrawl-sig: sha256=…` HMAC 署名付き `webhook` フィールドにも対応します。
 - `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: `/v1/extract` 用の任意 OpenAI 互換エンドポイント。
 - `RUSTXNG_URL`: `/search`・`/v1/search`・MCP `search_and_read` 用の接続先（専用クライアントで内部ホスト名を解決し、各結果 URL の取得は SSRF 固定クライアント経由）。
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL` に送る任意 Bearer トークン。

@@ -143,6 +143,7 @@ jobs:
               RcDoc doc;
               assert(rc_doc_parse_html(html, sample_len, 1, 4096, &doc) == 0);
               rc_doc_free(&doc);
+              /* Intentional second free to verify idempotency. */
               rc_doc_free(&doc);
               free(html);
 

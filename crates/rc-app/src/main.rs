@@ -25,7 +25,7 @@ fn usage() {
         "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
 \n\
 USAGE:\n\
-  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
+  rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--trust-proxy-headers] [--no-robots]\n\
   rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl crawl <url> [--pages N] [--depth D] [--concurrency C] [--mode markdown|text] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
@@ -40,15 +40,15 @@ ENV:\n\
   RUSTCRAWL_ALLOWED_CIDRS        Optional comma-separated trusted CIDRs (e.g. 198.18.0.0/15)\n\
   RUSTCRAWL_TRUST_PROXY_HEADERS  Set to 1/true to trust X-Forwarded-For for unauthenticated rate-limit buckets\n\
   RUSTCRAWL_TOKEN                Optional Bearer token for HTTP endpoints\n\
-  RUSTCRAWL_KEYS          Optional comma-separated Bearer API keys\n\
-  RUSTCRAWL_RATE_LIMIT    Optional requests/minute per API key or IP\n\
-  RUSTCRAWL_RUNS_FILE     Optional path for persistent async run history\n\
-  RUSTCRAWL_RENDERER_CMD  Optional executable invoked on SPA pages (URL passed as argv[1])\n\
-  RUSTCRAWL_LLM_URL       Optional OpenAI-compatible base URL for /v1/extract\n\
-  RUSTCRAWL_LLM_KEY       Optional Bearer key for RUSTCRAWL_LLM_URL\n\
-  RUSTCRAWL_LLM_MODEL     Optional model name for RUSTCRAWL_LLM_URL\n\
-  RUSTXNG_URL             Optional RustXNG base URL for /search and search_and_read\n\
-  RUSTXNG_TOKEN           Optional Bearer token sent to RUSTXNG_URL\n",
+  RUSTCRAWL_KEYS                 Optional comma-separated Bearer API keys\n\
+  RUSTCRAWL_RATE_LIMIT           Optional requests/minute per API key or IP\n\
+  RUSTCRAWL_RUNS_FILE            Optional path for persistent async run history\n\
+  RUSTCRAWL_RENDERER_CMD         Optional executable invoked on SPA pages (URL passed as argv[1])\n\
+  RUSTCRAWL_LLM_URL              Optional OpenAI-compatible base URL for /v1/extract\n\
+  RUSTCRAWL_LLM_KEY              Optional Bearer key for RUSTCRAWL_LLM_URL\n\
+  RUSTCRAWL_LLM_MODEL            Optional model name for RUSTCRAWL_LLM_URL\n\
+  RUSTXNG_URL                    Optional RustXNG base URL for /search and search_and_read\n\
+  RUSTXNG_TOKEN                  Optional Bearer token sent to RUSTXNG_URL\n",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -154,6 +154,8 @@ curl -sN http://127.0.0.1:8080/search \
   docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rustxng/rustcrawl:latest
   ```
 
+  *(최소 런타임 이미지이므로 `pdftotext` 및 `tools/renderer.mjs`용 Node/Playwright는 포함되지 않습니다.)*
+
 - **소스**:
 
   ```bash
@@ -178,6 +180,7 @@ CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `upd
 | `POST /search` | RustXNG 연동 (`full=1`, `relevance_score`, `search_mode`, `explain`, `include_evidence`) |
 | `GET /runs`, `GET` / `DELETE /runs/{id}` | 목록, 페이지네이션, 취소 (동시 32개, 전체 128 MiB 상한) |
 | `GET /runs/{id}/stream` | SSE 스트림 (완료 시 종료, 지연 시 `lagged` 이벤트) |
+| `POST /mcp` | Streamable HTTP MCP 엔드포인트 (`rustcrawl mcp` stdio와 동일 도구) |
 | `GET /health`, `GET /metrics` | 런타임 정보 및 Prometheus 카운터 |
 
 <details>
@@ -185,7 +188,9 @@ CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `upd
 
 - `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: 선택적 Bearer API 키 (단일 또는 쉼표 구분, SHA-256 상수 시간 비교). 미설정 시 DNS 리바인딩 방지를 위해 루프백 또는 바인드 주소 `Host` 헤더만 허용합니다.
 - `RUSTCRAWL_RATE_LIMIT`: 선택적 요청 제한 (키 / IP당 분당 요청 수, 초과 시 `429` + `Retry-After`).
-- `RUSTCRAWL_RUNS_FILE`: 완료된 비동기 작업 기록을 원자적으로 저장할 선택적 경로 (`0600`).
+- `RUSTCRAWL_TRUST_PROXY_HEADERS` / `--trust-proxy-headers`: `X-Forwarded-For` 기반 요청 제한 버킷 활성화 (신뢰할 수 있는 리버스 프록시 뒤에서만 사용).
+- `RUSTCRAWL_PROXY` / `--proxy`, `RUSTCRAWL_ALLOW_PRIVATE_PROXY` / `--allow-private-proxy`, `RUSTCRAWL_ALLOWED_CIDRS` / `--allow-cidr`: 선택적 송신 프록시 및 허용 대상 CIDR 설정.
+- `RUSTCRAWL_RUNS_FILE`: 완료된 비동기 작업 기록을 원자적으로 저장할 선택적 경로 (`0600`). `/crawl`, `/batch`, `/v1/crawl`, `/v1/batch/scrape`는 `x-rustcrawl-sig: sha256=…` HMAC 서명 `webhook` 필드도 지원합니다.
 - `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: `/v1/extract`용 선택적 OpenAI 호환 엔드포인트.
 - `RUSTXNG_URL`: `/search`, `/v1/search`, MCP `search_and_read`용 주소 (전용 클라이언트로 내부 호스트명을 해석하고 결과 URL 수집은 SSRF 고정 클라이언트 사용).
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL`에 전달할 선택적 Bearer 토큰.

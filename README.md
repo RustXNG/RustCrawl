@@ -154,6 +154,8 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
   docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/rustxng/rustcrawl:latest
   ```
 
+  *(Minimal runtime image: does not bundle `pdftotext` or Node/Playwright for `tools/renderer.mjs`.)*
+
 - **Source**:
 
   ```bash
@@ -178,6 +180,7 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 | `POST /search` | RustXNG metasearch with `full=1`, `relevance_score`, `search_mode`, `explain`, `include_evidence` |
 | `GET /runs`, `GET` / `DELETE /runs/{id}` | List, paginate, or cancel runs (max 32 active, 128 MiB store cap) |
 | `GET /runs/{id}/stream` | SSE event stream (closes on completion; emits `lagged` on drop) |
+| `POST /mcp` | Streamable HTTP MCP endpoint (same tools as `rustcrawl mcp` stdio) |
 | `GET /health`, `GET /metrics` | Capabilities and Prometheus counters |
 
 <details>
@@ -185,7 +188,9 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 
 - `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: optional single or comma-separated Bearer API keys (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
 - `RUSTCRAWL_RATE_LIMIT`: optional per-key / per-IP limit (requests per minute; returns `429` + `Retry-After`).
-- `RUSTCRAWL_RUNS_FILE`: optional path for atomic `0600` persistence of completed async runs.
+- `RUSTCRAWL_TRUST_PROXY_HEADERS` / `--trust-proxy-headers`: opt-in `X-Forwarded-For` rate-limit bucketing (enable only behind a trusted reverse proxy).
+- `RUSTCRAWL_PROXY` / `--proxy`, `RUSTCRAWL_ALLOW_PRIVATE_PROXY` / `--allow-private-proxy`, `RUSTCRAWL_ALLOWED_CIDRS` / `--allow-cidr`: opt-in egress proxy and target CIDR allowlist controls.
+- `RUSTCRAWL_RUNS_FILE`: optional path for atomic `0600` persistence of completed async runs (`/crawl`, `/batch`, `/v1/crawl`, `/v1/batch/scrape` also accept a `webhook` field with `x-rustcrawl-sig: sha256=…` HMAC signing).
 - `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: optional OpenAI-compatible endpoint for `/v1/extract` prompt/schema mode.
 - `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
