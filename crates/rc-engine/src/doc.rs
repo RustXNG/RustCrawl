@@ -16,7 +16,7 @@ pub enum ExtractMode {
     /// Zero-DOM single-pass Markdown, metadata, links, and JSON-LD.
     #[default]
     Markdown,
-    /// Ultra-fast plain text strip without Markdown formatting.
+    /// Plain text with metadata and crawl links.
     Text,
     /// Markdown plus raw HTML retained on the response.
     Full,
@@ -284,6 +284,8 @@ fn robots_directives(header: &str) -> (bool, bool) {
                 {
                     applies = agent == "*" || agent.eq_ignore_ascii_case("rustcrawl");
                     directive = rest.trim();
+                } else {
+                    continue;
                 }
             }
             if applies {
@@ -298,7 +300,7 @@ fn robots_directives(header: &str) -> (bool, bool) {
     (noindex, nofollow)
 }
 
-/// Parses HTML in a single linear pass using the C11 + AVX2 zero-DOM engine.
+/// Extracts content and resolves document links independently of output mode.
 pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result<Document> {
     let ParseOpts {
         mode,
@@ -313,36 +315,12 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
     let digest = sha256_hex(html.as_bytes());
 
     let (header_noindex, header_nofollow) = x_robots_tag.map(robots_directives).unwrap_or_default();
-    if mode == ExtractMode::Text {
-        let (text, truncated) = rc_native::strip_html_fast(html, cap);
-        let fp = rc_native::xxh64(text.as_bytes(), 0);
-        let sh = rc_native::simhash64(text.as_bytes());
-        return Ok(Document {
-            url: url.to_string(),
-            content: text,
-            raw: None,
-            meta: Meta {
-                robots: x_robots_tag.map(str::to_owned),
-                noindex: header_noindex,
-                nofollow: header_nofollow,
-                ..Default::default()
-            },
-            links: Vec::new(),
-            follow_links: Vec::new(),
-            json_ld: Vec::new(),
-            chunks: Vec::new(),
-            xxh64: u64_hex(fp),
-            simhash64: u64_hex(sh),
-            sha256: digest,
-            spa_hint: false,
-            truncated,
-            parse_us: t0.elapsed().as_micros() as u64,
-            meta_refresh: None,
-        });
+    let parsed = if mode == ExtractMode::Text {
+        rc_native::parse_html_to_text(html, only_main, cap)
+    } else {
+        rc_native::parse_html_to_doc(html, only_main, cap)
     }
-
-    let parsed = rc_native::parse_html_to_doc(html, only_main, cap)
-        .map_err(|msg| Error::ParseLimit(msg.to_string()))?;
+    .map_err(|msg| Error::ParseLimit(msg.to_string()))?;
     let spa_hint = parsed.looks_like_spa();
 
     let served = Url::parse(url).ok();
@@ -557,22 +535,59 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
     })
 }
 
+fn link_parts(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped, mut target) = (false, false, false);
+    value.split(move |c| {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            match c {
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+        } else if target {
+            target = c != '>';
+        } else if c == '<' {
+            target = true;
+        } else if c == '"' {
+            quoted = true;
+        } else {
+            return c == delimiter;
+        }
+        false
+    })
+}
+
 fn parse_link_header(header: &str, base: &Url) -> (Option<String>, Option<String>) {
     let mut next = None;
     let mut prev = None;
-    for part in header.split(',') {
-        let Some((target, rest)) = part.split_once(';') else {
+    for part in header.lines().flat_map(|line| link_parts(line, ',')) {
+        let Some((target, params)) = part
+            .trim()
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+        else {
             continue;
         };
-        let target = target.trim().trim_start_matches('<').trim_end_matches('>');
         let Some(url) = resolve_href_fast(base, target) else {
             continue;
         };
-        let lower = rest.to_ascii_lowercase();
-        if lower.contains("rel=\"next\"") || lower.contains("rel=next") {
-            next = Some(url);
-        } else if lower.contains("rel=\"prev\"") || lower.contains("rel=prev") {
-            prev = Some(url);
+        for param in link_parts(params, ';') {
+            let Some((key, value)) = param.split_once('=') else {
+                continue;
+            };
+            if !key.trim().eq_ignore_ascii_case("rel") {
+                continue;
+            }
+            for rel in value.trim().trim_matches('"').split_ascii_whitespace() {
+                if rel.eq_ignore_ascii_case("next") {
+                    next = Some(url.clone());
+                } else if rel.eq_ignore_ascii_case("prev") {
+                    prev = Some(url.clone());
+                }
+            }
+            break;
         }
     }
     (next, prev)
@@ -584,6 +599,17 @@ pub fn render_text_document(
     content_type: &str,
     body: &str,
     max_bytes: usize,
+) -> Document {
+    render_text_document_with_chunks(url, content_type, body, max_bytes, false)
+}
+
+/// Optionally chunks the final, byte-limited text representation.
+pub fn render_text_document_with_chunks(
+    url: &str,
+    content_type: &str,
+    body: &str,
+    max_bytes: usize,
+    include_chunks: bool,
 ) -> Document {
     let t0 = std::time::Instant::now();
     let media = content_type
@@ -608,10 +634,7 @@ pub fn render_text_document(
     let (mut md, mut truncated) = if media == "application/json" || media.ends_with("+json") {
         // Skip pretty-printing large payloads to prevent whitespace amplification.
         let pretty = if body.len() <= 64 * 1024 {
-            serde_json::from_str::<Value>(body)
-                .ok()
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .filter(|s| s.len() <= max_bytes.min(body.len().saturating_mul(4).max(4096)))
+            pretty_print_json_lossless(body, max_bytes.min(body.len().saturating_mul(4).max(4096)))
                 .map_or(Cow::Borrowed(body), Cow::Owned)
         } else {
             Cow::Borrowed(body)
@@ -644,6 +667,11 @@ pub fn render_text_document(
             content_type: Some(content_type.to_string()),
             ..Default::default()
         },
+        chunks: if include_chunks {
+            chunk_markdown(&md, 512, 64)
+        } else {
+            Vec::new()
+        },
         content: md,
         truncated,
         parse_us: t0.elapsed().as_micros() as u64,
@@ -675,6 +703,90 @@ fn dynamic_fence(text: &str) -> String {
 
 const MAX_CSV_COLS: usize = 128;
 const MAX_CSV_ROWS: usize = 500;
+
+/// Re-indents valid JSON verbatim without parsing numbers or reordering keys.
+fn pretty_print_json_lossless(body: &str, max_bytes: usize) -> Option<String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(body).ok()?;
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len().min(max_bytes));
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let push_indent = |out: &mut String, depth: usize| {
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&body[start..i]);
+            }
+            b'{' | b'[' => {
+                out.push(b as char);
+                i += 1;
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if bytes.get(next) == Some(if b == b'{' { &b'}' } else { &b']' }) {
+                    out.push(bytes[next] as char);
+                    i = next + 1;
+                } else {
+                    depth += 1;
+                    out.push('\n');
+                    push_indent(&mut out, depth);
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                out.push('\n');
+                push_indent(&mut out, depth);
+                out.push(b as char);
+                i += 1;
+            }
+            b',' => {
+                out.push_str(",\n");
+                push_indent(&mut out, depth);
+                i += 1;
+            }
+            b':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b',' | b'}' | b']' | b':' | b'{' | b'[' | b'"')
+                {
+                    i += 1;
+                }
+                out.push_str(&body[start..i]);
+            }
+        }
+        if out.len() > max_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
 
 fn push_escaped_cell(out: &mut String, cell: &str) {
     let s = cell.trim();
@@ -719,6 +831,7 @@ fn csv_to_markdown(body: &str, delim: char, max_bytes: usize) -> (String, bool) 
         }
         if row_count == 1 {
             cols = row.len().min(MAX_CSV_COLS);
+            truncated |= row.len() > cols;
             if cols == 0 {
                 row.clear();
                 return false;
@@ -745,6 +858,7 @@ fn csv_to_markdown(body: &str, delim: char, max_bytes: usize) -> (String, bool) 
                 return false;
             }
             out.push('|');
+            truncated |= row.len() > cols;
             for i in 0..cols {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
                 push_escaped_cell(&mut out, cell);
@@ -789,7 +903,11 @@ fn csv_to_markdown(body: &str, delim: char, max_bytes: usize) -> (String, bool) 
             field_start = false;
             saw_quote_or_delim = true;
         } else if c == delim {
-            cells.push(std::mem::take(&mut cur));
+            if cells.len() < MAX_CSV_COLS {
+                cells.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
             field_start = true;
             saw_quote_or_delim = true;
         } else if c == '\r' || c == '\n' {
@@ -1621,5 +1739,61 @@ mod tests {
         );
         assert_eq!(doc.meta.section.as_deref(), Some("Engineering"));
         assert!(doc.content.contains("# Article"));
+    }
+
+    #[test]
+    fn json_bigints_csv_truncation_link_headers_and_text_chunks() {
+        let big = r#"{"name":"a","id":123456789012345678901234567890,"exp":1e5,"u":"\u00e9"}"#;
+        let json_doc = render_text_document_with_chunks(
+            "https://example.com/n",
+            "application/json",
+            big,
+            4096,
+            true,
+        );
+        assert!(
+            json_doc
+                .content
+                .contains("  \"name\": \"a\",\n  \"id\": 123456789012345678901234567890,")
+        );
+        assert!(json_doc.content.contains("\"exp\": 1e5"));
+        assert!(json_doc.content.contains("\"u\": \"\\u00e9\""));
+        assert!(!json_doc.chunks.is_empty());
+
+        let header = (0..129)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let row = (0..129)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let csv_doc = render_text_document(
+            "https://example.com/c.csv",
+            "text/csv",
+            &format!("{header}\n{row}"),
+            64 * 1024,
+        );
+        assert!(csv_doc.truncated);
+
+        let doc = parse_html_document(
+            "https://example.com/docs/page",
+            "<p>ok</p>",
+            ParseOpts {
+                mode: ExtractMode::Text,
+                include_chunks: true,
+                x_robots_tag: Some("index, follow, max-image-preview:none"),
+                link_header: Some(r#"</before>; rel="prev", </items?ids=1,2>; rel="next""#),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!doc.meta.noindex && !doc.meta.nofollow);
+        assert_eq!(doc.meta.prev.as_deref(), Some("https://example.com/before"));
+        assert_eq!(
+            doc.meta.next.as_deref(),
+            Some("https://example.com/items?ids=1,2")
+        );
+        assert!(!doc.chunks.is_empty());
     }
 }

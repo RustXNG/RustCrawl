@@ -30,6 +30,7 @@ impl Robots {
     pub fn parse(text: &str, agent: &str) -> Self {
         let target = agent.to_ascii_lowercase();
         let mut sitemaps = Vec::new();
+        let mut matched_agent = false;
         let mut spec_rules = Vec::new();
         let mut wild_rules = Vec::new();
         let mut spec_delay = None;
@@ -62,7 +63,9 @@ impl Robots {
                         saw_rule = false;
                     }
                     let ua = val.to_ascii_lowercase();
-                    if ua == target || (!target.is_empty() && ua.starts_with(&target)) {
+                    let product = ua.split('/').next().unwrap_or(&ua).trim();
+                    if !target.is_empty() && product == target {
+                        matched_agent = true;
                         group = Group::Spec;
                     } else if ua == "*" && group != Group::Spec {
                         group = Group::Wild;
@@ -102,8 +105,8 @@ impl Robots {
                 _ => {}
             }
         }
-        let (rules, crawl_delay) = if !spec_rules.is_empty() || spec_delay.is_some() {
-            (spec_rules, spec_delay.or(wild_delay))
+        let (rules, crawl_delay) = if matched_agent {
+            (spec_rules, spec_delay)
         } else {
             (wild_rules, wild_delay)
         };
@@ -256,6 +259,18 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn empty_specific_rules_override_wildcards() {
+        let rules = "User-agent: *\nDisallow: /\nCrawl-delay: 2\nUser-agent: RustCrawl\nDisallow:\nUser-agent: RustCrawl-News\nDisallow: /news";
+        let r = Robots::parse(rules, "rustcrawl");
+        assert!(r.is_allowed("/news"));
+        assert_eq!(r.crawl_delay(), None);
+        assert!(!Robots::parse(rules, "example").is_allowed("/news"));
+
+        let versioned = "User-agent: RustCrawl/1.0\nDisallow: /private";
+        assert!(!Robots::parse(versioned, "rustcrawl").is_allowed("/private"));
+    }
+
     #[test]
     fn keeps_long_and_late_rules() {
         let path = format!("/{}", "a".repeat(300));

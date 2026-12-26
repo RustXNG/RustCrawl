@@ -951,6 +951,55 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
     return len;
 }
 
+/* Returns the index past the close matching one already-open <name>, honoring nesting. */
+static size_t find_nested_close(const uint8_t *src, size_t len, size_t from,
+                                const char *name, size_t nlen) {
+    static const char *const RAW[] = { "script", "style", "textarea" };
+    TagAttrs scratch;
+    size_t depth = 1;
+    size_t i = from;
+    while (i < len) {
+        i += inline_find_byte(src + i, len - i, '<');
+        if (i >= len) break;
+        if (i + 4 <= len && memcmp(src + i, "<!--", 4) == 0) {
+            i = skip_comment(src, len, i);
+            continue;
+        }
+        size_t ns = i + 1;
+        bool is_close = ns < len && src[ns] == '/';
+        if (is_close) ns++;
+        if (ns >= len || to_lower(src[ns]) < 'a' || to_lower(src[ns]) > 'z') {
+            i++;
+            continue;
+        }
+        size_t ne = ns;
+        while (ne < len && is_name_char(src[ne])) ne++;
+        bool same = eq_ci(src + ns, ne - ns, name, nlen) && ne < len &&
+                    (src[ne] == '>' || src[ne] == '/' || is_ws(src[ne]));
+        size_t gt = scan_tag_attrs(src, len, ne, &scratch);
+        size_t after = gt < len ? gt + 1 : len;
+        bool self_close = gt > ne && gt < len && src[gt - 1] == '/';
+        if (same) {
+            if (is_close) {
+                if (--depth == 0) return after;
+            } else if (!self_close) {
+                depth++;
+            }
+        } else if (!is_close && !self_close) {
+            /* Markup-like strings in raw text must not change the depth. */
+            for (size_t k = 0; k < sizeof(RAW) / sizeof(RAW[0]); ++k) {
+                if (eq_ci(src + ns, ne - ns, RAW[k], strlen(RAW[k]))) {
+                    size_t cend = after;
+                    after = find_raw_close(src, len, after, RAW[k], ne - ns, &cend);
+                    break;
+                }
+            }
+        }
+        i = after;
+    }
+    return len;
+}
+
 static inline const AttrView *find_attr(const TagAttrs *attrs, const char *name, size_t nlen) {
     for (size_t i = 0; i < attrs->count; ++i) {
         if (eq_ci(attrs->items[i].name, attrs->items[i].nlen, name, nlen)) {
@@ -1083,6 +1132,7 @@ typedef struct ParserState {
     uint32_t header_cols;
     size_t title_meta_len; /* meta-supplied title bytes that <title> text replaces */
     bool seen_title;
+    bool plain; /* emit text without Markdown syntax */
     bool pending_space;
     bool anchor_lead_space;
     bool anchor_has_block;
@@ -1235,7 +1285,8 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
             return;
         }
         size_t rem = len - i;
-        bool esc_pipe = st->cell_depth > 0;
+        bool esc = !st->plain;
+        bool esc_pipe = esc && st->cell_depth > 0;
         if (dst->len + 2 * rem <= dst->limit && buf_reserve(dst, 2 * rem)) {
             uint8_t *out = dst->data + dst->len;
             const uint8_t *p = src + i;
@@ -1243,7 +1294,7 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
             while (p < end) {
                 uint8_t c = *p++;
                 if (!WS_LUT[c]) {
-                    if ((esc_pipe && c == '|') || c == '[' || c == ']' || c == '\\') {
+                    if ((esc_pipe && c == '|') || (esc && (c == '[' || c == ']' || c == '\\'))) {
                         *out++ = '\\';
                     }
                     *out++ = c;
@@ -1270,7 +1321,7 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
                     begin_content(st, dst);
                     if (dst->truncated) break;
                 }
-                if ((esc_pipe && c == '|') || c == '[' || c == ']' || c == '\\') {
+                if ((esc_pipe && c == '|') || (esc && (c == '[' || c == ']' || c == '\\'))) {
                     buf_push_byte(dst, '\\');
                 }
                 buf_push_byte(dst, c);
@@ -1294,7 +1345,7 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
     }
 
     size_t rem = len - i;
-    bool escape_pipe = (st->cell_depth > 0 && dst != &st->doc->title);
+    bool escape_pipe = (st->cell_depth > 0 && dst != &st->doc->title && !st->plain);
     /* Worst case up front, so the loop below never needs a limit check. */
     size_t worst = (escape_pipe ? 2 * rem : rem) + 2;
     if (dst->len + worst <= dst->limit && buf_reserve(dst, worst)) {
@@ -1358,6 +1409,9 @@ static void emit_break(ParserState *st) {
     RcBuf *dst = active_text_buf(st);
     if (st->pre_depth > 0 || st->code_depth > 0 || st->title_depth > 0) {
         buf_push_byte(dst, '\n');
+    } else if (st->cell_depth > 0 && st->plain) {
+        st->pending_space = true;
+        return;
     } else if (st->cell_depth > 0) {
         st->pending_space = false;
         begin_content(st, dst);
@@ -1399,6 +1453,13 @@ static void emit_code_span(ParserState *st, const uint8_t *src, size_t len) {
     if (e <= s) return;
     RcBuf *dst = st->anchor_depth > 0 ? &st->anchor_text : &st->doc->markdown;
     begin_content(st, dst);
+    if (st->plain) {
+        for (size_t i = s; i < e; ++i) {
+            bool eol = src[i] == '\n' || src[i] == '\r';
+            buf_push_byte(dst, eol ? ' ' : src[i]);
+        }
+        return;
+    }
     size_t fence = max_backtick_run(src + s, e - s) + 1;
     bool pad = (src[s] == '`' || src[e - 1] == '`');
     emit_backtick_run(dst, fence);
@@ -1434,6 +1495,11 @@ static void flush_pre(ParserState *st) {
             st->pending_space = true;
             emit_code_span(st, st->pre_buf.data + s, e - s);
             st->pending_space = true;
+        } else if (st->plain) {
+            md_ensure_nl(st, 2);
+            begin_content(st, &st->doc->markdown);
+            md_write(st, st->pre_buf.data + s, e - s);
+            md_ensure_nl(st, 2);
         } else {
             size_t run = max_backtick_run(st->pre_buf.data + s, e - s);
             size_t fence = run >= 3 ? run + 1 : 3;
@@ -1470,13 +1536,13 @@ static void flush_anchor(ParserState *st) {
         bool trail = st->pending_space;
         bool block = st->anchor_has_block;
         st->pending_space = st->anchor_lead_space;
-        if (tlen > 0 || st->anchor_href.len > 0) {
+        if (tlen > 0 || (st->anchor_href.len > 0 && !st->plain)) {
             if (block) {
                 md_ensure_nl(st, 2);
                 st->pending_space = st->anchor_lead_space;
             }
             begin_content(st, &st->doc->markdown);
-            if (tlen > 0 && st->anchor_href.len > 0) {
+            if (tlen > 0 && st->anchor_href.len > 0 && !st->plain) {
                 md_str(st, "[");
                 md_write(st, st->anchor_text.data + s, tlen);
                 md_str(st, "](");
@@ -1545,12 +1611,48 @@ static void set_url_once(ParserState *st, RcBuf *dst, const AttrView *href) {
     }
 }
 
+static void trim_ws(const uint8_t *v, size_t *s, size_t *e) {
+    while (*s < *e && is_ws(v[*s])) ++*s;
+    while (*e > *s && is_ws(v[*e - 1])) --*e;
+}
+
+/* Mirrors `robots_directives` in rc-engine: `agent:` scopes the rest of its line. */
 static void parse_robots_flags(RcDoc *doc, const uint8_t *val, size_t len) {
-    if (contains_ci(val, len, "noindex", 7) || contains_ci(val, len, "none", 4)) {
-        doc->noindex = 1;
-    }
-    if (contains_ci(val, len, "nofollow", 8) || contains_ci(val, len, "none", 4)) {
-        doc->nofollow = 1;
+    static const char *const VALUED[] = {
+        "unavailable_after", "max-snippet", "max-image-preview", "max-video-preview",
+    };
+    bool applies = true;
+    size_t i = 0;
+    while (i < len) {
+        size_t s = i;
+        while (i < len && val[i] != ',' && val[i] != '\n') i++;
+        size_t e = i;
+        bool line_end = i < len && val[i] == '\n';
+        if (i < len) i++;
+        trim_ws(val, &s, &e);
+        const uint8_t *colon = e > s ? memchr(val + s, ':', e - s) : NULL;
+        if (colon) {
+            size_t as = s, ae = (size_t)(colon - val);
+            trim_ws(val, &as, &ae);
+            bool valued = false;
+            for (size_t k = 0; k < sizeof(VALUED) / sizeof(VALUED[0]); ++k) {
+                valued |= eq_ci(val + as, ae - as, VALUED[k], strlen(VALUED[k]));
+            }
+            if (!valued) {
+                applies = eq_ci(val + as, ae - as, "*", 1) ||
+                          eq_ci(val + as, ae - as, "rustcrawl", 9);
+                s = (size_t)(colon - val) + 1;
+            }
+        }
+        while (applies && s < e) {
+            while (s < e && is_ws(val[s])) s++;
+            size_t t = s;
+            while (s < e && !is_ws(val[s])) s++;
+            bool none = eq_ci(val + t, s - t, "none", 4);
+            if (none || eq_ci(val + t, s - t, "noindex", 7)) doc->noindex = 1;
+            if (none || eq_ci(val + t, s - t, "nofollow", 8)) doc->nofollow = 1;
+        }
+        if (line_end) applies = true;
     }
     buf_set_once_decoded(&doc->robots, val, len);
 }
@@ -1624,25 +1726,22 @@ static void handle_link_tag(ParserState *st, const TagAttrs *attrs) {
         set_url_once(st, &doc->canonical, href);
     } else if (contains_ci(rel->val, rel->vlen, "alternate", 9)) {
         const AttrView *hl = find_attr(attrs, "hreflang", 8);
-        if (hl && hl->vlen > 0) {
+        const AttrView *ty = find_attr(attrs, "type", 4);
+        bool lang = hl && hl->vlen > 0;
+        bool feed = ty && (contains_ci(ty->val, ty->vlen, "rss", 3) ||
+                           contains_ci(ty->val, ty->vlen, "atom", 4) ||
+                           contains_ci(ty->val, ty->vlen, "feed+json", 9));
+        if ((!lang && !feed) || !clean_link(st, href->val, href->vlen)) return;
+        if (lang) {
             char head[64];
             size_t n = 0;
             for (size_t i = 0; i < hl->vlen && n + 1 < sizeof(head); ++i) {
                 if (hl->val[i] > 0x20 && hl->val[i] != 0x7F) head[n++] = (char)hl->val[i];
             }
             head[n++] = '\t';
-            if (clean_link(st, href->val, href->vlen)) {
-                push_url_line(st, &doc->alternates, (const uint8_t *)head, n);
-            }
-        } else {
-            const AttrView *ty = find_attr(attrs, "type", 4);
-            if (ty && (contains_ci(ty->val, ty->vlen, "rss", 3) ||
-                       contains_ci(ty->val, ty->vlen, "atom", 4) ||
-                       contains_ci(ty->val, ty->vlen, "feed+json", 9)) &&
-                clean_link(st, href->val, href->vlen)) {
-                push_url_line(st, &doc->feeds, NULL, 0);
-            }
+            push_url_line(st, &doc->alternates, (const uint8_t *)head, n);
         }
+        if (feed) push_url_line(st, &doc->feeds, NULL, 0);
     }
 }
 
@@ -1692,7 +1791,8 @@ static uint32_t *mark_depth(ParserState *st, uint8_t kind) {
 /* Defers the opener until content arrives, so empty elements leave no markers. */
 static void open_mark(ParserState *st, uint8_t kind) {
     Frame *f = push_frame(st, kind);
-    if (!f || skipping(st) || st->pre_depth > 0 || st->code_depth > 0 || st->title_depth > 0) return;
+    if (!f || st->plain || skipping(st)) return;
+    if (st->pre_depth > 0 || st->code_depth > 0 || st->title_depth > 0) return;
     uint32_t *depth = mark_depth(st, kind);
     if (*depth > 0) return;
     ++*depth;
@@ -1718,9 +1818,9 @@ static bool close_mark(ParserState *st, const Frame *f) {
 
 static void close_row(ParserState *st) {
     if (st->table_depth != 1 || skipping(st) || st->row_cols == 0) return;
-    md_str(st, " |");
+    if (!st->plain) md_str(st, " |");
     md_ensure_nl(st, 1);
-    if (st->table_rows == 0) {
+    if (st->table_rows == 0 && !st->plain) {
         st->header_cols = st->row_cols;
         md_str(st, "|");
         for (uint32_t c = 0; c < st->header_cols; ++c) {
@@ -1826,7 +1926,8 @@ static void close_frame(ParserState *st, Frame f) {
     case FR_CELL:
         if (st->cell_depth > 0) st->cell_depth--;
         /* `counter` holds the colspan of a cell that wrote its separator. */
-        if (f.counter > 1 && st->table_depth == 1 && !skipping(st) && !inline_only(st)) {
+        if (f.counter > 1 && st->table_depth == 1 && !st->plain && !skipping(st) &&
+            !inline_only(st)) {
             for (uint32_t c = 1; c < f.counter; ++c) {
                 md_str(st, " | ");
                 st->row_cols++;
@@ -1835,6 +1936,7 @@ static void close_frame(ParserState *st, Frame f) {
         }
         break;
     case FR_DT:
+        if (st->plain) md_ensure_nl(st, 1);
         if (close_mark(st, &f)) {
             buf_push_byte(f.target, ':');
             st->pending_space = true;
@@ -2202,10 +2304,12 @@ static void open_list_item(ParserState *st) {
     }
     st->li_fresh = false;
     md_ensure_nl(st, 1);
-    begin_content(st, &st->doc->markdown);
-    buf_push_bytes(&st->doc->markdown, (const uint8_t *)marker, n);
+    if (!st->plain) {
+        begin_content(st, &st->doc->markdown);
+        buf_push_bytes(&st->doc->markdown, (const uint8_t *)marker, n);
+    }
     st->li_fresh = true;
-    if (push_frame(st, FR_LI)) push_line_prefix(st, "                ", n);
+    if (push_frame(st, FR_LI) && !st->plain) push_line_prefix(st, "                ", n);
 }
 
 static uint32_t parse_colspan(const TagAttrs *attrs) {
@@ -2244,7 +2348,7 @@ static bool srcset_url(ParserState *st, const AttrView *set) {
 }
 
 static void emit_image(ParserState *st, const TagAttrs *attrs) {
-    if (skipping(st) || st->title_depth > 0 || st->code_depth > 0) return;
+    if (st->plain || skipping(st) || st->title_depth > 0 || st->code_depth > 0) return;
     const AttrView *src = find_attr(attrs, "src", 3);
     if (!usable_image_src(src)) {
         const AttrView *lazy = find_attr(attrs, "data-src", 8);
@@ -2336,8 +2440,8 @@ static void free_scratch(ParserState *st) {
     buf_free(&st->url);
 }
 
-int rc_doc_parse_html(const uint8_t *html, size_t len,
-                      int only_main, size_t max_md_bytes, RcDoc *out) {
+static int rc_doc_parse_html_impl(const uint8_t *html, size_t len, int only_main,
+                                  size_t max_md_bytes, RcDoc *out, bool plain_text) {
     memset(out, 0, sizeof(*out));
     size_t md_limit = max_md_bytes > 0 ? max_md_bytes : (4 * 1024 * 1024);
     size_t md_init = len / 2 + 256;
@@ -2366,6 +2470,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
     ParserState st;
     memset(&st, 0, offsetof(ParserState, stack));
     st.doc = out;
+    st.plain = plain_text;
     buf_init(&st.pre_buf, 0, RC_MAX_PRE_BYTES);
     buf_init(&st.code_buf, 0, RC_MAX_INLINE_BYTES);
     buf_init(&st.anchor_href, 0, 3 * RC_MAX_HREF_BYTES);
@@ -2485,7 +2590,9 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             switch (tag_key) {
             case (5U << 8) | 's': is_raw = eq_ci(name, 5, "style", 5); break;
             case (8U << 8) | 'n': is_raw = eq_ci(name, 8, "noscript", 8); break;
-            case (8U << 8) | 't': is_raw = eq_ci(name, 8, "template", 8); break;
+            case (8U << 8) | 't':
+                is_raw = eq_ci(name, 8, "template", 8) || eq_ci(name, 8, "textarea", 8);
+                break;
             case (3U << 8) | 's': is_raw = eq_ci(name, 3, "svg", 3); break;
             case (6U << 8) | 'i': is_raw = eq_ci(name, 6, "iframe", 6); break;
             case (6U << 8) | 'c': is_raw = eq_ci(name, 6, "canvas", 6); break;
@@ -2497,7 +2604,9 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                     size_t cl = nlen < 15 ? nlen : 15;
                     for (size_t k = 0; k < cl; ++k) low[k] = (char)to_lower(name[k]);
                     size_t cend = after;
-                    i = find_raw_close(html, len, after, low, cl, &cend);
+                    i = eq_ci(name, nlen, "template", 8) || eq_ci(name, nlen, "svg", 3)
+                        ? find_nested_close(html, len, after, low, cl)
+                        : find_raw_close(html, len, after, low, cl, &cend);
                 } else {
                     i = after;
                 }
@@ -2568,7 +2677,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                 implicit_close(&st, FR_BIT(FR_P), FR_BIT(FR_TABLE) | FR_BIT(FR_CELL) | FR_BIT(FR_ANCHOR));
                 if (!skipping(&st)) {
                     md_ensure_nl(&st, 2);
-                    if (!inline_only(&st)) {
+                    if (!inline_only(&st) && !st.plain) {
                         begin_content(&st, &out->markdown);
                         buf_push_str(&out->markdown, "---");
                         md_ensure_nl(&st, 2);
@@ -2686,7 +2795,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             if (name[1] >= '1' && name[1] <= '6') {
                 if (!skipping(&st)) {
                     md_ensure_nl(&st, 2);
-                    if (!inline_only(&st)) {
+                    if (!inline_only(&st) && !st.plain) {
                         static const char HASHES[] = "######";
                         begin_content(&st, &out->markdown);
                         buf_push_bytes(&out->markdown, (const uint8_t *)HASHES, (size_t)(name[1] - '0'));
@@ -2811,7 +2920,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
         case (10U << 8) | 'b':
             if (eq_ci(name, 10, "blockquote", 10)) {
                 md_ensure_nl(&st, 2);
-                if (push_frame(&st, FR_QUOTE)) push_line_prefix(&st, "> ", 2);
+                if (push_frame(&st, FR_QUOTE) && !st.plain) push_line_prefix(&st, "> ", 2);
             } else {
                 handled = false;
             }
@@ -2841,9 +2950,9 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
                 uint32_t span = 0;
                 if (st.table_depth == 1 && !skipping(&st) && !inline_only(&st)) {
                     if (st.row_cols == 0) md_ensure_nl(&st, 1);
-                    md_str(&st, st.row_cols == 0 ? "| " : " | ");
+                    if (!st.plain) md_str(&st, st.row_cols == 0 ? "| " : " | ");
+                    st.pending_space = st.plain && st.row_cols > 0;
                     st.row_cols++;
-                    st.pending_space = false;
                     span = parse_colspan(&attrs);
                 }
                 Frame *f = push_frame(&st, FR_CELL);
@@ -2861,7 +2970,7 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
             } else if (eq_ci(name, 2, "dt", 2)) {
                 md_ensure_nl(&st, 1);
                 Frame *f = push_frame(&st, FR_DT);
-                if (f && !skipping(&st) && st.strong_depth == 0 && st.pre_depth == 0 &&
+                if (f && !st.plain && !skipping(&st) && st.strong_depth == 0 && st.pre_depth == 0 &&
                     st.code_depth == 0 && st.title_depth == 0) {
                     st.strong_depth++;
                     f->target = active_text_buf(&st);
@@ -2905,6 +3014,16 @@ int rc_doc_parse_html(const uint8_t *html, size_t len,
 
     free_scratch(&st);
     return 0;
+}
+
+int rc_doc_parse_html(const uint8_t *html, size_t len,
+                      int only_main, size_t max_md_bytes, RcDoc *out) {
+    return rc_doc_parse_html_impl(html, len, only_main, max_md_bytes, out, false);
+}
+
+int rc_doc_parse_html_text(const uint8_t *html, size_t len,
+                           int only_main, size_t max_md_bytes, RcDoc *out) {
+    return rc_doc_parse_html_impl(html, len, only_main, max_md_bytes, out, true);
 }
 
 void rc_doc_free(RcDoc *doc) {
@@ -3048,12 +3167,16 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
                 (eq_ci(src + ns, nlen, "script", 6) ||
                  eq_ci(src + ns, nlen, "style", 5) ||
                  eq_ci(src + ns, nlen, "noscript", 8) ||
-                 eq_ci(src + ns, nlen, "svg", 3))) {
+                 eq_ci(src + ns, nlen, "svg", 3) ||
+                 eq_ci(src + ns, nlen, "template", 8) ||
+                 eq_ci(src + ns, nlen, "textarea", 8))) {
                 char low[16];
                 size_t cl = nlen < 15 ? nlen : 15;
                 for (size_t k = 0; k < cl; ++k) low[k] = (char)to_lower(src[ns + k]);
                 size_t cend = after;
-                i = find_raw_close(src, src_len, after, low, cl, &cend);
+                i = eq_ci(src + ns, nlen, "template", 8) || eq_ci(src + ns, nlen, "svg", 3)
+                    ? find_nested_close(src, src_len, after, low, cl)
+                    : find_raw_close(src, src_len, after, low, cl, &cend);
                 continue;
             }
             if (nlen > 0 && (eq_ci(src + ns, nlen, "p", 1) || eq_ci(src + ns, nlen, "div", 3) ||

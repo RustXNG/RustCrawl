@@ -150,7 +150,15 @@ impl RunStore {
             && let Ok(snaps) = serde_json::from_slice::<Vec<RunSnapshot>>(&bytes)
         {
             for snap in snaps.into_iter().take(MAX_RUNS) {
-                let sz = json_size(&snap.items);
+                let sz = snap
+                    .items
+                    .iter()
+                    .chain(&snap.errors)
+                    .map(json_size)
+                    .fold(0usize, usize::saturating_add);
+                if sz > MAX_RUN_BYTES || map.contains_key(&snap.id) {
+                    continue;
+                }
                 if total_bytes.saturating_add(sz) > MAX_STORE_BYTES {
                     break;
                 }
@@ -217,9 +225,7 @@ impl RunStore {
     fn persist_once(&self, path: &Path) {
         let snaps: Vec<PersistSnapshot> = {
             // Never panic here: a dead worker would leave `pending` stuck.
-            let Ok(s) = self.inner.read() else {
-                return;
-            };
+            let s = self.inner.read().unwrap_or_else(|e| e.into_inner());
             s.order
                 .iter()
                 .filter_map(|id| s.map.get(id))
@@ -291,60 +297,56 @@ impl RunStore {
     }
 
     pub fn push_item(&self, id: &str, item: Value) {
-        let size = json_size(&item);
-        // Declared before the lock so an unused clone is also dropped outside it.
-        let mut live = self.has_subscribers(id).then(|| item.clone());
-        let item = Arc::new(item);
-        let mut s = self.inner.write().expect("run store poisoned");
-        while s.total_bytes.saturating_add(size) > MAX_STORE_BYTES && s.evict_one_terminal() {}
-        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
-        let mut added = false;
-        if let Some(e) = s.map.get_mut(id) {
-            if over_store || e.bytes.saturating_add(size) > MAX_RUN_BYTES {
-                e.truncated = true;
-                return;
-            }
-            e.bytes += size;
-            added = true;
-            if e.events.receiver_count() > 0 {
-                // Falls back only if a subscriber joined after the check above.
-                let item = live.take().unwrap_or_else(|| Value::clone(&item));
-                let _ = e.events.send(RunEvent::Item { item });
-            }
-            Arc::make_mut(&mut e.items).push(item);
-            if e.total < e.items.len() {
-                e.total = e.items.len();
-            }
-        }
-        if added {
-            s.total_bytes += size;
-        }
+        self.push(id, item, false);
     }
 
     pub fn push_error(&self, id: &str, error: Value) {
-        let size = json_size(&error);
-        let mut live = self.has_subscribers(id).then(|| error.clone());
-        let error = Arc::new(error);
+        self.push(id, error, true);
+    }
+
+    fn push(&self, id: &str, value: Value, is_error: bool) {
+        let size = json_size(&value);
+        // Declared before the lock so an unused clone is also dropped outside it.
+        let mut live = self.has_subscribers(id).then(|| value.clone());
+        let value = Arc::new(value);
         let mut s = self.inner.write().expect("run store poisoned");
-        let over_store = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
-        let mut added = false;
-        if let Some(e) = s.map.get_mut(id) {
-            if e.events.receiver_count() > 0 {
-                let error = live.take().unwrap_or_else(|| Value::clone(&error));
-                let _ = e.events.send(RunEvent::Error { error });
-            }
-            if !over_store
-                && e.bytes.saturating_add(size) <= MAX_RUN_BYTES
-                && e.errors.len() < MAX_RUN_ERRORS
-            {
-                e.bytes += size;
-                added = true;
-                Arc::make_mut(&mut e.errors).push(error);
-            }
+        let Some(e) = s.map.get_mut(id) else { return };
+        if e.state != RunState::Running {
+            return;
         }
-        if added {
-            s.total_bytes += size;
+        if e.bytes.saturating_add(size) > MAX_RUN_BYTES
+            || (is_error && e.errors.len() >= MAX_RUN_ERRORS)
+        {
+            e.truncated = true;
+            return;
         }
+        while s.total_bytes.saturating_add(size) > MAX_STORE_BYTES && s.evict_one_terminal() {}
+        let over = s.total_bytes.saturating_add(size) > MAX_STORE_BYTES;
+        let e = s
+            .map
+            .get_mut(id)
+            .expect("running entries cannot be evicted");
+        if over {
+            e.truncated = true;
+            return;
+        }
+        if e.events.receiver_count() > 0 {
+            // Falls back only if a subscriber joined after the check above.
+            let payload = live.take().unwrap_or_else(|| Value::clone(&value));
+            let _ = e.events.send(if is_error {
+                RunEvent::Error { error: payload }
+            } else {
+                RunEvent::Item { item: payload }
+            });
+        }
+        if is_error {
+            Arc::make_mut(&mut e.errors).push(value);
+        } else {
+            Arc::make_mut(&mut e.items).push(value);
+            e.total = e.total.max(e.items.len());
+        }
+        e.bytes += size;
+        s.total_bytes += size;
     }
 
     fn has_subscribers(&self, id: &str) -> bool {
@@ -362,59 +364,51 @@ impl RunStore {
         s.map.get(id).map(|e| e.total)
     }
 
-    pub fn finish(&self, id: &str, state: RunState, total: usize) {
-        {
-            let mut s = self.inner.write().expect("run store poisoned");
-            if let Some(e) = s.map.get_mut(id) {
-                e.state = state;
-                e.total = total.max(e.items.len());
-                let _ = e.events.send(RunEvent::Finished {
-                    state,
-                    total: e.total,
-                });
-            }
-        }
-        self.persist_async();
+    pub fn finish(&self, id: &str, state: RunState, total: usize) -> RunState {
+        self.transition(id, state, Some(total), false)
+            .unwrap_or(state)
     }
 
-    // Runs inside `Drop`, so it must not panic on a poisoned lock.
-    fn abandon(&self, id: &str) {
-        let poisoned = self.inner.is_poisoned();
+    fn transition(
+        &self,
+        id: &str,
+        state: RunState,
+        total: Option<usize>,
+        truncated: bool,
+    ) -> Option<RunState> {
         {
             let mut s = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = s.map.get_mut(id) else {
-                return;
-            };
-            if e.state == RunState::Running {
-                e.state = RunState::Failed;
+            let e = s.map.get_mut(id)?;
+            if e.state != RunState::Running || state == RunState::Running {
+                return Some(e.state);
             }
+            if state == RunState::Cancelled {
+                e.cancel.store(true, Ordering::Relaxed);
+            }
+            e.state = state;
+            e.truncated |= truncated;
+            e.total = total.unwrap_or(e.total).max(e.items.len());
             let _ = e.events.send(RunEvent::Finished {
-                state: e.state,
+                state,
                 total: e.total,
             });
         }
-        if !poisoned {
+        if !self.inner.is_poisoned() {
             self.persist_async();
         }
+        Some(state)
+    }
+
+    fn abandon(&self, id: &str) {
+        self.transition(id, RunState::Failed, None, false);
+    }
+
+    pub fn cancel_state(&self, id: &str) -> Option<RunState> {
+        self.transition(id, RunState::Cancelled, None, false)
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let ok = {
-            let mut s = self.inner.write().expect("run store poisoned");
-            if let Some(e) = s.map.get_mut(id) {
-                e.cancel.store(true, Ordering::Relaxed);
-                if e.state == RunState::Running {
-                    e.state = RunState::Cancelled;
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if ok {
-            self.persist_async();
-        }
-        ok
+        self.cancel_state(id) == Some(RunState::Cancelled)
     }
 
     pub fn get_page(&self, id: &str, offset: usize, limit: usize) -> Option<RunSnapshot> {
@@ -490,9 +484,16 @@ impl RunFinishGuard {
         }
     }
 
-    pub fn finish(mut self, state: RunState, total: usize) {
+    pub fn finish_crawl(mut self, state: RunState, total: usize, truncated: bool) -> RunState {
         self.armed = false;
-        self.store.finish(&self.id, state, total);
+        self.store
+            .transition(&self.id, state, Some(total), truncated)
+            .unwrap_or(state)
+    }
+
+    pub fn finish(mut self, state: RunState, total: usize) -> RunState {
+        self.armed = false;
+        self.store.finish(&self.id, state, total)
     }
 }
 
@@ -661,6 +662,58 @@ pub async fn fire_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_runs_are_immutable() {
+        let store = RunStore::new();
+        let (id, _) = store.try_create(RunKind::Batch, 1).unwrap();
+        let (mut rx, _) = store.subscribe(&id).unwrap();
+        assert!(store.cancel(&id));
+        store.push_item(&id, Value::Null);
+        store.push_error(&id, Value::Null);
+        store.finish(&id, RunState::Done, 2);
+        let snap = store.get_page(&id, 0, 10).unwrap();
+        assert_eq!(snap.state, RunState::Cancelled);
+        assert_eq!((snap.count, snap.errors.len(), snap.total), (0, 0, 1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RunEvent::Finished {
+                state: RunState::Cancelled,
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn concurrent_completions_restore_items_errors_and_totals() {
+        let path = std::env::temp_dir().join(gen_id());
+        let store = RunStore::with_persist(Some(path.clone()));
+        let ids: Vec<_> = (0..16)
+            .map(|_| store.try_create(RunKind::Crawl, 2).unwrap().0)
+            .collect();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut workers = Vec::new();
+        for id in ids.clone() {
+            let s = store.clone();
+            workers.push(rt.spawn_blocking(move || {
+                s.push_item(&id, Value::Bool(true));
+                s.push_error(&id, Value::Null);
+                RunFinishGuard::new(s, id).finish_crawl(RunState::Done, 1, true);
+            }));
+        }
+        for worker in workers {
+            rt.block_on(worker).unwrap();
+        }
+        drop(rt);
+        let restored = RunStore::with_persist(Some(path.clone()));
+        for id in ids {
+            assert!(restored.get_page(&id, 0, 10).unwrap().truncated);
+            assert!(!restored.cancel(&id));
+        }
+        assert!(restored.list().iter().all(|e| e["bytes"] == 8));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn guard_releases_slot_on_panic_and_abort() {

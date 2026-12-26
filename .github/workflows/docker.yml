@@ -189,6 +189,9 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      image: ${{ steps.manifest.outputs.image }}
+      digest: ${{ steps.manifest.outputs.digest }}
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -201,22 +204,17 @@ jobs:
           pattern: container-*
           merge-multiple: true
           path: image-info
-      - name: Create multi-arch manifest
+      - name: Create versioned multi-arch manifest
         id: manifest
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
-          PUSH_LATEST: ${{ github.event_name == 'push' || inputs.push_latest }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           amd64_ref="$(jq -er '.ref' image-info/amd64.json)"
           arm64_ref="$(jq -er '.ref' image-info/arm64.json)"
-          tags=(-t "${image}:${TAG}" -t "${image}:${VERSION}")
-          if [ "$PUSH_LATEST" = "true" ] && [[ "$TAG" != *-* ]]; then
-            tags+=(-t "${image}:latest")
-          fi
-          docker buildx imagetools create "${tags[@]}" "$amd64_ref" "$arm64_ref"
+          docker buildx imagetools create -t "${image}:${TAG}" -t "${image}:${VERSION}" "$amd64_ref" "$arm64_ref"
           digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${image}:${TAG}" | tr -d '"')"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "image=${image}" >> "$GITHUB_OUTPUT"
@@ -227,3 +225,127 @@ jobs:
           subject-name: ${{ steps.manifest.outputs.image }}
           subject-digest: ${{ steps.manifest.outputs.digest }}
           push-to-registry: true
+
+  publish-latest:
+    needs: [verify, manifest]
+    if: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.push_latest)) && !contains(needs.verify.outputs.tag, '-') }}
+    concurrency:
+      group: docker-publish-latest
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote latest tag if current release is newest
+        env:
+          IMAGE: ${{ needs.manifest.outputs.image }}
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          existing_inspect=""
+          if existing_inspect="$(docker buildx imagetools inspect --format '{{json .Image}}' "${IMAGE}:latest" 2>"$err_file")"; then
+            :
+          elif grep -qiE 'not found|manifest unknown|name unknown|no such manifest' "$err_file"; then
+            existing_inspect=""
+            echo "::notice::No existing ${IMAGE}:latest found; treating as first publish."
+          else
+            echo "failed to inspect ${IMAGE}:latest: $(cat "$err_file")" >&2
+            exit 1
+          fi
+          rm -f "$err_file"
+          trap - EXIT
+          stable_tags="$(git tag -l 'v20[0-9][0-9].*')"
+          should_update_latest="$(
+            CURRENT_VERSION="$VERSION" \
+            EXISTING_INSPECT="$existing_inspect" \
+            STABLE_TAGS="$stable_tags" \
+            python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          CALVER_RE = re.compile(r"^20\d{2}\.\d+\.\d+$")
+
+          def parse_calver(raw: str) -> tuple[int, ...]:
+              v = raw.strip().removeprefix("v")
+              if not CALVER_RE.match(v):
+                  raise ValueError(f"invalid stable CalVer: {raw!r}")
+              return tuple(int(part) for part in v.split("."))
+
+          def extract_versions(obj) -> list[str]:
+              found = []
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if k in ("Labels", "labels") and isinstance(v, dict):
+                          ver = v.get("org.opencontainers.image.version")
+                          if isinstance(ver, str) and ver.strip():
+                              found.append(ver.strip())
+                      else:
+                          found.extend(extract_versions(v))
+              elif isinstance(obj, list):
+                  for item in obj:
+                      found.extend(extract_versions(item))
+              return found
+
+          current_raw = os.environ["CURRENT_VERSION"]
+          current = parse_calver(current_raw)
+
+          existing_max = None
+          existing_max_raw = None
+          inspect_raw = os.environ.get("EXISTING_INSPECT", "").strip()
+          if inspect_raw:
+              data = json.loads(inspect_raw)
+              for ver_raw in extract_versions(data):
+                  parsed = parse_calver(ver_raw)
+                  if existing_max is None or parsed > existing_max:
+                      existing_max = parsed
+                      existing_max_raw = ver_raw
+
+          tag_max = None
+          tag_max_raw = None
+          for line in os.environ.get("STABLE_TAGS", "").splitlines():
+              t = line.strip()
+              if not t or "-" in t:
+                  continue
+              if not CALVER_RE.match(t.removeprefix("v")):
+                  continue
+              parsed = parse_calver(t)
+              if tag_max is None or parsed > tag_max:
+                  tag_max = parsed
+                  tag_max_raw = t
+
+          if existing_max is not None and current < existing_max:
+              print(
+                  f"::notice::Skipping latest update: {current_raw} is older than published latest {existing_max_raw}.",
+                  file=sys.stderr,
+              )
+              print("false")
+          elif tag_max is not None and current < tag_max:
+              print(
+                  f"::notice::Skipping latest update: {current_raw} is older than highest stable tag {tag_max_raw}.",
+                  file=sys.stderr,
+              )
+              print("false")
+          else:
+              print("true")
+          PY
+          )"
+          if [ "$should_update_latest" = "true" ]; then
+            docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          fi

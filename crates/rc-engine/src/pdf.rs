@@ -112,11 +112,7 @@ pub async fn extract_pdf_document(
         )));
     }
 
-    let truncated = read_res.len() > cap;
-    let content = String::from_utf8_lossy(&read_res[..utf8_cut(&read_res, cap)])
-        .replace('\x0c', "\n\n---\n\n")
-        .trim()
-        .to_string();
+    let (content, truncated) = format_pdf_text(&read_res, cap);
     let fp = rc_native::xxh64(content.as_bytes(), 0);
     let sh = rc_native::simhash64(content.as_bytes());
     let chunks = if include_chunks {
@@ -147,9 +143,36 @@ pub async fn extract_pdf_document(
     })
 }
 
+fn format_pdf_text(raw: &[u8], cap: usize) -> (String, bool) {
+    let formatted =
+        String::from_utf8_lossy(&raw[..utf8_cut(raw, cap)]).replace('\x0c', "\n\n---\n\n");
+    let text = formatted.trim();
+    let end = utf8_cut(text.as_bytes(), cap);
+    (text[..end].to_owned(), raw.len() > cap || end < text.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_text_respects_final_byte_limit() {
+        let pages = "Page 00\n\x0c".repeat(24);
+        assert_eq!(pages.len(), 216);
+        let (content, truncated) = format_pdf_text(pages.as_bytes(), 256);
+        assert!(truncated);
+        assert_eq!(content.len(), 256);
+        for cap in 8..11 {
+            assert_eq!(
+                format_pdf_text("a\x0c日".as_bytes(), cap),
+                ("a\n\n---\n\n".into(), true)
+            );
+        }
+        assert_eq!(
+            format_pdf_text("a\x0c日".as_bytes(), 11),
+            ("a\n\n---\n\n日".into(), false)
+        );
+    }
 
     #[test]
     fn detects_pdf_by_header_or_magic() {

@@ -137,12 +137,12 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 | `fetch_page` | Markdown, text, or full HTML with metadata, links, and JSON-LD |
 | `discover_site` | Sitemap and seed-link URL enumeration |
 | `crawl_site` | Priority crawl obeying `robots.txt`, `Crawl-delay`, and SimHash64 dedup |
-| `watch_page` | Snapshot comparison with LCS line diff keyed by `(url, only_main)` |
-| `search_and_read` | RustXNG metasearch with parallel Markdown extraction |
+| `watch_page` | Snapshot comparison with LCS line diff keyed by URL, `only_main`, mode, custom headers, tag filters, and optional `watch_id` |
+| `search_and_read` | RustXNG metasearch with full RustXNG search options, rich response fields, and parallel Markdown extraction |
 
 ## Install
 
-- **crates.io** (Rust 1.89+; `clang` on Linux x86_64/aarch64 and Apple silicon; other targets fall back to plain-text extraction):
+- **crates.io** (Rust 1.89+; `clang` on Linux x86_64/aarch64 and Apple silicon; other targets or `--no-default-features` use the pure-Rust fallback with main-content filtering, metadata, and link extraction):
 
   ```bash
   cargo install rustcrawl --locked
@@ -176,8 +176,8 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 | `POST /batch` | Up to 256 URLs (NDJSON stream or async run) |
 | `POST /crawl` | Priority crawl with SimHash64 dedup and regex filters |
 | `GET` / `POST /discover` | Sitemap and seed-link discovery |
-| `POST /watch`, `GET /watches` | LCS diff change tracking |
-| `POST /search` | RustXNG metasearch with `full=1`, `relevance_score`, `search_mode`, `explain`, `include_evidence` |
+| `POST /watch`, `GET /watches` | LCS diff change tracking (keyed by URL, `only_main`, mode, custom headers, tag filters, and optional `watch_id`) |
+| `POST /search` | RustXNG metasearch with `mode: "full"` (including `raw` HTML), `full=1`, `relevance_score`, `search_mode`, `explain`, `include_evidence` |
 | `GET /runs`, `GET` / `DELETE /runs/{id}` | List, paginate, or cancel runs (max 32 active, 128 MiB store cap) |
 | `GET /runs/{id}/stream` | SSE event stream (closes on completion; emits `lagged` on drop) |
 | `POST /mcp` | Streamable HTTP MCP endpoint (same tools as `rustcrawl mcp` stdio) |
@@ -195,8 +195,10 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 - `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
 - `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) to re-render pages flagged `spa_hint = true` before zero-DOM extraction (bundled script: `tools/renderer.mjs`).
-- PDF responses (`application/pdf` or `%PDF-`) are extracted via `pdftotext` when installed (15 s timeout, 4 MiB cap).
-- `/watch` and `/v1/scrape` with `changeTracking` store `ETag` / `Last-Modified` validators for conditional `304` revalidation.
+- PDF responses (`application/pdf` or `%PDF-`) are extracted via `pdftotext` when installed across `/fetch`, `rustcrawl fetch`, `rustcrawl watch`, and `/crawl` / `rustcrawl crawl` (15 s timeout, 4 MiB cap).
+- `chunks: true` applies to HTML (`markdown` and `text`), plain text/JSON/CSV, and PDF responses.
+- `/watch` snapshots key by URL + `only_main` + extraction mode, custom headers, tag filters, and optional `watch_id` so distinct watch configurations stay independent; `/watch` and `/v1/scrape` with `changeTracking` store `ETag` / `Last-Modified` validators for conditional `304` revalidation.
+- Pure-Rust fallback builds (`--no-default-features`) support main-content filtering, metadata, and link extraction, reporting `engine: "zero-dom-rust-fallback"` on `/health`.
 - SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.
 - Redirects are re-validated per hop (max 5). Custom and conditional headers apply on hop 0 only; hop-by-hop headers are stripped.
 - `robots.txt` follows up to 5 validated redirects, caps rule count/pattern/steps, and fails closed on 5xx/unreachable responses.
@@ -207,7 +209,11 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 
 ## Benchmarks
 
-Measured on AMD Ryzen 7 5700X (single thread, identical 66,010-byte EN/JA HTML) against the official `ghcr.io/firecrawl/firecrawl:latest` image (`16d94e5b`):
+`cargo run --release -- bench` runs the bundled synthetic 64 KiB EN/JA HTML micro-benchmark with alternating AB/BA trial order (pass `--trials N` to adjust trial count or `--json` for raw trial samples, medians, IQRs, backend label, and CPU capabilities).
+
+### External reference snapshot (not bundled in-repo)
+
+Historical comparison measured on AMD Ryzen 7 5700X (single thread, identical 66,010-byte EN/JA HTML) against the external `ghcr.io/firecrawl/firecrawl:latest` image (`16d94e5b`). The external Docker image and separate comparison harness are not bundled in this repository; only the RustCrawl micro-benchmark is directly reproduced by `rustcrawl bench`.
 
 | Engine / Metric | Latency | Throughput | Footprint |
 | --- | ---: | ---: | ---: |
@@ -217,10 +223,12 @@ Measured on AMD Ryzen 7 5700X (single thread, identical 66,010-byte EN/JA HTML) 
 | **Firecrawl** Turndown (`turndown@7.2.5` + `joplin-gfm`) | 22.87 ms | 44 /s | 300 MiB worker RSS |
 | **Firecrawl** Full (`transformHtml` + meta + links + Go + post) | 36.45 ms | 27 /s | 78 MiB worker RSS (no DB/queue) |
 
-RustCrawl cold-starts to `/health` in **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 ms`). Reproduce RustCrawl numbers with `cargo run --release -- bench`.
+RustCrawl cold-starts to `/health` in **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 ms`). Reproduce RustCrawl's synthetic micro-benchmark with `cargo run --release -- bench` (or `cargo run --release -- bench --json`).
 
 <details>
-<summary>Low-level kernel micro-benchmarks (64 KiB)</summary>
+<summary>Low-level kernel micro-benchmark snapshot (synthetic 64 KiB)</summary>
+
+Example output captured on AMD Ryzen 7 5700X; reproduce on your host with `cargo run --release -- bench --json`. Results vary with CPU, compiler flags, and whether native kernels are active.
 
 | Kernel | Rust scalar | C11 / AVX2+FMA ASM | Speedup |
 | --- | ---: | ---: | ---: |

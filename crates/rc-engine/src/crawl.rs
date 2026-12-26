@@ -12,10 +12,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::doc::{Document, ExtractMode, ParseOpts, parse_html_document, render_text_document};
+use crate::doc::{
+    Document, ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
+};
 use crate::error::{Error, Result};
 use crate::net::{FetchClient, FetchHeaders, Payload};
-use crate::sitemap::{DiscoverOpts, discover_site};
+use crate::sitemap::{DiscoverOpts, DiscoverySource, discover_site};
 use crate::url_norm::{normalize, path_and_query, same_or_subdomain, same_origin};
 
 pub const MAX_PAGES: usize = 500;
@@ -36,6 +38,7 @@ pub struct CrawlOpts {
     pub exclude: Vec<String>,
     pub allow_subdomains: bool,
     pub allow_external: bool,
+    pub follow_seed_redirect: bool,
     pub use_sitemaps: bool,
     pub dedupe_simhash: bool,
     pub simhash_threshold: u32,
@@ -57,6 +60,7 @@ impl Default for CrawlOpts {
             exclude: Vec::new(),
             allow_subdomains: false,
             allow_external: false,
+            follow_seed_redirect: false,
             use_sitemaps: true,
             dedupe_simhash: true,
             simhash_threshold: 3,
@@ -140,6 +144,28 @@ fn compile_patterns(raw: &[String]) -> Result<Vec<Regex>> {
     Ok(out)
 }
 
+/// Validates crawl pattern limits and regex syntax before scheduling work.
+pub fn validate_crawl_opts(opts: &CrawlOpts) -> Result<()> {
+    compile_patterns(&opts.include)?;
+    compile_patterns(&opts.exclude)?;
+    Ok(())
+}
+
+fn origin_allowed(
+    scope_url: &Url,
+    cand: &Url,
+    allow_subdomains: bool,
+    allow_external: bool,
+) -> bool {
+    if allow_external {
+        true
+    } else if allow_subdomains {
+        same_or_subdomain(scope_url, cand)
+    } else {
+        same_origin(scope_url, cand)
+    }
+}
+
 /// Crawls `seed`, streaming every [`PageResult`] immediately to `tx`.
 pub async fn run_crawl(
     client: &FetchClient,
@@ -152,7 +178,7 @@ pub async fn run_crawl(
     let deadline = started + opts.deadline;
     let norm_seed =
         normalize(seed).ok_or_else(|| Error::InvalidInput("invalid HTTP(S) seed URL".into()))?;
-    let seed_url =
+    let mut scope_url =
         Url::parse(&norm_seed).map_err(|_| Error::InvalidInput("invalid seed".into()))?;
     let include_re = compile_patterns(&opts.include)?;
     let exclude_re = compile_patterns(&opts.exclude)?;
@@ -160,15 +186,9 @@ pub async fn run_crawl(
     let max_depth = opts.depth.min(MAX_DEPTH);
     let concurrency = opts.concurrency.clamp(1, 32);
 
-    let url_in_scope = |u: &Url| -> bool {
-        if !opts.allow_external {
-            if opts.allow_subdomains {
-                if !same_or_subdomain(&seed_url, u) {
-                    return false;
-                }
-            } else if !same_origin(&seed_url, u) {
-                return false;
-            }
+    let url_in_scope = |scope: &Url, u: &Url| -> bool {
+        if !origin_allowed(scope, u, opts.allow_subdomains, opts.allow_external) {
+            return false;
         }
         if include_re.is_empty() && exclude_re.is_empty() {
             return true;
@@ -179,7 +199,8 @@ pub async fn run_crawl(
         }
         include_re.is_empty() || include_re.iter().any(|r| r.is_match(&pq))
     };
-    let in_scope = |cand: &str| Url::parse(cand).is_ok_and(|u| url_in_scope(&u));
+    let in_scope =
+        |scope: &Url, cand: &str| Url::parse(cand).is_ok_and(|u| url_in_scope(scope, &u));
 
     let mut frontier = BinaryHeap::new();
     frontier.push(Entry {
@@ -194,12 +215,14 @@ pub async fn run_crawl(
     let (mut fetched, mut duplicates, mut errors, mut scheduled) = (0usize, 0usize, 0usize, 0usize);
     let mut truncated = false;
 
-    if opts.use_sitemaps && max_depth > 0 {
+    if opts.use_sitemaps && max_depth > 0 && limit > 1 {
         let d_opts = DiscoverOpts {
             limit: (limit * 4).min(2_000),
             filter: None,
             include_subdomains: opts.allow_subdomains,
             skip_sitemaps: false,
+            // Seed links flow through normal page extraction so nofollow and single-fetch rules apply.
+            skip_seed_links: true,
             respect_robots: opts.respect_robots,
         };
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -212,7 +235,12 @@ pub async fn run_crawl(
             .await
         {
             for item in report.urls {
-                if !seen.contains(&item.url) && in_scope(&item.url) {
+                if matches!(
+                    item.source,
+                    DiscoverySource::Sitemap | DiscoverySource::SitemapIndex
+                ) && !seen.contains(&item.url)
+                    && in_scope(&scope_url, &item.url)
+                {
                     seen.insert(item.url.clone());
                     frontier.push(Entry {
                         priority: 5_000,
@@ -289,14 +317,43 @@ pub async fn run_crawl(
                 elapsed_ms,
                 doc,
             } => {
-                // Reject redirected final URLs that escaped crawl scope.
-                if depth > 0 && !in_scope(&doc.url) {
+                // Handle redirected final URLs that escaped crawl scope.
+                let mut follow_allowed = true;
+                if depth == 0 {
+                    if let Ok(final_url) = Url::parse(&doc.url)
+                        && !origin_allowed(
+                            &scope_url,
+                            &final_url,
+                            opts.allow_subdomains,
+                            opts.allow_external,
+                        )
+                    {
+                        if opts.follow_seed_redirect {
+                            scope_url = final_url;
+                        } else {
+                            follow_allowed = false;
+                            errors += 1;
+                            let _ = tx
+                                .send(PageResult::Error {
+                                    url: doc.url.clone(),
+                                    depth: 0,
+                                    code: "redirect_out_of_scope".into(),
+                                    message: format!(
+                                        "seed redirected outside crawl scope from {} to {}",
+                                        scope_url.origin().ascii_serialization(),
+                                        final_url.origin().ascii_serialization()
+                                    ),
+                                })
+                                .await;
+                        }
+                    }
+                } else if !in_scope(&scope_url, &doc.url) {
                     continue;
                 }
                 seen.insert(doc.url.clone());
                 if let Some(canonical) = doc.meta.canonical.as_deref().and_then(normalize)
                     && let Ok(target) = Url::parse(&canonical)
-                    && url_in_scope(&target)
+                    && url_in_scope(&scope_url, &target)
                     && let Ok(page) = Url::parse(&doc.url)
                     && same_origin(&page, &target)
                 {
@@ -328,12 +385,12 @@ pub async fn run_crawl(
                         hashes.push(v);
                     }
                     fetched += 1;
-                    if depth < max_depth {
+                    if follow_allowed && depth < max_depth {
                         for next in follow {
                             if seen.len() >= 10_000 {
                                 break;
                             }
-                            if !seen.contains(&next) && in_scope(&next) {
+                            if !seen.contains(&next) && in_scope(&scope_url, &next) {
                                 seen.insert(next.clone());
                                 frontier.push(Entry {
                                     priority: 1_000u32.saturating_sub((depth as u32 + 1) * 50),
@@ -394,7 +451,7 @@ async fn fetch_one(
                 PageResult::Error {
                     url: url.to_string(),
                     depth,
-                    code: format!("{:?}", e.code()).to_ascii_lowercase(),
+                    code: e.code().as_str().to_string(),
                     message: e.to_string(),
                 },
                 Vec::new(),
@@ -409,12 +466,7 @@ async fn fetch_one(
             x_robots,
             link,
         } => {
-            // Keep link extraction active even in Text mode while depth remains.
-            let parse_mode = if opts.mode == ExtractMode::Text && depth < opts.depth {
-                ExtractMode::Markdown
-            } else {
-                opts.mode
-            };
+            let parse_mode = opts.mode;
             let final_url = resp.url.clone();
             let only_main = opts.only_main;
             let max_bytes = opts.max_bytes;
@@ -473,8 +525,15 @@ async fn fetch_one(
         Payload::Text { body, content_type } => {
             let final_url = resp.url.clone();
             let max_bytes = opts.max_bytes;
+            let chunks = opts.chunks;
             let parsed = tokio::task::spawn_blocking(move || {
-                render_text_document(&final_url, &content_type, &body, max_bytes)
+                render_text_document_with_chunks(
+                    &final_url,
+                    &content_type,
+                    &body,
+                    max_bytes,
+                    chunks,
+                )
             })
             .await;
             let Ok(mut doc) = parsed else {
@@ -499,6 +558,37 @@ async fn fetch_one(
                 },
                 Vec::new(),
             )
+        }
+        Payload::Binary {
+            content_type,
+            bytes,
+        } if crate::pdf::is_pdf(&content_type, &bytes) => {
+            match crate::pdf::extract_pdf_document(&resp.url, &bytes, opts.max_bytes, opts.chunks)
+                .await
+            {
+                Ok(mut doc) => {
+                    doc.meta.status = Some(resp.status);
+                    doc.meta.etag = resp.etag;
+                    doc.meta.last_modified = resp.last_modified;
+                    (
+                        PageResult::Ok {
+                            depth,
+                            elapsed_ms,
+                            doc: Box::new(doc),
+                        },
+                        Vec::new(),
+                    )
+                }
+                Err(e) => (
+                    PageResult::Error {
+                        url: resp.url,
+                        depth,
+                        code: e.code().as_str().to_string(),
+                        message: e.to_string(),
+                    },
+                    Vec::new(),
+                ),
+            }
         }
         _ => {
             let error = Error::UnsupportedMedia("binary response".into());
@@ -688,6 +778,181 @@ mod tests {
         assert!(matches!(
             rx.recv().await,
             Some(PageResult::Error { code, .. }) if code == "unsupported_media"
+        ));
+    }
+
+    #[tokio::test]
+    async fn empty_sitemap_respects_nofollow_and_single_seed_fetch() {
+        use std::sync::atomic::AtomicUsize;
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let a_c = a_hits.clone();
+        let b_c = b_hits.clone();
+        let app = Router::new()
+            .route("/sitemap.xml", get(|| async { "<urlset></urlset>" }))
+            .route(
+                "/a",
+                get(move || {
+                    a_c.fetch_add(1, AtomicOrdering::Relaxed);
+                    async { Html(r#"<h1>Home</h1><a rel="nofollow" href="/b">Read</a>"#) }
+                }),
+            )
+            .route(
+                "/meta",
+                get(|| async {
+                    Html(
+                        r#"<head><meta name="robots" content="nofollow"></head><a href="/b">B</a>"#,
+                    )
+                }),
+            )
+            .route(
+                "/b",
+                get(move || {
+                    b_c.fetch_add(1, AtomicOrdering::Relaxed);
+                    async { Html("<p>B</p>") }
+                }),
+            );
+        let (client, base) = site(app).await;
+        let opts = CrawlOpts {
+            pages: 3,
+            depth: 1,
+            use_sitemaps: true,
+            ..Default::default()
+        };
+        for path in ["a", "meta"] {
+            let (tx, _rx) = mpsc::channel(8);
+            run_crawl(&client, &format!("{base}{path}"), &opts, Arc::default(), tx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(a_hits.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(b_hits.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn seed_redirect_out_of_scope_is_explicit_unless_opted_in() {
+        use axum::response::Redirect;
+        let target_app = Router::new()
+            .route(
+                "/a",
+                get(|| async { Html(r#"<h1>A</h1><a href="/b">B</a>"#) }),
+            )
+            .route("/b", get(|| async { Html("<h1>B</h1><p>Done</p>") }));
+        let (_c2, target_base) = site(target_app).await;
+        let target_a = format!("{target_base}a");
+        let src_app = Router::new().route(
+            "/redir",
+            get(move || {
+                let loc = target_a.clone();
+                async move { Redirect::permanent(&loc) }
+            }),
+        );
+        let (client, src_base) = site(src_app).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let summary = run_crawl(
+            &client,
+            &format!("{src_base}redir"),
+            &CrawlOpts {
+                use_sitemaps: false,
+                pages: 5,
+                depth: 1,
+                ..Default::default()
+            },
+            Arc::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!((summary.fetched, summary.errors), (1, 1));
+        assert!(matches!(
+            rx.recv().await,
+            Some(PageResult::Error { code, .. }) if code == "redirect_out_of_scope"
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(PageResult::Ok { depth: 0, .. })
+        ));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let summary = run_crawl(
+            &client,
+            &format!("{src_base}redir"),
+            &CrawlOpts {
+                use_sitemaps: false,
+                pages: 5,
+                depth: 1,
+                follow_seed_redirect: true,
+                ..Default::default()
+            },
+            Arc::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!((summary.fetched, summary.errors), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn text_mode_keeps_plain_text_at_every_depth_and_snake_case_error_codes() {
+        let app = Router::new()
+            .route(
+                "/a",
+                get(|| async { Html(r#"<h1>First</h1><a href="/b">Next</a>"#) }),
+            )
+            .route(
+                "/b",
+                get(|| async { Html("<h1>Second</h1><p>Details</p>") }),
+            );
+        let (client, base) = site(app).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let summary = run_crawl(
+            &client,
+            &format!("{base}a"),
+            &CrawlOpts {
+                use_sitemaps: false,
+                pages: 5,
+                depth: 1,
+                mode: ExtractMode::Text,
+                ..Default::default()
+            },
+            Arc::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.fetched, 2);
+        while let Some(ev) = rx.recv().await {
+            if let PageResult::Ok { doc, .. } = ev {
+                assert!(
+                    !doc.content.contains("# "),
+                    "markdown leaked: {:?}",
+                    doc.content
+                );
+                assert!(
+                    !doc.content.contains("](/b)"),
+                    "markdown link leaked: {:?}",
+                    doc.content
+                );
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        run_crawl(
+            &client,
+            &format!("{base}missing"),
+            &CrawlOpts {
+                use_sitemaps: false,
+                depth: 0,
+                ..Default::default()
+            },
+            Arc::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(PageResult::Error { code, .. }) if code == "upstream_status"
         ));
     }
 }

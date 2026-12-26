@@ -17,12 +17,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::stream::{self, FuturesUnordered, StreamExt};
-use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
-use rc_engine::doc::{Document, ExtractMode, ParseOpts, parse_html_document, render_text_document};
+use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl, validate_crawl_opts};
+use rc_engine::doc::{
+    Document, ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
+};
 use rc_engine::runs::{RunFinishGuard, RunKind, RunState, WebhookTarget, fire_webhook};
 use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
-use rc_engine::{DiffEntry, Error, ErrorCode, FetchHeaders, Payload, WatchStore};
+use rc_engine::{
+    DiffEntry, Error, ErrorCode, FetchClient, FetchHeaders, Payload, WatchStore, watch_scope,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -178,12 +182,23 @@ pub(crate) async fn record_watch(
     doc: Document,
     only_main: bool,
 ) -> (Document, DiffEntry) {
+    record_watch_scoped(watches, doc, only_main, String::new()).await
+}
+
+/// Like [`record_watch`], keyed by a non-default extraction scope.
+pub(crate) async fn record_watch_scoped(
+    watches: &WatchStore,
+    doc: Document,
+    only_main: bool,
+    scope: String,
+) -> (Document, DiffEntry) {
     let watches = watches.clone();
     // Diffing and persisting the snapshot would stall a runtime worker.
     tokio::task::spawn_blocking(move || {
-        let diff = watches.record_with_validators(
+        let diff = watches.record_scoped(
             &doc.url,
             only_main,
+            &scope,
             &doc.xxh64,
             &doc.sha256,
             &doc.content,
@@ -213,19 +228,19 @@ pub(crate) fn map_err(e: &Error) -> (StatusCode, &'static str, String) {
         ErrorCode::UnsupportedMedia => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         _ => StatusCode::BAD_GATEWAY,
     };
-    let code = match e.code() {
-        ErrorCode::InvalidInput => "invalid_input",
-        ErrorCode::BlockedAddress => "blocked_address",
-        ErrorCode::RobotsDenied => "robots_denied",
-        ErrorCode::Timeout => "timeout",
-        ErrorCode::UpstreamStatus => "upstream_status",
-        ErrorCode::RedirectLimit => "redirect_limit",
-        ErrorCode::BodyLimit => "body_limit",
-        ErrorCode::ParseLimit => "parse_limit",
-        ErrorCode::Network => "network",
-        ErrorCode::UnsupportedMedia => "unsupported_media",
-    };
-    (status, code, e.to_string())
+    (status, e.code().as_str(), e.to_string())
+}
+
+pub(crate) fn engine_name() -> &'static str {
+    if rc_native::native_active() {
+        if cfg!(target_arch = "x86_64") {
+            "zero-dom-c11-avx2"
+        } else {
+            "zero-dom-c11-portable"
+        }
+    } else {
+        "zero-dom-rust-fallback"
+    }
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -233,7 +248,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "engine": "zero-dom-c11-avx2",
+        "engine": engine_name(),
         "native_active": rc_native::native_active(),
         "caps": {
             "compiled_native": c.compiled_native,
@@ -288,10 +303,44 @@ pub struct FetchReq {
     pub if_none_match: Option<String>,
     #[serde(default)]
     pub if_modified_since: Option<String>,
+    #[serde(default)]
+    pub watch_id: Option<String>,
 }
 
 fn yes() -> bool {
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_filtered_html(
+    url: &str,
+    html: String,
+    include_tags: &[String],
+    exclude_tags: &[String],
+    mode: ExtractMode,
+    only_main: bool,
+    max_bytes: usize,
+    chunks: bool,
+    x_robots: Option<&str>,
+    link: Option<&str>,
+) -> Result<Document, Error> {
+    let filtered = if include_tags.is_empty() && exclude_tags.is_empty() {
+        html
+    } else {
+        rc_engine::filter_html_tags(&html, include_tags, exclude_tags)
+    };
+    parse_html_document(
+        url,
+        &filtered,
+        ParseOpts {
+            mode,
+            only_main,
+            max_bytes,
+            include_chunks: chunks,
+            x_robots_tag: x_robots,
+            link_header: link,
+        },
+    )
 }
 
 pub(crate) async fn fetch_doc(
@@ -352,23 +401,20 @@ pub(crate) async fn fetch_doc(
             let chunks = req.chunks;
             let inc_tags = req.include_tags.clone();
             let exc_tags = req.exclude_tags.clone();
+            let x_robots_spa = x_robots.clone();
+            let link_spa = link.clone();
             let mut doc = tokio::task::spawn_blocking(move || {
-                let filtered = if inc_tags.is_empty() && exc_tags.is_empty() {
-                    body
-                } else {
-                    rc_engine::filter_html_tags(&body, &inc_tags, &exc_tags)
-                };
-                parse_html_document(
+                parse_filtered_html(
                     &url,
-                    &filtered,
-                    ParseOpts {
-                        mode,
-                        only_main,
-                        max_bytes,
-                        include_chunks: chunks,
-                        x_robots_tag: x_robots.as_deref(),
-                        link_header: link.as_deref(),
-                    },
+                    body,
+                    &inc_tags,
+                    &exc_tags,
+                    mode,
+                    only_main,
+                    max_bytes,
+                    chunks,
+                    x_robots.as_deref(),
+                    link.as_deref(),
                 )
             })
             .await
@@ -380,18 +426,20 @@ pub(crate) async fn fetch_doc(
                         .await
             {
                 let url2 = resp.url.clone();
+                let inc_tags2 = req.include_tags.clone();
+                let exc_tags2 = req.exclude_tags.clone();
                 if let Ok(Ok(rendered_doc)) = tokio::task::spawn_blocking(move || {
-                    parse_html_document(
+                    parse_filtered_html(
                         &url2,
-                        &rendered_html,
-                        ParseOpts {
-                            mode,
-                            only_main,
-                            max_bytes,
-                            include_chunks: chunks,
-                            x_robots_tag: None,
-                            link_header: None,
-                        },
+                        rendered_html,
+                        &inc_tags2,
+                        &exc_tags2,
+                        mode,
+                        only_main,
+                        max_bytes,
+                        chunks,
+                        x_robots_spa.as_deref(),
+                        link_spa.as_deref(),
                     )
                 })
                 .await
@@ -411,8 +459,9 @@ pub(crate) async fn fetch_doc(
                 .bytes_in
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             let url = resp.url.clone();
+            let chunks = req.chunks;
             let mut doc = tokio::task::spawn_blocking(move || {
-                render_text_document(&url, &content_type, &body, max_bytes)
+                render_text_document_with_chunks(&url, &content_type, &body, max_bytes, chunks)
             })
             .await
             .map_err(|_| Error::ParseLimit("text renderer task panicked".into()))?;
@@ -498,6 +547,7 @@ async fn fetch_get(
         exclude_tags: Vec::new(),
         if_none_match: None,
         if_modified_since: None,
+        watch_id: None,
     };
     fetch_post(State(state), headers, Json(req)).await
 }
@@ -580,6 +630,7 @@ async fn batch_post(
                         exclude_tags: Vec::new(),
                         if_none_match: None,
                         if_modified_since: None,
+                        watch_id: None,
                     };
                     let line = match fetch_doc(&s, &fr).await {
                         Ok((doc, elapsed_ms, _)) => {
@@ -653,6 +704,7 @@ async fn batch_post(
                     exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
+                    watch_id: None,
                 };
                 Some((url, fetch_doc(&s, &fr).await))
             });
@@ -674,16 +726,18 @@ async fn batch_post(
             }
         }
         let cancelled = cancel.load(Ordering::Relaxed);
-        let final_state = if cancelled {
-            RunState::Cancelled
-        } else {
-            RunState::Done
-        };
-        guard.finish(final_state, total);
+        let final_state = guard.finish(
+            if cancelled {
+                RunState::Cancelled
+            } else {
+                RunState::Done
+            },
+            total,
+        );
         if let Some(wh) = req.webhook
             && let Some(snap) = st.runs.get_page(&run_id, 0, 50)
         {
-            let ev = if cancelled {
+            let ev = if final_state == RunState::Cancelled {
                 "batch.cancelled"
             } else {
                 "batch.done"
@@ -718,6 +772,8 @@ pub struct CrawlReq {
     pub allow_subdomains: bool,
     #[serde(default)]
     pub allow_external: bool,
+    #[serde(default)]
+    pub follow_seed_redirect: bool,
     #[serde(default = "yes")]
     pub use_sitemaps: bool,
     #[serde(default = "yes")]
@@ -737,15 +793,13 @@ fn default_depth() -> usize {
     2
 }
 
-pub(crate) fn validate_crawl(seed: &str, opts: &CrawlOpts) -> Result<(), Error> {
-    rc_engine::validate_public_url(seed)?;
-    for p in opts.include.iter().chain(opts.exclude.iter()).take(16) {
-        regex::RegexBuilder::new(p)
-            .size_limit(64 * 1024)
-            .build()
-            .map_err(|e| Error::InvalidInput(format!("invalid path regex: {e}")))?;
-    }
-    Ok(())
+pub(crate) fn validate_crawl(
+    client: &FetchClient,
+    seed: &str,
+    opts: &CrawlOpts,
+) -> Result<(), Error> {
+    client.check_url(seed)?;
+    validate_crawl_opts(opts)
 }
 
 /// Forwards pages as NDJSON, cancelling the crawl once the client disconnects.
@@ -793,12 +847,13 @@ async fn crawl_post(
         exclude: req.exclude,
         allow_subdomains: req.allow_subdomains,
         allow_external: req.allow_external,
+        follow_seed_redirect: req.follow_seed_redirect,
         use_sitemaps: req.use_sitemaps,
         dedupe_simhash: req.dedupe_simhash,
         respect_robots: req.ignore_robots.map(|ig| !ig),
         ..Default::default()
     };
-    if let Err(e) = validate_crawl(&req.url, &opts) {
+    if let Err(e) = validate_crawl(&state.client, &req.url, &opts) {
         let (st, code, msg) = map_err(&e);
         return err_resp(st, code, &msg);
     }
@@ -811,13 +866,31 @@ async fn crawl_post(
         let cancel = Arc::new(AtomicBool::new(false));
         tokio::spawn(async move {
             let flag = cancel.clone();
+            let err_seed = seed.clone();
             let handle =
                 tokio::spawn(async move { run_crawl(&client, &seed, &opts, flag, tx).await });
             forward_pages(rx, &out_tx, &cancel).await;
-            if let Ok(Ok(summary)) = handle.await
-                && let Some(line) =
-                    ndjson_line(&json!({ "outcome": "summary", "summary": summary }))
-            {
+            let line = match handle.await {
+                Ok(Ok(summary)) => json!({ "outcome": "summary", "summary": summary }),
+                Ok(Err(e)) => {
+                    let (_, code, msg) = map_err(&e);
+                    json!({
+                        "outcome": "error",
+                        "url": err_seed,
+                        "depth": 0,
+                        "code": code,
+                        "message": msg
+                    })
+                }
+                Err(_) => json!({
+                    "outcome": "error",
+                    "url": err_seed,
+                    "depth": 0,
+                    "code": "network",
+                    "message": "crawl task failed"
+                }),
+            };
+            if let Some(line) = ndjson_line(&line) {
                 let _ = out_tx.send(line).await;
             }
         });
@@ -876,14 +949,17 @@ async fn crawl_post(
         match result {
             Ok(summary) => {
                 let cancelled = cancel.load(Ordering::Relaxed);
-                let final_state = if cancelled {
-                    RunState::Cancelled
-                } else {
-                    RunState::Done
-                };
-                guard.finish(final_state, summary.fetched);
+                let final_state = guard.finish_crawl(
+                    if cancelled {
+                        RunState::Cancelled
+                    } else {
+                        RunState::Done
+                    },
+                    summary.fetched,
+                    summary.truncated,
+                );
                 if let Some(wh) = req.webhook {
-                    let ev = if cancelled {
+                    let ev = if final_state == RunState::Cancelled {
                         "crawl.cancelled"
                     } else {
                         "crawl.done"
@@ -935,6 +1011,7 @@ async fn discover_post(
         filter: req.filter,
         include_subdomains: req.include_subdomains,
         skip_sitemaps: req.skip_sitemaps,
+        skip_seed_links: false,
         respect_robots: None,
     };
     match discover_site(&state.client, &req.url, &opts).await {
@@ -977,8 +1054,17 @@ async fn watch_post(
         return r;
     }
     state.counters.watch_total.fetch_add(1, Ordering::Relaxed);
+    let scope = watch_scope(
+        req.mode,
+        &req.headers,
+        &req.include_tags,
+        &req.exclude_tags,
+        req.watch_id.as_deref(),
+    );
     if req.if_none_match.is_none() && req.if_modified_since.is_none() {
-        let (etag, lm) = state.watches.validators(&req.url, req.only_main);
+        let (etag, lm) = state
+            .watches
+            .validators_scoped(&req.url, req.only_main, &scope);
         req.if_none_match = etag;
         req.if_modified_since = lm;
     }
@@ -996,7 +1082,7 @@ async fn watch_post(
         }))
         .into_response(),
         Ok((doc, elapsed_ms, false)) => {
-            let (doc, diff) = record_watch(&state.watches, doc, req.only_main).await;
+            let (doc, diff) = record_watch_scoped(&state.watches, doc, req.only_main, scope).await;
             Json(json!({ "elapsed_ms": elapsed_ms, "diff": diff, "doc": doc })).into_response()
         }
         Err(e) => {
@@ -1078,10 +1164,12 @@ async fn search_post(
                         exclude_tags: Vec::new(),
                         if_none_match: None,
                         if_modified_since: None,
+                        watch_id: None,
                     };
                     match fetch_doc(&s, &fr).await {
                         Ok((d, _, _)) => {
                             hit.content = Some(d.content);
+                            hit.raw = d.raw;
                             hit.meta = Some(d.meta);
                             hit.chunks = d.chunks;
                         }
@@ -1134,6 +1222,7 @@ async fn search_post(
                     exclude_tags: Vec::new(),
                     if_none_match: None,
                     if_modified_since: None,
+                    watch_id: None,
                 };
                 (
                     idx,
@@ -1148,6 +1237,7 @@ async fn search_post(
             match res {
                 Ok(d) => {
                     hits[idx].content = Some(d.content);
+                    hits[idx].raw = d.raw;
                     hits[idx].meta = Some(d.meta);
                     hits[idx].chunks = d.chunks;
                 }
@@ -1209,10 +1299,18 @@ async fn run_cancel(
     if let Some(r) = auth_guard(&state, &headers) {
         return r;
     }
-    if state.runs.cancel(&id) {
-        Json(json!({ "state": "cancelled" })).into_response()
-    } else {
-        err_resp(StatusCode::NOT_FOUND, "not_found", "run not found")
+    match state.runs.cancel_state(&id) {
+        Some(RunState::Cancelled) => Json(json!({ "state": "cancelled" })).into_response(),
+        Some(other) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "already_finished",
+                "state": other,
+                "message": "run already finished",
+            })),
+        )
+            .into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "not_found", "run not found"),
     }
 }
 
@@ -1236,26 +1334,27 @@ async fn run_stream(
         }))
         .into_response();
     }
-    let s = BroadcastStream::new(rx)
-        .map(|msg| match msg {
-            Ok(ev) => {
-                let done = matches!(ev, rc_engine::runs::RunEvent::Finished { .. });
-                let data = serde_json::to_string(&ev).unwrap_or_default();
-                (Event::default().data(data), done)
-            }
-            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-                (Event::default().event("lagged").data(n.to_string()), false)
-            }
-        })
-        .scan(false, |stopped, (ev, done)| {
-            if *stopped {
-                return std::future::ready(None);
-            }
+    // End the stream right after emitting `Finished` instead of polling for another event.
+    let s = stream::unfold(
+        (BroadcastStream::new(rx), false),
+        |(mut inner, done)| async move {
             if done {
-                *stopped = true;
+                return None;
             }
-            std::future::ready(Some(Ok::<_, Infallible>(ev)))
-        });
+            let msg = inner.next().await?;
+            let (ev, finished) = match msg {
+                Ok(ev) => {
+                    let is_done = matches!(ev, rc_engine::runs::RunEvent::Finished { .. });
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    (Event::default().data(data), is_done)
+                }
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                    (Event::default().event("lagged").data(n.to_string()), false)
+                }
+            };
+            Some((Ok::<_, Infallible>(ev), (inner, finished)))
+        },
+    );
     Sse::new(
         stream::once(async { Ok::<_, Infallible>(Event::default().comment("connected")) }).chain(s),
     )
@@ -1333,5 +1432,56 @@ mod tests {
             .unwrap();
         assert!(cancel.load(Ordering::Relaxed));
         assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn live_sse_closes_on_finish_and_cancel_finished_returns_conflict() {
+        let state = state();
+        let (id, _) = state.runs.try_create(RunKind::Batch, 1).unwrap();
+        let app = router(state.clone());
+        let req = Request::get(format!("/runs/{id}/stream"))
+            .header(header::AUTHORIZATION, "Bearer good")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let runs = state.runs.clone();
+        let finish_id = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            runs.finish(&finish_id, RunState::Done, 1);
+        });
+        let body = tokio::time::timeout(Duration::from_secs(2), resp.into_body().collect())
+            .await
+            .expect("live SSE did not close after finish")
+            .unwrap()
+            .to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("\"finished\""));
+
+        let del = Request::delete(format!("/runs/{id}"))
+            .header(header::AUTHORIZATION, "Bearer good")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(del).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn crawl_validation_respects_allowed_cidrs_and_pattern_limit() {
+        let client = FetchClient::new(FetchConfig {
+            allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            ..Default::default()
+        })
+        .unwrap();
+        let opts = CrawlOpts::default();
+        assert!(validate_crawl(&client, "http://127.0.0.1/a", &opts).is_ok());
+
+        let strict_client = FetchClient::new(FetchConfig::default()).unwrap();
+        assert!(validate_crawl(&strict_client, "http://127.0.0.1/a", &opts).is_err());
+
+        let too_many = CrawlOpts {
+            include: (0..17).map(|_| "/p".to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(validate_crawl(&client, "http://127.0.0.1/a", &too_many).is_err());
     }
 }

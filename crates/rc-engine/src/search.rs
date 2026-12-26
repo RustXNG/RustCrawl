@@ -90,6 +90,8 @@ pub struct SearchHit {
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -180,7 +182,7 @@ struct RawHit {
 impl RawHit {
     fn into_hit(self) -> Option<SearchHit> {
         Some(SearchHit {
-            url: self.url?,
+            url: self.url.filter(|url| !url.trim().is_empty())?,
             title: self.title.unwrap_or_default(),
             snippet: self.content,
             engine: self.engine,
@@ -193,6 +195,7 @@ impl RawHit {
             score_breakdown: self.score_breakdown,
             author: self.author,
             content: self.raw_content,
+            raw: None,
             meta: None,
             chunks: Vec::new(),
             fetch_error: None,
@@ -343,8 +346,8 @@ pub async fn query_rustxng_rich(
     let hits = raw
         .results
         .into_iter()
-        .take(q.limit.clamp(1, 50))
         .filter_map(RawHit::into_hit)
+        .take(q.limit.clamp(1, 50))
         .collect();
     Ok(SearchResponse {
         hits,
@@ -397,11 +400,13 @@ mod tests {
             get(|RawQuery(query): RawQuery| async move {
                 serde_json::json!({
                     "results": [
+                        { "title": "no url" },
+                        { "url": "   " },
                         { "url": "https://a/", "title": 7, "content": "snip",
                           "engines": ["x", 1], "publishedDate": "2026", "score": "high",
                           "relevance_score": 0.5, "thumbnail": "" },
                         "junk",
-                        { "title": "no url" },
+                        { "url": "https://b/" },
                     ],
                     "suggestions": ["s", null],
                     "answers": "not-a-list",
@@ -415,7 +420,7 @@ mod tests {
         for fetch_content in [false, true] {
             let q = SearchQuery {
                 query: "q".into(),
-                limit: 5,
+                limit: 1,
                 fetch_content,
                 ..Default::default()
             };
@@ -425,6 +430,12 @@ mod tests {
             assert_eq!(res.hits.len(), 1);
             let hit = &res.hits[0];
             assert_eq!((hit.url.as_str(), hit.title.as_str()), ("https://a/", ""));
+            let mut encoded = serde_json::to_value(hit).unwrap();
+            assert!(encoded.get("raw").is_none());
+            let mut decoded: SearchHit = serde_json::from_value(encoded.clone()).unwrap();
+            decoded.raw = Some("<p>article</p>".into());
+            encoded["raw"] = Value::from("<p>article</p>");
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
             assert_eq!(hit.snippet.as_deref(), Some("snip"));
             assert_eq!(hit.engines, ["x"]);
             assert_eq!(hit.published_date.as_deref(), Some("2026"));

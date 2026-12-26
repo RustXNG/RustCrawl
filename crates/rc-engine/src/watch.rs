@@ -1,13 +1,16 @@
-//! Change monitoring with LCS line diff, keyed by `(url, only_main)`,
+//! Change monitoring with LCS line diff, keyed by `(url, only_main)` plus optional extraction/header scope,
 //! and optional atomic JSON snapshot persistence (zero database required).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::doc::ExtractMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,7 +117,17 @@ impl WatchStore {
 
     /// Returns stored `(etag, last_modified)` validators for conditional revalidation.
     pub fn validators(&self, url: &str, only_main: bool) -> (Option<String>, Option<String>) {
-        let key = watch_key(url, only_main);
+        self.validators_scoped(url, only_main, "")
+    }
+
+    /// Returns stored `(etag, last_modified)` validators for a scoped watch variant.
+    pub fn validators_scoped(
+        &self,
+        url: &str,
+        only_main: bool,
+        scope: &str,
+    ) -> (Option<String>, Option<String>) {
+        let key = watch_key(url, only_main, scope);
         self.inner
             .read()
             .expect("watch lock poisoned")
@@ -147,7 +160,32 @@ impl WatchStore {
         etag: Option<String>,
         last_modified: Option<String>,
     ) -> DiffEntry {
-        let key = watch_key(url, only_main);
+        self.record_scoped(
+            url,
+            only_main,
+            "",
+            xxh64,
+            sha256,
+            content,
+            etag,
+            last_modified,
+        )
+    }
+
+    /// Records a snapshot for a distinct extraction/header scope while keeping default keys compatible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scoped(
+        &self,
+        url: &str,
+        only_main: bool,
+        scope: &str,
+        xxh64: &str,
+        sha256: &str,
+        content: &str,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    ) -> DiffEntry {
+        let key = watch_key(url, only_main, scope);
         let simhash = rc_native::simhash64(content.as_bytes());
         let now = Utc::now().to_rfc3339();
         let preview = utf8_prefix(content, MAX_SNAP_TEXT_BYTES).to_string();
@@ -256,11 +294,70 @@ impl WatchStore {
     }
 }
 
+/// Computes a stable scope token for non-default watch extraction options.
+pub fn watch_scope(
+    mode: ExtractMode,
+    headers: &HashMap<String, String>,
+    include_tags: &[String],
+    exclude_tags: &[String],
+    watch_id: Option<&str>,
+) -> String {
+    let custom_id = watch_id.map(str::trim).filter(|s| !s.is_empty());
+    if mode == ExtractMode::Markdown
+        && headers.is_empty()
+        && include_tags.is_empty()
+        && exclude_tags.is_empty()
+        && custom_id.is_none()
+    {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    let mode_tag = match mode {
+        ExtractMode::Markdown => "markdown",
+        ExtractMode::Text => "text",
+        ExtractMode::Full => "full",
+    };
+    h.update(b"m:");
+    h.update(mode_tag.as_bytes());
+    h.update(b"\0id:");
+    if let Some(id) = custom_id {
+        h.update(id.as_bytes());
+    }
+    h.update(b"\0h:");
+    let mut hdrs: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .collect();
+    hdrs.sort();
+    for (k, v) in hdrs {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(b"inc:");
+    for t in include_tags {
+        h.update(t.trim().as_bytes());
+        h.update(b"\0");
+    }
+    h.update(b"exc:");
+    for t in exclude_tags {
+        h.update(t.trim().as_bytes());
+        h.update(b"\0");
+    }
+    let sum = h.finalize();
+    sum[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // Lookups use the caller's URL, records the fetched one; both must agree.
-fn watch_key(url: &str, only_main: bool) -> String {
+fn watch_key(url: &str, only_main: bool, scope: &str) -> String {
     let parsed = url::Url::parse(url);
     let url = parsed.as_ref().map_or(url, url::Url::as_str);
-    format!("{}|{url}", u8::from(only_main))
+    if scope.is_empty() {
+        format!("{}|{url}", u8::from(only_main))
+    } else {
+        format!("{}|{scope}|{url}", u8::from(only_main))
+    }
 }
 
 fn save_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -432,5 +529,96 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(backup.path()).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_watch_keeps_modes_and_headers_independent() {
+        let store = WatchStore::new(None);
+        let default_scope = watch_scope(ExtractMode::Markdown, &HashMap::new(), &[], &[], None);
+        assert!(default_scope.is_empty());
+
+        let text_scope = watch_scope(ExtractMode::Text, &HashMap::new(), &[], &[], None);
+        let en = HashMap::from([("X-Edition".into(), "English".into())]);
+        let ja = HashMap::from([("x-edition".into(), "Japanese".into())]);
+        let en_scope = watch_scope(ExtractMode::Markdown, &en, &[], &[], None);
+        let ja_scope = watch_scope(ExtractMode::Markdown, &ja, &[], &[], None);
+
+        let r1 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &default_scope,
+            "h1",
+            "s1",
+            "# H",
+            None,
+            None,
+        );
+        let r2 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &text_scope,
+            "h2",
+            "s2",
+            "H",
+            None,
+            None,
+        );
+        let r3 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &default_scope,
+            "h1",
+            "s1",
+            "# H",
+            None,
+            None,
+        );
+        assert_eq!(
+            (r1.status, r2.status, r3.status),
+            (
+                DiffStatus::FirstSeen,
+                DiffStatus::FirstSeen,
+                DiffStatus::Unchanged
+            )
+        );
+
+        let e1 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &en_scope,
+            "e1",
+            "se1",
+            "EN",
+            None,
+            None,
+        );
+        let j1 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &ja_scope,
+            "j1",
+            "sj1",
+            "JA",
+            None,
+            None,
+        );
+        let e2 = store.record_scoped(
+            "https://example.com/",
+            true,
+            &en_scope,
+            "e1",
+            "se1",
+            "EN",
+            None,
+            None,
+        );
+        assert_eq!(
+            (e1.status, j1.status, e2.status),
+            (
+                DiffStatus::FirstSeen,
+                DiffStatus::FirstSeen,
+                DiffStatus::Unchanged
+            )
+        );
     }
 }

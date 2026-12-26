@@ -591,7 +591,7 @@ impl FetchClient {
             let status = resp.status();
             let hdrs = resp.headers().clone();
 
-            if status.is_redirection() {
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if hops as usize >= MAX_REDIRECTS {
                     return Err(Error::RedirectLimit(format!(
                         "exceeded {MAX_REDIRECTS} hops"
@@ -619,7 +619,9 @@ impl FetchClient {
             let last_modified = hdr_val(&hdrs, header::LAST_MODIFIED);
 
             if status == reqwest::StatusCode::NOT_MODIFIED {
-                if headers.if_none_match.is_none() && headers.if_modified_since.is_none() {
+                if hops != 0
+                    || (headers.if_none_match.is_none() && headers.if_modified_since.is_none())
+                {
                     return Err(Error::UpstreamStatus {
                         status: 304,
                         retry_after: None,
@@ -656,9 +658,15 @@ impl FetchClient {
                     headers
                 });
             let link = hdrs
-                .get(header::LINK)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+                .get_all(header::LINK)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .reduce(|mut a, b| {
+                    a.push_str(", ");
+                    a.push_str(&b);
+                    a
+                });
 
             let body = read_capped(resp, self.cfg.max_body_bytes, hop_timeout, false).await;
             let bytes = match body {
@@ -763,7 +771,7 @@ impl FetchClient {
                 .await
                 .map_err(|e| Error::Network(e.to_string()))?;
             let status = resp.status();
-            if status.is_redirection() {
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 let Some(loc) = resp
                     .headers()
                     .get(header::LOCATION)
@@ -792,9 +800,24 @@ impl FetchClient {
         Err(Error::RedirectLimit("robots exceeded redirect cap".into()))
     }
 
-    fn check_url(&self, raw: &str) -> Result<Url> {
+    pub fn check_url(&self, raw: &str) -> Result<Url> {
         if self.cfg.allow_private_for_tests {
-            Url::parse(raw.trim()).map_err(|_| Error::InvalidInput("invalid URL".into()))
+            let parsed =
+                Url::parse(raw.trim()).map_err(|_| Error::InvalidInput("invalid URL".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(Error::InvalidInput(
+                    "only http/https URLs are allowed".into(),
+                ));
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(Error::InvalidInput(
+                    "URLs with embedded credentials are not allowed".into(),
+                ));
+            }
+            if parsed.host_str().is_none() {
+                return Err(Error::InvalidInput("URL missing host".into()));
+            }
+            Ok(parsed)
         } else {
             validate_public_url_with_cidrs(raw, &self.cfg.allowed_cidrs)
         }
@@ -921,36 +944,173 @@ fn body_encoding(bytes: &[u8], content_type: &str) -> &'static encoding_rs::Enco
     });
     label
         .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
-        .or_else(|| sniff_charset(bytes))
+        .or_else(|| {
+            let media = content_type.split(';').next()?.trim();
+            if media.is_empty()
+                || media.eq_ignore_ascii_case("text/html")
+                || media.eq_ignore_ascii_case("application/xhtml+xml")
+            {
+                sniff_charset(bytes)
+            } else {
+                None
+            }
+        })
         .unwrap_or(encoding_rs::UTF_8)
+}
+
+fn extract_charset_param(val: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    for part in val.split(|&b| b == b';') {
+        let part = part.trim_ascii();
+        let Some(rest) = part.strip_prefix(b"charset") else {
+            continue;
+        };
+        let Some(value) = rest.trim_ascii_start().strip_prefix(b"=") else {
+            continue;
+        };
+        let label: Vec<u8> = value
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\''))
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            .collect();
+        if let Some(enc) = encoding_rs::Encoding::for_label(&label) {
+            return Some(enc);
+        }
+    }
+    None
+}
+
+fn sniff_meta_attrs(tag: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let mut i = 4usize; // skip "meta"
+    let mut http_equiv_ct = false;
+    let mut content_val: Option<&[u8]> = None;
+    while i < tag.len() {
+        while i < tag.len() && (tag[i].is_ascii_whitespace() || tag[i] == b'/') {
+            i += 1;
+        }
+        let ns = i;
+        while i < tag.len() && !tag[i].is_ascii_whitespace() && tag[i] != b'=' && tag[i] != b'/' {
+            i += 1;
+        }
+        if i == ns {
+            i += 1;
+            continue;
+        }
+        let name = &tag[ns..i];
+        while i < tag.len() && tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val: &[u8] = b"";
+        if tag.get(i) == Some(&b'=') {
+            i += 1;
+            while i < tag.len() && tag[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(&q) = tag.get(i).filter(|b| matches!(b, b'"' | b'\'')) {
+                i += 1;
+                let vs = i;
+                while i < tag.len() && tag[i] != q {
+                    i += 1;
+                }
+                val = &tag[vs..i];
+                if i < tag.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < tag.len() && !tag[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = &tag[vs..i];
+            }
+        }
+        if name == b"charset" {
+            let label: Vec<u8> = val
+                .trim_ascii()
+                .iter()
+                .copied()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                .collect();
+            if let Some(enc) = encoding_rs::Encoding::for_label(&label) {
+                return Some(enc);
+            }
+        } else if name == b"http-equiv" && val.trim_ascii() == b"content-type" {
+            http_equiv_ct = true;
+        } else if name == b"content" {
+            content_val = Some(val);
+        }
+    }
+    if http_equiv_ct {
+        return content_val.and_then(extract_charset_param);
+    }
+    None
 }
 
 fn sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let mut head = bytes[..bytes.len().min(1024)].to_vec();
     rc_native::ascii_lower_in_place(&mut head);
-    let pos = head.windows(7).position(|w| w == b"charset")?;
-    let mut rest = &head[pos + 7..];
-    while let Some(&b) = rest.first() {
-        if b.is_ascii_whitespace() {
-            rest = &rest[1..];
-        } else {
+    let mut rest = head.as_slice();
+    while let Some(i) = rest.iter().position(|&b| b == b'<') {
+        rest = &rest[i + 1..];
+        if rest.starts_with(b"!--") {
+            let end = rest.windows(3).position(|w| w == b"-->")?;
+            rest = &rest[end + 3..];
+            continue;
+        }
+        let end = rest.iter().position(|&b| b == b'>')?;
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        let name = tag
+            .split(|b| b.is_ascii_whitespace() || *b == b'/')
+            .next()?;
+        if matches!(name, b"body" | b"/head" | b"p") {
             break;
         }
+        if matches!(name, b"script" | b"style" | b"title" | b"textarea") {
+            let end = rest
+                .windows(name.len() + 2)
+                .position(|w| w.starts_with(b"</") && &w[2..] == name)?;
+            rest = &rest[end + name.len() + 2..];
+            continue;
+        }
+        if name != b"meta" {
+            continue;
+        }
+        if let Some(enc) = sniff_meta_attrs(tag) {
+            return Some(enc);
+        }
     }
-    let rest = rest.strip_prefix(b"=")?;
-    let label: Vec<u8> = rest
-        .iter()
-        .copied()
-        .skip_while(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-        .collect();
-    encoding_rs::Encoding::for_label(&label)
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn charset_examples_do_not_recode_content() {
+        for (media, body) in [
+            (
+                "application/json",
+                r#"{"example":"charset=windows-1252 日本語"}"#,
+            ),
+            ("text/plain", "<meta charset=windows-1252> 日本語"),
+            (
+                "text/html",
+                "<!--<meta charset=windows-1252>--><p>charset=windows-1252 日本語",
+            ),
+            (
+                "text/html",
+                r#"<meta name="description" content="Fix charset=windows-1252 bugs"><meta charset="utf-8"><p>日本語</p>"#,
+            ),
+        ] {
+            assert_eq!(decode_body(body.as_bytes(), media), body);
+        }
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS
+            .encode(r#"<meta http-equiv="Content-Type" content="charset=shift_jis"><p>日本語</p>"#);
+        assert!(decode_body(&sjis, "text/html").contains("日本語"));
+    }
 
     #[test]
     fn blocks_reserved_addresses() {
