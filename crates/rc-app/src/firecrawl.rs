@@ -21,10 +21,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::api::{FetchReq, PageQuery, auth_guard, err_resp, fetch_doc, map_err, validate_crawl};
+use crate::api::{
+    FetchReq, PageQuery, auth_guard, err_resp, fetch_doc, map_err, record_watch, validate_crawl,
+};
 use crate::state::AppState;
 
 const MAX_BATCH: usize = 256;
+const EXTRACT_CONCURRENCY: usize = 8;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -105,7 +108,7 @@ fn mode_for_formats(formats: &[String]) -> ExtractMode {
     }
 }
 
-fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[String]) -> Value {
+fn doc_to_firecrawl(doc: Document, formats: &[String], warnings: &[String]) -> Value {
     let want_all = formats.is_empty();
     let want_md = want_all || formats.iter().any(|f| f == "markdown");
     let want_html = formats.iter().any(|f| f == "html" || f == "rawHtml");
@@ -113,41 +116,39 @@ fn doc_to_firecrawl(doc: &Document, formats: &[String], warnings: &[String]) -> 
 
     let mut data = serde_json::Map::new();
     if want_md {
-        data.insert("markdown".into(), json!(doc.content));
+        data.insert("markdown".into(), Value::String(doc.content));
     }
-    if want_html && let Some(raw) = &doc.raw {
-        if formats.iter().any(|f| f == "rawHtml") {
-            data.insert("rawHtml".into(), json!(raw));
-        }
+    if want_html && let Some(raw) = doc.raw {
         if formats.iter().any(|f| f == "html") {
-            data.insert("html".into(), json!(raw));
+            if formats.iter().any(|f| f == "rawHtml") {
+                data.insert("rawHtml".into(), Value::String(raw.clone()));
+            }
+            data.insert("html".into(), Value::String(raw));
+        } else {
+            data.insert("rawHtml".into(), Value::String(raw));
         }
     }
     if want_links {
-        data.insert("links".into(), json!(doc.links));
+        data.insert("links".into(), Value::from(doc.links));
     }
     if !doc.json_ld.is_empty() {
-        data.insert("jsonLd".into(), json!(doc.json_ld));
+        data.insert("jsonLd".into(), Value::Array(doc.json_ld));
     }
     let mut meta = serde_json::Map::new();
-    meta.insert("sourceURL".into(), json!(doc.url));
+    meta.insert("sourceURL".into(), Value::String(doc.url));
     if let Some(s) = doc.meta.status {
         meta.insert("statusCode".into(), json!(s));
     }
-    if let Some(t) = &doc.meta.title {
-        meta.insert("title".into(), json!(t));
-    }
-    if let Some(d) = &doc.meta.description {
-        meta.insert("description".into(), json!(d));
-    }
-    if let Some(l) = &doc.meta.lang {
-        meta.insert("language".into(), json!(l));
-    }
-    if let Some(i) = &doc.meta.image {
-        meta.insert("ogImage".into(), json!(i));
-    }
-    if let Some(ct) = &doc.meta.content_type {
-        meta.insert("contentType".into(), json!(ct));
+    for (key, value) in [
+        ("title", doc.meta.title),
+        ("description", doc.meta.description),
+        ("language", doc.meta.lang),
+        ("ogImage", doc.meta.image),
+        ("contentType", doc.meta.content_type),
+    ] {
+        if let Some(value) = value {
+            meta.insert(key.into(), Value::String(value));
+        }
     }
     if doc.spa_hint {
         meta.insert("spaHint".into(), json!(true));
@@ -186,6 +187,13 @@ fn unsupported_warnings(opts: &ScrapeOptions) -> Vec<String> {
     w
 }
 
+fn success_data(data: Value) -> Response {
+    // Assigned rather than passed to `json!`, which would deep-copy the payload.
+    let mut body = json!({ "success": true });
+    body["data"] = data;
+    Json(body).into_response()
+}
+
 async fn scrape(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -219,27 +227,25 @@ async fn scrape(
     }
     match fetch_doc(&state, &fr).await {
         Ok((doc, _, true)) => {
-            let mut data = doc_to_firecrawl(&doc, &formats, &warnings);
+            let mut data = doc_to_firecrawl(doc, &formats, &warnings);
             if track {
                 data["changeTracking"] = json!({
                     "changeStatus": "same",
                     "notModified": true,
                 });
             }
-            Json(json!({ "success": true, "data": data })).into_response()
+            success_data(data)
         }
         Ok((doc, _, false)) => {
-            let mut data = doc_to_firecrawl(&doc, &formats, &warnings);
-            if track {
-                let diff = state.watches.record_with_validators(
-                    &doc.url,
-                    req.opts.only_main_content,
-                    &doc.xxh64,
-                    &doc.sha256,
-                    &doc.content,
-                    doc.meta.etag.clone(),
-                    doc.meta.last_modified.clone(),
-                );
+            let (doc, diff) = if track {
+                let (doc, diff) =
+                    record_watch(&state.watches, doc, req.opts.only_main_content).await;
+                (doc, Some(diff))
+            } else {
+                (doc, None)
+            };
+            let mut data = doc_to_firecrawl(doc, &formats, &warnings);
+            if let Some(diff) = diff {
                 let change_status = match diff.status {
                     rc_engine::DiffStatus::FirstSeen => "new",
                     rc_engine::DiffStatus::Unchanged => "same",
@@ -252,7 +258,7 @@ async fn scrape(
                     "diff": diff.diff,
                 });
             }
-            Json(json!({ "success": true, "data": data })).into_response()
+            success_data(data)
         }
         Err(e) => {
             state.counters.fetch_errors.fetch_add(1, Ordering::Relaxed);
@@ -351,7 +357,7 @@ async fn batch_scrape(
             match out {
                 Ok((doc, _, _)) => st
                     .runs
-                    .push_item(&run_id, doc_to_firecrawl(&doc, &formats, &warnings)),
+                    .push_item(&run_id, doc_to_firecrawl(doc, &formats, &warnings)),
                 Err(e) => {
                     let (_, code, msg) = map_err(&e);
                     st.runs
@@ -467,7 +473,7 @@ async fn crawl(
                     PageResult::Ok { doc, .. } => {
                         st_rx
                             .runs
-                            .push_item(&id_rx, doc_to_firecrawl(&doc, &formats, &warnings));
+                            .push_item(&id_rx, doc_to_firecrawl(*doc, &formats, &warnings));
                     }
                     PageResult::Error {
                         url,
@@ -738,7 +744,6 @@ async fn search(
             };
             let s = state.clone();
             let sem_c = sem.clone();
-            let fmts = formats.clone();
             let only_main = opts.only_main_content;
             let timeout_ms = opts.timeout;
             futs.push(async move {
@@ -759,24 +764,19 @@ async fn search(
                     if_none_match: None,
                     if_modified_since: None,
                 };
-                (
-                    idx,
-                    fetch_doc(&s, &fr).await.ok().map(|(d, _, _)| (d, fmts)),
-                )
+                (idx, fetch_doc(&s, &fr).await.ok().map(|(d, _, _)| d))
             });
         }
         while let Some((idx, fetched)) = futs.next().await {
-            if let Some((doc, fmts)) = fetched {
-                let fc = doc_to_firecrawl(&doc, &fmts, &warnings);
-                if let (Some(dst), Some(src)) = (data[idx].as_object_mut(), fc.as_object()) {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
+            if let Some(doc) = fetched
+                && let Value::Object(src) = doc_to_firecrawl(doc, &formats, &warnings)
+                && let Some(dst) = data[idx].as_object_mut()
+            {
+                dst.extend(src);
             }
         }
     }
-    Json(json!({ "success": true, "data": data })).into_response()
+    success_data(Value::Array(data))
 }
 
 #[derive(Debug, Deserialize)]
@@ -815,68 +815,77 @@ async fn extract(
         )
             .into_response();
     }
-    let mut extracted = Vec::new();
-    for url in &req.urls {
-        let fr = FetchReq {
-            url: url.clone(),
-            mode: ExtractMode::Markdown,
-            only_main: true,
-            chunks: false,
-            max_bytes: None,
-            timeout_ms: None,
-            ignore_robots: None,
-            headers: HashMap::new(),
-            include_tags: Vec::new(),
-            exclude_tags: Vec::new(),
-            if_none_match: None,
-            if_modified_since: None,
-        };
-        if let Ok((doc, _, _)) = fetch_doc(&state, &fr).await {
-            if let Some(llm_cfg) = state.llm.as_deref()
-                && (req.prompt.is_some() || req.schema.is_some())
-            {
-                match rc_engine::extract_with_llm(
-                    &state.search_client,
-                    llm_cfg,
-                    &doc.content,
-                    req.prompt.as_deref(),
-                    req.schema.as_ref(),
-                )
-                .await
-                {
-                    Ok(val) => {
-                        extracted.push(json!({ "url": doc.url, "data": val, "meta": doc.meta }));
-                        continue;
-                    }
-                    Err(e) => {
-                        extracted.push(json!({ "url": doc.url, "error": e.to_string(), "jsonLd": doc.json_ld, "meta": doc.meta }));
-                        continue;
-                    }
-                }
-            }
-            let mut obj = json!({
-                "url": doc.url,
-                "meta": doc.meta,
-                "jsonLd": doc.json_ld,
-            });
-            if let Some(props) = req
-                .schema
-                .as_ref()
-                .and_then(|s| s.get("properties"))
-                .and_then(Value::as_object)
-            {
-                let mut matched = serde_json::Map::new();
-                for key in props.keys() {
-                    if let Some(v) = doc.json_ld.iter().find_map(|ld| ld.get(key)).cloned() {
-                        matched.insert(key.clone(), v);
-                    }
-                }
-                obj["matched"] = Value::Object(matched);
-            }
-            extracted.push(obj);
-        }
+    let sem = tokio::sync::Semaphore::new(req.urls.len().min(EXTRACT_CONCURRENCY));
+    let mut futs = FuturesUnordered::new();
+    for (idx, url) in req.urls.iter().enumerate() {
+        let (state, req, sem) = (&state, &req, &sem);
+        futs.push(async move {
+            let _permit = sem.acquire().await.ok();
+            (idx, extract_one(state, req, url).await)
+        });
     }
-    Json(json!({ "success": true, "data": extracted })).into_response()
+    let mut slots: Vec<Option<Value>> = vec![None; req.urls.len()];
+    while let Some((idx, item)) = futs.next().await {
+        slots[idx] = item;
+    }
+    success_data(Value::Array(slots.into_iter().flatten().collect()))
+}
+
+/// Extracts one URL, returning `None` when the fetch fails.
+async fn extract_one(state: &AppState, req: &ExtractReq, url: &str) -> Option<Value> {
+    let fr = FetchReq {
+        url: url.to_string(),
+        mode: ExtractMode::Markdown,
+        only_main: true,
+        chunks: false,
+        max_bytes: None,
+        timeout_ms: None,
+        ignore_robots: None,
+        headers: HashMap::new(),
+        include_tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        if_none_match: None,
+        if_modified_since: None,
+    };
+    let (doc, _, _) = fetch_doc(state, &fr).await.ok()?;
+    if let Some(llm_cfg) = state.llm.as_deref()
+        && (req.prompt.is_some() || req.schema.is_some())
+    {
+        let outcome = rc_engine::extract_with_llm(
+            &state.search_client,
+            llm_cfg,
+            &doc.content,
+            req.prompt.as_deref(),
+            req.schema.as_ref(),
+        )
+        .await;
+        return Some(match outcome {
+            Ok(val) => json!({ "url": doc.url, "data": val, "meta": doc.meta }),
+            Err(e) => {
+                json!({ "url": doc.url, "error": e.to_string(), "jsonLd": doc.json_ld, "meta": doc.meta })
+            }
+        });
+    }
+    let mut obj = json!({
+        "url": doc.url,
+        "meta": doc.meta,
+        "jsonLd": doc.json_ld,
+    });
+    if let Some(props) = req
+        .schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        let mut matched = serde_json::Map::new();
+        for key in props.keys() {
+            if let Some(v) = doc.json_ld.iter().find_map(|ld| ld.get(key)).cloned() {
+                matched.insert(key.clone(), v);
+            }
+        }
+        obj["matched"] = Value::Object(matched);
+    }
+    Some(obj)
 }
 
 #[cfg(test)]
@@ -906,7 +915,7 @@ mod tests {
         assert!(warnings[0].contains("\"json\""));
         assert!(warnings[1].contains("\"summary\""));
         assert!(warnings[2].contains("screenshot"));
-        let data = doc_to_firecrawl(&Document::default(), &names, &warnings);
+        let data = doc_to_firecrawl(Document::default(), &names, &warnings);
         assert!(data.get("markdown").is_some() && data.get("links").is_some());
         assert!(data["warning"].as_str().unwrap().contains("json"));
     }

@@ -593,20 +593,16 @@ pub fn render_text_document(
         .trim()
         .to_ascii_lowercase();
     let fenced = |lang: &str, text: &str| -> (String, bool) {
-        let fence = dynamic_fence(text);
+        // Bound the backtick scan to what can actually be emitted.
+        let fence = dynamic_fence(utf8_prefix(text, max_bytes));
         let overhead = 2 * fence.len() + lang.len() + 2;
-        let budget = max_bytes.saturating_sub(overhead);
-        let fence_trunc = overhead > max_bytes || text.len() > budget;
         if overhead > max_bytes {
             return (String::new(), true);
         }
-        let mut end = budget.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let budget = max_bytes - overhead;
         (
-            format!("{fence}{lang}\n{}\n{fence}", &text[..end]),
-            fence_trunc,
+            format!("{fence}{lang}\n{}\n{fence}", utf8_prefix(text, budget)),
+            text.len() > budget,
         )
     };
     let (mut md, mut truncated) = if media == "application/json" || media.ends_with("+json") {
@@ -616,9 +612,9 @@ pub fn render_text_document(
                 .ok()
                 .and_then(|v| serde_json::to_string_pretty(&v).ok())
                 .filter(|s| s.len() <= max_bytes.min(body.len().saturating_mul(4).max(4096)))
-                .unwrap_or_else(|| body.to_string())
+                .map_or(Cow::Borrowed(body), Cow::Owned)
         } else {
-            body.to_string()
+            Cow::Borrowed(body)
         };
         fenced("json", &pretty)
     } else if media == "text/csv" || media == "text/tab-separated-values" || media == "text/tsv" {
@@ -627,16 +623,15 @@ pub fn render_text_document(
     } else if media == "application/xml" || media == "text/xml" || media.ends_with("+xml") {
         fenced("xml", body)
     } else {
-        (body.to_string(), false)
+        (
+            utf8_prefix(body, max_bytes).to_string(),
+            body.len() > max_bytes,
+        )
     };
 
     if md.len() > max_bytes {
         truncated = true;
-        let mut end = max_bytes;
-        while !md.is_char_boundary(end) {
-            end -= 1;
-        }
-        md.truncate(end);
+        md.truncate(utf8_prefix(&md, max_bytes).len());
     }
     let fp = rc_native::xxh64(md.as_bytes(), 0);
     let sh = rc_native::simhash64(md.as_bytes());
@@ -654,6 +649,14 @@ pub fn render_text_document(
         parse_us: t0.elapsed().as_micros() as u64,
         ..Default::default()
     }
+}
+
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn dynamic_fence(text: &str) -> String {
@@ -881,6 +884,7 @@ fn wrap_fenced_chunk<'a>(
     body: &str,
     close_fence: &str,
     path_id: usize,
+    tokens: usize,
 ) -> Block<'a> {
     let mut text = String::with_capacity(open_line.len() + body.len() + close_fence.len() + 2);
     text.push_str(open_line);
@@ -890,7 +894,6 @@ fn wrap_fenced_chunk<'a>(
         text.push('\n');
     }
     text.push_str(close_fence);
-    let tokens = estimate_tokens(&text);
     Block {
         path_id,
         kind: ChunkKind::Code,
@@ -928,7 +931,14 @@ fn push_code_blocks<'a>(
     let base_n = open_n + close_n;
 
     if body.is_empty() {
-        blocks.push(wrap_fenced_chunk(open_line, "", &close_fence, path_id));
+        let tokens = tokens_from_counts(open_a + close_a + 1, open_n + close_n);
+        blocks.push(wrap_fenced_chunk(
+            open_line,
+            "",
+            &close_fence,
+            path_id,
+            tokens,
+        ));
         return;
     }
 
@@ -948,6 +958,7 @@ fn push_code_blocks<'a>(
                 &cur_body,
                 &close_fence,
                 path_id,
+                tokens_from_counts(base_a + cur_a, base_n + cur_n),
             ));
             cur_body.clear();
             cur_a = 0;
@@ -979,6 +990,7 @@ fn push_code_blocks<'a>(
                     &line[start..end],
                     &close_fence,
                     path_id,
+                    tokens_from_counts(base_a + seg_a, base_n + seg_n),
                 ));
                 start = end;
             }
@@ -1000,6 +1012,7 @@ fn push_code_blocks<'a>(
             &cur_body,
             &close_fence,
             path_id,
+            tokens_from_counts(base_a + cur_a, base_n + cur_n),
         ));
     }
 }
@@ -1042,7 +1055,7 @@ fn push_table_blocks<'a>(
                 text.push_str(&prefix);
                 text.push('\n');
                 text.push_str(&cur_rows);
-                let tokens = estimate_tokens(&text);
+                let tokens = tokens_from_counts(pre_a + 1 + cur_a, pre_n + cur_n);
                 blocks.push(Block {
                     path_id,
                     kind: ChunkKind::Table,
@@ -1066,7 +1079,7 @@ fn push_table_blocks<'a>(
             text.push_str(&prefix);
             text.push('\n');
             text.push_str(&cur_rows);
-            let tokens = estimate_tokens(&text);
+            let tokens = tokens_from_counts(pre_a + 1 + cur_a, pre_n + cur_n);
             blocks.push(Block {
                 path_id,
                 kind: ChunkKind::Table,
@@ -1084,7 +1097,7 @@ fn push_table_blocks<'a>(
         let (ra, rn) = count_utf8_classes(row);
         let sep = usize::from(!cur.is_empty());
         if !cur.is_empty() && tokens_from_counts(cur_a + sep + ra, cur_n + rn) > target {
-            let tokens = estimate_tokens(&cur);
+            let tokens = tokens_from_counts(cur_a, cur_n);
             blocks.push(Block {
                 path_id,
                 kind: ChunkKind::Table,
@@ -1103,7 +1116,7 @@ fn push_table_blocks<'a>(
         cur_n += rn;
     }
     if !cur.is_empty() {
-        let tokens = estimate_tokens(&cur);
+        let tokens = tokens_from_counts(cur_a, cur_n);
         blocks.push(Block {
             path_id,
             kind: ChunkKind::Table,
@@ -1286,19 +1299,8 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             text.push_str(&b.text);
         }
         let id = chunk_id(rc_native::xxh64(text.as_bytes(), i as u64));
-        chunks.push(Chunk {
-            id,
-            index: chunks.len(),
-            headings: heading_paths[path_id].clone(),
-            kind,
-            tokens_est: tokens,
-            text,
-        });
-        if j >= blocks.len() {
-            break;
-        }
         let mut next = j;
-        if overlap > 0 && blocks[j].path_id == path_id {
+        if overlap > 0 && blocks.get(j).is_some_and(|b| b.path_id == path_id) {
             let mut carried = 0;
             while next > i + 1 {
                 let prev = next - 1;
@@ -1309,6 +1311,20 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
                 next = prev;
             }
         }
+        // Path ids only increase, so a section's last chunk can take its path.
+        let headings = if blocks.get(next).is_some_and(|b| b.path_id == path_id) {
+            heading_paths[path_id].clone()
+        } else {
+            std::mem::take(&mut heading_paths[path_id])
+        };
+        chunks.push(Chunk {
+            id,
+            index: chunks.len(),
+            headings,
+            kind,
+            tokens_est: tokens,
+            text,
+        });
         i = next;
     }
     chunks
@@ -1508,6 +1524,25 @@ mod tests {
                     crate::url_norm::resolve_href(&base, h),
                     "mismatch for base={b} href={h}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_token_counts_match_their_text() {
+        let rows = "| あ | b |\n".repeat(40);
+        let code = "let x = 1; // あ\n".repeat(40);
+        let long = "z".repeat(400);
+        for md in [
+            format!("# H\n\n| a | b |\n| --- | --- |\n{rows}"),
+            rows.clone(),
+            format!("```rs\n{code}{long}\n```"),
+            format!("```{long}\n```"),
+        ] {
+            let chunks = chunk_markdown(&md, 32, 0);
+            assert!(!chunks.is_empty());
+            for c in chunks {
+                assert_eq!(c.tokens_est, estimate_tokens(&c.text), "{}", c.text);
             }
         }
     }

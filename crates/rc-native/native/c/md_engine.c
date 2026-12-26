@@ -173,6 +173,29 @@ static inline bool is_name_char(uint8_t c) {
     return NAME_CHAR_LUT[c] != 0;
 }
 
+/* Bytes that end an attribute name: HTML whitespace, '=', '>' and '/'. */
+static const uint8_t ATTR_NAME_STOP_LUT[256] = {
+    ['\t'] = 1, ['\n'] = 1, ['\f'] = 1, ['\r'] = 1, [' '] = 1,
+    ['='] = 1, ['>'] = 1, ['/'] = 1,
+};
+
+/* Word-sized runs dominate prose, so copy them without a libc call. */
+static inline __attribute__((always_inline)) uint8_t *copy_run(uint8_t *out, const uint8_t *src,
+                                                               size_t n) {
+    if (n > 16) {
+        memcpy(out, src, n);
+    } else if (n >= 8) {
+        memcpy(out, src, 8);
+        memcpy(out + n - 8, src + n - 8, 8);
+    } else if (n >= 4) {
+        memcpy(out, src, 4);
+        memcpy(out + n - 4, src + n - 4, 4);
+    } else {
+        for (size_t k = 0; k < n; ++k) out[k] = src[k];
+    }
+    return out + n;
+}
+
 static inline bool eq_ci(const uint8_t *a, size_t alen, const char *lit, size_t llen) {
     if (alen != llen) {
         return false;
@@ -886,7 +909,7 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
             return i + 1 < len ? i + 1 : len;
         }
         size_t ns = i;
-        while (i < len && !is_ws(src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/') {
+        while (i < len && !ATTR_NAME_STOP_LUT[src[i]]) {
             i++;
         }
         size_t nlen = i - ns;
@@ -1272,14 +1295,25 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
 
     size_t rem = len - i;
     bool escape_pipe = (st->cell_depth > 0 && dst != &st->doc->title);
-    if (!escape_pipe && dst->len + rem + 2 <= dst->limit && buf_reserve(dst, rem + 2)) {
+    /* Worst case up front, so the loop below never needs a limit check. */
+    size_t worst = (escape_pipe ? 2 * rem : rem) + 2;
+    if (dst->len + worst <= dst->limit && buf_reserve(dst, worst)) {
         uint8_t *out = dst->data + dst->len;
         const uint8_t *p = src + i;
         const uint8_t *end = src + len;
         while (p < end) {
             uint8_t c = *p++;
             if (!WS_LUT[c]) {
-                *out++ = c;
+                if (escape_pipe) {
+                    if (c == '|') *out++ = '\\';
+                    *out++ = c;
+                } else {
+                    const uint8_t *run = p - 1;
+                    while (p < end && !WS_LUT[*p]) {
+                        ++p;
+                    }
+                    out = copy_run(out, run, (size_t)(p - run));
+                }
             } else {
                 while (p < end && WS_LUT[*p]) {
                     ++p;
@@ -1473,11 +1507,12 @@ static bool clean_url(ParserState *st, const uint8_t *val, size_t len) {
     size_t s = 0, e = st->raw.len;
     while (s < e && st->raw.data[s] <= 0x20) s++;
     while (e > s && st->raw.data[e - 1] <= 0x20) e--;
-    for (size_t i = s; i < e; ++i) {
-        uint8_t c = st->raw.data[i];
-        if (c < 0x20 || c == 0x7F) continue;
-        if (c == ' ') buf_push_str(&st->url, "%20");
-        else buf_push_byte(&st->url, c);
+    if (e > s) buf_reserve(&st->url, e - s);
+    for (size_t i = s; i < e;) {
+        size_t run = i;
+        while (i < e && st->raw.data[i] > 0x20 && st->raw.data[i] != 0x7F) i++;
+        if (i > run) buf_push_bytes(&st->url, st->raw.data + run, i - run);
+        if (i < e && st->raw.data[i++] == ' ') buf_push_str(&st->url, "%20");
     }
     return st->url.len > 0 && !st->raw.truncated && !st->url.truncated;
 }
@@ -2101,6 +2136,25 @@ static bool has_boilerplate_attrs(const uint8_t *name, uint32_t tag_key,
     return !has_token(cls, CONTENT_TOKENS, nc, false) && !has_token(id, CONTENT_TOKENS, nc, false);
 }
 
+/* Appends `st->url`, encoding '|' inside tables so it cannot split a cell. */
+static void push_url_escaped(ParserState *st, RcBuf *dst) {
+    const uint8_t *url = st->url.data;
+    size_t len = st->url.len;
+    if (st->cell_depth == 0) {
+        buf_push_bytes(dst, url, len);
+        return;
+    }
+    for (size_t i = 0; i < len;) {
+        size_t rel = inline_find_byte(url + i, len - i, '|');
+        buf_push_bytes(dst, url + i, rel);
+        i += rel;
+        if (i < len) {
+            buf_push_str(dst, "%7C");
+            i++;
+        }
+    }
+}
+
 static void record_link(ParserState *st, const TagAttrs *attrs, bool set_anchor) {
     const AttrView *href = find_attr(attrs, "href", 4);
     if (!href || href->vlen == 0 || !clean_link(st, href->val, href->vlen)) {
@@ -2113,10 +2167,8 @@ static void record_link(ParserState *st, const TagAttrs *attrs, bool set_anchor)
 
     if (set_anchor && st->url.len <= RC_MAX_HREF_BYTES) {
         reset_buf(&st->anchor_href);
-        for (size_t i = 0; i < st->url.len; ++i) {
-            if (st->url.data[i] == '|' && st->cell_depth > 0) buf_push_str(&st->anchor_href, "%7C");
-            else buf_push_byte(&st->anchor_href, st->url.data[i]);
-        }
+        buf_reserve(&st->anchor_href, st->url.len);
+        push_url_escaped(st, &st->anchor_href);
     }
 }
 
@@ -2214,20 +2266,32 @@ static void emit_image(ParserState *st, const TagAttrs *attrs) {
     if (alt && alt->vlen > 0) {
         reset_buf(&st->raw);
         push_decoded_attr(&st->raw, alt->val, alt->vlen);
-        for (size_t i = 0; i < st->raw.len; ++i) {
-            uint8_t c = st->raw.data[i];
-            if (is_ws(c)) c = ' ';
-            if (c == '[' || c == ']' || c == '\\' || (c == '|' && st->cell_depth > 0)) {
-                buf_push_byte(dst, '\\');
+        buf_reserve(dst, st->raw.len);
+        for (size_t i = 0; i < st->raw.len;) {
+            size_t run = i;
+            uint8_t c = 0;
+            for (; i < st->raw.len; ++i) {
+                c = st->raw.data[i];
+                /* A plain space is the only whitespace copied unchanged. */
+                if ((is_ws(c) && c != ' ') || c == '[' || c == ']' || c == '\\' ||
+                    (c == '|' && st->cell_depth > 0)) {
+                    break;
+                }
             }
-            buf_push_byte(dst, c);
+            if (i > run) buf_push_bytes(dst, st->raw.data + run, i - run);
+            if (i >= st->raw.len) break;
+            if (is_ws(c)) {
+                buf_push_byte(dst, ' ');
+            } else {
+                buf_push_byte(dst, '\\');
+                buf_push_byte(dst, c);
+            }
+            i++;
         }
     }
     buf_push_str(dst, "](");
-    for (size_t i = 0; i < st->url.len; ++i) {
-        if (st->url.data[i] == '|' && st->cell_depth > 0) buf_push_str(dst, "%7C");
-        else buf_push_byte(dst, st->url.data[i]);
-    }
+    buf_reserve(dst, st->url.len + 1);
+    push_url_escaped(st, dst);
     buf_push_byte(dst, ')');
 }
 

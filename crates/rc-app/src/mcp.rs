@@ -19,12 +19,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::api::auth_guard;
+use crate::api::{auth_guard, record_watch};
 use crate::state::{AppState, GLOBAL_FETCH_LIMIT};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const MAX_HTTP_BATCH: usize = 64;
+const HTTP_BATCH_CONCURRENCY: usize = 8;
 
 pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -67,21 +68,33 @@ pub async fn http_post(State(state): State<AppState>, headers: HeaderMap, body: 
                 )
                     .into_response();
             }
-            let mut responses = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(resp) = dispatch_message(
-                    &state.client,
-                    &state.search_client,
-                    &state.watches,
-                    &state.fetch_sem,
-                    state.rustxng_url.as_deref(),
-                    &item,
-                )
-                .await
-                {
-                    responses.push(resp);
+            // Bounded because not every tool draws from the global fetch budget.
+            let sem = Semaphore::new(HTTP_BATCH_CONCURRENCY);
+            let mut futs = FuturesUnordered::new();
+            for (idx, item) in items.iter().enumerate() {
+                let (state, sem) = (&state, &sem);
+                futs.push(async move {
+                    let _permit = sem.acquire().await.ok();
+                    let resp = dispatch_message(
+                        &state.client,
+                        &state.search_client,
+                        &state.watches,
+                        &state.fetch_sem,
+                        state.rustxng_url.as_deref(),
+                        item,
+                    )
+                    .await;
+                    (idx, resp)
+                });
+            }
+            let mut indexed = Vec::with_capacity(items.len());
+            while let Some((idx, resp)) = futs.next().await {
+                if let Some(resp) = resp {
+                    indexed.push((idx, resp));
                 }
             }
+            indexed.sort_unstable_by_key(|&(idx, _)| idx);
+            let responses: Vec<Value> = indexed.into_iter().map(|(_, resp)| resp).collect();
             if responses.is_empty() {
                 StatusCode::ACCEPTED.into_response()
             } else {
@@ -495,15 +508,7 @@ async fn call_tool(
             .await
             {
                 Ok(doc) => {
-                    let diff = watches.record_with_validators(
-                        &doc.url,
-                        only_main,
-                        &doc.xxh64,
-                        &doc.sha256,
-                        &doc.content,
-                        doc.meta.etag,
-                        doc.meta.last_modified,
-                    );
+                    let (doc, diff) = record_watch(watches, doc, only_main).await;
                     text_result(json!({ "diff": diff, "title": doc.meta.title }), false)
                 }
                 Err(e) => text_result(json!({ "error": e }), true),

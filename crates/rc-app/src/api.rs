@@ -22,7 +22,7 @@ use rc_engine::doc::{Document, ExtractMode, ParseOpts, parse_html_document, rend
 use rc_engine::runs::{RunFinishGuard, RunKind, RunState, WebhookTarget, fire_webhook};
 use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
-use rc_engine::{Error, ErrorCode, FetchHeaders, Payload};
+use rc_engine::{DiffEntry, Error, ErrorCode, FetchHeaders, Payload, WatchStore};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -135,13 +135,11 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
                 "Host header rejected (set RUSTCRAWL_TOKEN or RUSTCRAWL_KEYS for remote access)",
             ));
         }
+        if !state.limiter.is_enabled() {
+            return None;
+        }
         if state.trust_proxy_headers {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|s| format!("ip:{}", s.trim()))
-                .unwrap_or_else(|| "ip:local".into())
+            auth_failure_bucket(state, headers)
         } else {
             "ip:local".into()
         }
@@ -154,9 +152,11 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
         let id = got.and_then(|s| state.auth.verify(s));
         // A request without credentials is not a guess and does not count.
         let succeeded = id.is_some() || supplied.is_none();
-        let bucket = auth_failure_bucket(state, headers);
-        if let Err(wait) = state.limiter.check_auth(&bucket, succeeded) {
-            return Some(rate_limited(wait));
+        if state.limiter.is_enabled() {
+            let bucket = auth_failure_bucket(state, headers);
+            if let Err(wait) = state.limiter.check_auth(&bucket, succeeded) {
+                return Some(rate_limited(wait));
+            }
         }
         match id {
             Some(id) => id,
@@ -170,6 +170,36 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
         }
     };
     state.limiter.check(&bucket).err().map(rate_limited)
+}
+
+/// Records a snapshot off the async workers and hands `doc` back.
+pub(crate) async fn record_watch(
+    watches: &WatchStore,
+    doc: Document,
+    only_main: bool,
+) -> (Document, DiffEntry) {
+    let watches = watches.clone();
+    // Diffing and persisting the snapshot would stall a runtime worker.
+    tokio::task::spawn_blocking(move || {
+        let diff = watches.record_with_validators(
+            &doc.url,
+            only_main,
+            &doc.xxh64,
+            &doc.sha256,
+            &doc.content,
+            doc.meta.etag.clone(),
+            doc.meta.last_modified.clone(),
+        );
+        (doc, diff)
+    })
+    .await
+    .expect("watch record task failed")
+}
+
+fn ndjson_line<T: serde::Serialize>(value: &T) -> Option<String> {
+    let mut line = serde_json::to_string(value).ok()?;
+    line.push('\n');
+    Some(line)
 }
 
 pub(crate) fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -560,7 +590,7 @@ async fn batch_post(
                             json!({ "ok": false, "url": url, "code": code, "message": msg })
                         }
                     };
-                    Some(format!("{line}\n"))
+                    ndjson_line(&line)
                 });
             }
             while let Some(opt) = futs.next().await {
@@ -726,8 +756,8 @@ async fn forward_pages(
 ) {
     let forward = async {
         while let Some(item) = rx.recv().await {
-            if let Ok(line) = serde_json::to_string(&item)
-                && out.send(format!("{line}\n")).await.is_err()
+            if let Some(line) = ndjson_line(&item)
+                && out.send(line).await.is_err()
             {
                 break;
             }
@@ -784,13 +814,11 @@ async fn crawl_post(
             let handle =
                 tokio::spawn(async move { run_crawl(&client, &seed, &opts, flag, tx).await });
             forward_pages(rx, &out_tx, &cancel).await;
-            if let Ok(Ok(summary)) = handle.await {
-                let _ = out_tx
-                    .send(format!(
-                        "{}\n",
-                        json!({ "outcome": "summary", "summary": summary })
-                    ))
-                    .await;
+            if let Ok(Ok(summary)) = handle.await
+                && let Some(line) =
+                    ndjson_line(&json!({ "outcome": "summary", "summary": summary }))
+            {
+                let _ = out_tx.send(line).await;
             }
         });
         let body = Body::from_stream(ReceiverStream::new(out_rx).map(Ok::<_, Infallible>));
@@ -968,15 +996,7 @@ async fn watch_post(
         }))
         .into_response(),
         Ok((doc, elapsed_ms, false)) => {
-            let diff = state.watches.record_with_validators(
-                &doc.url,
-                req.only_main,
-                &doc.xxh64,
-                &doc.sha256,
-                &doc.content,
-                doc.meta.etag.clone(),
-                doc.meta.last_modified.clone(),
-            );
+            let (doc, diff) = record_watch(&state.watches, doc, req.only_main).await;
             Json(json!({ "elapsed_ms": elapsed_ms, "diff": diff, "doc": doc })).into_response()
         }
         Err(e) => {
@@ -1023,8 +1043,8 @@ async fn search_post(
         tokio::spawn(async move {
             if !q.fetch_content {
                 for h in hits {
-                    if let Ok(line) = serde_json::to_string(&h)
-                        && tx.send(format!("{line}\n")).await.is_err()
+                    if let Some(line) = ndjson_line(&h)
+                        && tx.send(line).await.is_err()
                     {
                         break;
                     }
@@ -1067,7 +1087,7 @@ async fn search_post(
                         }
                         Err(e) => hit.fetch_error = Some(e.to_string()),
                     }
-                    serde_json::to_string(&hit).ok().map(|l| format!("{l}\n"))
+                    ndjson_line(&hit)
                 });
             }
             while let Some(opt) = futs.next().await {
@@ -1208,7 +1228,7 @@ async fn run_stream(
         return err_resp(StatusCode::NOT_FOUND, "not_found", "run not found");
     };
     if let Some(st) = terminal {
-        let total = state.runs.get_page(&id, 0, 0).map_or(0, |s| s.total);
+        let total = state.runs.run_total(&id).unwrap_or(0);
         let data = serde_json::to_string(&rc_engine::runs::RunEvent::Finished { state: st, total })
             .unwrap_or_default();
         return Sse::new(stream::once(async move {

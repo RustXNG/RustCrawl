@@ -44,7 +44,8 @@ fn main() {
     let scan_obj = out_dir.join("rc_scan.o");
     for (src, obj) in [("native/c/md_engine.c", &engine_obj), (scan_src, &scan_obj)] {
         let mut command = Command::new(&cc);
-        command.args(["-O3", "-fPIC", "-c"]);
+        // Aligned entry points keep hot-loop speed from shifting with unrelated code edits.
+        command.args(["-O3", "-fPIC", "-falign-functions=64", "-c"]);
         if src.ends_with(".c") {
             command
                 .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])

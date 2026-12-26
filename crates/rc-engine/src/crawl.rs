@@ -170,6 +170,9 @@ pub async fn run_crawl(
                 return false;
             }
         }
+        if include_re.is_empty() && exclude_re.is_empty() {
+            return true;
+        }
         let pq = path_and_query(u);
         if exclude_re.iter().any(|r| r.is_match(&pq)) {
             return false;
@@ -221,6 +224,7 @@ pub async fn run_crawl(
         }
     }
 
+    let task_opts = Arc::new(opts.clone());
     let mut tasks = JoinSet::new();
     let cancelled = async {
         while !cancel.load(AtomicOrdering::Relaxed) {
@@ -242,7 +246,7 @@ pub async fn run_crawl(
             }
             scheduled += 1;
             let client = client.clone();
-            let opts = opts.clone();
+            let opts = Arc::clone(&task_opts);
             let slots = next_allowed.clone();
             tasks.spawn(async move {
                 if let Ok(url) = Url::parse(&item.url)

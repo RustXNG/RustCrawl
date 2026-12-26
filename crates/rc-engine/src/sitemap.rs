@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::net::{FetchClient, FetchHeaders, Payload};
-use crate::url_norm::{normalize, resolve_href, same_or_subdomain, same_origin};
+use crate::url_norm::{normalize, normalize_url, resolve_href, same_or_subdomain, same_origin};
 
 pub const MAX_DISCOVER_URLS: usize = 5_000;
 const MAX_SITEMAP_ENTRIES: usize = 50_000;
@@ -75,19 +75,17 @@ pub async fn discover_site(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
 
-    let in_scope = |cand: &str| -> bool {
-        let Ok(u) = Url::parse(cand) else {
-            return false;
-        };
+    let url_in_scope = |u: &Url| -> bool {
         if opts.include_subdomains {
-            same_or_subdomain(&seed_url, &u)
+            same_or_subdomain(&seed_url, u)
         } else {
-            same_origin(&seed_url, &u)
+            same_origin(&seed_url, u)
         }
     };
+    let in_scope = |cand: &str| Url::parse(cand).is_ok_and(|u| url_in_scope(&u));
     let matches_kw = |cand: &str| match &kw {
         None => true,
-        Some(k) => cand.to_ascii_lowercase().contains(k),
+        Some(k) => contains_ignore_ascii_case(cand, k),
     };
 
     let mut seen = BTreeSet::new();
@@ -172,17 +170,20 @@ pub async fn discover_site(
                         truncated = true;
                     }
                     if is_index {
+                        let index_url = Url::parse(&sm_url).ok();
                         for (loc, _) in entries {
                             if queue.len() >= MAX_SITEMAPS {
                                 truncated = true;
                                 break;
                             }
                             // An index may also reference files on its own host.
-                            let sibling = Url::parse(&sm_url)
-                                .ok()
-                                .zip(Url::parse(&loc).ok())
-                                .is_some_and(|(index, child)| same_origin(&index, &child));
-                            if sibling || in_scope(&loc) {
+                            let allowed = Url::parse(&loc).is_ok_and(|child| {
+                                index_url
+                                    .as_ref()
+                                    .is_some_and(|index| same_origin(index, &child))
+                                    || url_in_scope(&child)
+                            });
+                            if allowed {
                                 queue.push((loc, DiscoverySource::SitemapIndex));
                             } else {
                                 errors.push(format!("{loc}: skipped out-of-scope sitemap"));
@@ -194,10 +195,14 @@ pub async fn discover_site(
                                 truncated = true;
                                 break;
                             }
-                            let Some(norm) = normalize(&loc) else {
+                            let Some(parsed) = normalize_url(&loc) else {
                                 continue;
                             };
-                            if in_scope(&norm) && matches_kw(&norm) && seen.insert(norm.clone()) {
+                            if !url_in_scope(&parsed) {
+                                continue;
+                            }
+                            let norm = String::from(parsed);
+                            if matches_kw(&norm) && seen.insert(norm.clone()) {
                                 urls.push(DiscoveredUrl {
                                     url: norm,
                                     source,
@@ -259,6 +264,14 @@ pub async fn discover_site(
         elapsed_ms: started.elapsed().as_millis() as u64,
         errors,
     })
+}
+
+// `needle` must be non-empty.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 pub struct SitemapParsed {

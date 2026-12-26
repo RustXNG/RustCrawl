@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_BUCKETS: usize = 4_096;
 const WINDOW: Duration = Duration::from_secs(60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct ApiAuth {
@@ -65,11 +66,35 @@ impl ApiAuth {
     }
 }
 
+struct Buckets {
+    map: HashMap<String, (Instant, u32)>,
+    last_sweep: Instant,
+}
+
+impl Buckets {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            last_sweep: Instant::now(),
+        }
+    }
+
+    fn has_room(&mut self, now: Instant) -> bool {
+        // Throttled so a flood of new keys cannot force a full scan per request.
+        if self.map.len() >= MAX_BUCKETS && now.duration_since(self.last_sweep) >= SWEEP_INTERVAL {
+            self.last_sweep = now;
+            self.map
+                .retain(|_, (ts, _)| now.duration_since(*ts) < WINDOW);
+        }
+        self.map.len() < MAX_BUCKETS
+    }
+}
+
 pub struct RateLimiter {
     limit_per_min: Option<u32>,
-    buckets: Mutex<HashMap<String, (Instant, u32)>>,
+    buckets: Mutex<Buckets>,
     // Kept apart so failed logins cannot crowd authenticated keys out of `buckets`.
-    failures: Mutex<HashMap<String, (Instant, u32)>>,
+    failures: Mutex<Buckets>,
 }
 
 impl RateLimiter {
@@ -84,9 +109,13 @@ impl RateLimiter {
     pub fn new(limit_per_min: Option<u32>) -> Self {
         Self {
             limit_per_min,
-            buckets: Mutex::new(HashMap::new()),
-            failures: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(Buckets::new()),
+            failures: Mutex::new(Buckets::new()),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.limit_per_min.is_some()
     }
 
     /// Counts failed logins; a locked-out bucket is refused even if `succeeded`.
@@ -95,11 +124,11 @@ impl RateLimiter {
             return Ok(());
         };
         let now = Instant::now();
-        let mut map = self.failures.lock().expect("rate limiter poisoned");
-        if let Some(&(since, count)) = map.get(bucket) {
+        let mut failures = self.failures.lock().expect("rate limiter poisoned");
+        if let Some(&(since, count)) = failures.map.get(bucket) {
             let elapsed = now.duration_since(since);
             if elapsed >= WINDOW {
-                map.remove(bucket);
+                failures.map.remove(bucket);
             } else if count >= limit {
                 return Err(WINDOW.saturating_sub(elapsed).as_secs().max(1));
             }
@@ -107,13 +136,13 @@ impl RateLimiter {
         if succeeded {
             return Ok(());
         }
-        if map.len() >= MAX_BUCKETS && !map.contains_key(bucket) {
-            map.retain(|_, (ts, _)| now.duration_since(*ts) < WINDOW);
-            if map.len() >= MAX_BUCKETS {
-                return Err(5);
-            }
+        if let Some(entry) = failures.map.get_mut(bucket) {
+            entry.1 += 1;
+        } else if failures.has_room(now) {
+            failures.map.insert(bucket.to_string(), (now, 1));
+        } else {
+            return Err(5);
         }
-        map.entry(bucket.to_string()).or_insert((now, 0)).1 += 1;
         Ok(())
     }
 
@@ -123,26 +152,30 @@ impl RateLimiter {
             return Ok(());
         };
         let now = Instant::now();
-        let mut map = self.buckets.lock().expect("rate limiter poisoned");
-        if map.len() >= MAX_BUCKETS && !map.contains_key(bucket) {
-            map.retain(|_, (ts, _)| now.duration_since(*ts) < WINDOW);
-            if map.len() >= MAX_BUCKETS {
-                return Err(5);
-            }
+        let mut buckets = self.buckets.lock().expect("rate limiter poisoned");
+        // Looked up first so known keys do not allocate.
+        if let Some(entry) = buckets.map.get_mut(bucket) {
+            return count_hit(entry, now, limit);
         }
-        let entry = map.entry(bucket.to_string()).or_insert((now, 0));
-        let elapsed = now.duration_since(entry.0);
-        if elapsed >= WINDOW {
-            *entry = (now, 1);
-            return Ok(());
+        if !buckets.has_room(now) {
+            return Err(5);
         }
-        if entry.1 >= limit {
-            let wait = WINDOW.saturating_sub(elapsed).as_secs().max(1);
-            return Err(wait);
-        }
-        entry.1 += 1;
-        Ok(())
+        let entry = buckets.map.entry(bucket.to_string()).or_insert((now, 0));
+        count_hit(entry, now, limit)
     }
+}
+
+fn count_hit(entry: &mut (Instant, u32), now: Instant, limit: u32) -> Result<(), u64> {
+    let elapsed = now.duration_since(entry.0);
+    if elapsed >= WINDOW {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= limit {
+        return Err(WINDOW.saturating_sub(elapsed).as_secs().max(1));
+    }
+    entry.1 += 1;
+    Ok(())
 }
 
 #[cfg(test)]
