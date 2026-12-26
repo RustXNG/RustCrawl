@@ -2,14 +2,17 @@
 //! Invokes the configured executable directly (no shell) with the validated URL
 //! as the sole argument and reads rendered HTML from stdout with strict caps.
 
+use std::future::Future;
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use url::{Host, Url};
 
 use crate::error::{Error, Result};
-use crate::net::{FetchConfig, validate_public_url_with_cidrs};
+use crate::net::{FetchConfig, is_allowed_ip, validate_public_url_with_cidrs};
 
 const MAX_RENDERED_HTML: usize = 8 * 1024 * 1024;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -50,13 +53,57 @@ pub async fn render_spa_html_with_config(
     render_html(renderer_cmd, url, cfg, RENDER_TIMEOUT).await
 }
 
+async fn system_lookup(host: String, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    let addrs = tokio::net::lookup_host((host, port)).await?;
+    Ok(addrs.map(|a| a.ip()).collect())
+}
+
+// The renderer resolves names itself, so this cannot stop a later rebind or redirect.
+async fn preflight_dns<F, Fut>(url: &Url, cfg: &FetchConfig, lookup: F) -> Result<()>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
+    if cfg.allow_private_proxy || cfg.allow_private_for_tests {
+        return Ok(());
+    }
+    // IP literals were already checked with the URL itself.
+    let Some(Host::Domain(host)) = url.host() else {
+        return Ok(());
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let ips = tokio::time::timeout(Duration::from_secs(5), lookup(host.to_string(), port))
+        .await
+        .map_err(|_| Error::Timeout(5_000))?
+        .map_err(|e| Error::Network(format!("DNS lookup failed for {host}: {e}")))?;
+    if ips.is_empty() || !ips.iter().all(|&ip| is_allowed_ip(ip, &cfg.allowed_cidrs)) {
+        return Err(Error::BlockedAddress(host.to_string()));
+    }
+    Ok(())
+}
+
 async fn render_html(
     renderer_cmd: &str,
     url: &str,
     cfg: &FetchConfig,
     timeout: Duration,
 ) -> Result<String> {
+    render_resolved(renderer_cmd, url, cfg, timeout, system_lookup).await
+}
+
+async fn render_resolved<F, Fut>(
+    renderer_cmd: &str,
+    url: &str,
+    cfg: &FetchConfig,
+    timeout: Duration,
+    lookup: F,
+) -> Result<String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
     let checked = validate_public_url_with_cidrs(url, &cfg.allowed_cidrs)?;
+    preflight_dns(&checked, cfg, lookup).await?;
     let mut parts = renderer_cmd.split_whitespace();
     let Some(program) = parts.next() else {
         return Err(Error::InvalidInput("empty renderer command".into()));
@@ -155,6 +202,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("sub-process {pid} survived");
+    }
+
+    #[tokio::test]
+    async fn private_dns_answers_block_the_renderer() {
+        let (cmd, marker) = script("rebind", "echo ran > $PIDFILE\nprintf ok\n");
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        let render = async |cfg: FetchConfig, ips: Vec<IpAddr>| {
+            render_resolved(
+                &cmd,
+                "https://rebind.example/",
+                &cfg,
+                RENDER_TIMEOUT,
+                |_, _| async move { Ok(ips) },
+            )
+            .await
+        };
+        for ips in [vec![private], vec![public, private], vec![]] {
+            let err = render(FetchConfig::default(), ips).await.unwrap_err();
+            assert!(matches!(err, Error::BlockedAddress(_)), "{err}");
+        }
+        assert!(!marker.exists());
+
+        let allowed = FetchConfig {
+            allowed_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(render(allowed, vec![private]).await.unwrap(), "ok");
+        let delegated = FetchConfig {
+            allow_private_proxy: true,
+            ..Default::default()
+        };
+        assert_eq!(render(delegated, vec![private]).await.unwrap(), "ok");
     }
 
     #[tokio::test]

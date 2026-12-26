@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 
 use crate::ratelimit::{ApiAuth, RateLimiter};
 
-const GLOBAL_FETCH_LIMIT: usize = 64;
+pub(crate) const GLOBAL_FETCH_LIMIT: usize = 64;
 
 #[derive(Default)]
 pub struct Counters {

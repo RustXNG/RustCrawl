@@ -315,6 +315,27 @@ impl RunStore {
         self.persist_async();
     }
 
+    // Runs inside `Drop`, so it must not panic on a poisoned lock.
+    fn abandon(&self, id: &str) {
+        let poisoned = self.inner.is_poisoned();
+        {
+            let mut s = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = s.map.get_mut(id) else {
+                return;
+            };
+            if e.state == RunState::Running {
+                e.state = RunState::Failed;
+            }
+            let _ = e.events.send(RunEvent::Finished {
+                state: e.state,
+                total: e.total,
+            });
+        }
+        if !poisoned {
+            self.persist_async();
+        }
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         let ok = {
             let mut s = self.inner.write().expect("run store poisoned");
@@ -381,6 +402,36 @@ impl RunStore {
             .values()
             .filter(|e| e.state == RunState::Running)
             .count()
+    }
+}
+
+/// Fails a run whose worker panics or is dropped before finishing it.
+pub struct RunFinishGuard {
+    store: RunStore,
+    id: String,
+    armed: bool,
+}
+
+impl RunFinishGuard {
+    pub fn new(store: RunStore, id: String) -> Self {
+        Self {
+            store,
+            id,
+            armed: true,
+        }
+    }
+
+    pub fn finish(mut self, state: RunState, total: usize) {
+        self.armed = false;
+        self.store.finish(&self.id, state, total);
+    }
+}
+
+impl Drop for RunFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.abandon(&self.id);
+        }
     }
 }
 
@@ -516,4 +567,44 @@ pub async fn fire_webhook(
         req = req.header(k.as_str(), v.as_str());
     }
     let _ = req.send().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guard_releases_slot_on_panic_and_abort() {
+        let store = RunStore::new();
+        for _ in 0..=MAX_ACTIVE_RUNS {
+            let (id, _) = store.try_create(RunKind::Batch, 3).expect("slot leaked");
+            let guard = RunFinishGuard::new(store.clone(), id.clone());
+            let (mut rx, _) = store.subscribe(&id).unwrap();
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                panic!("worker failed");
+            });
+            assert!(task.await.unwrap_err().is_panic());
+            assert_eq!(store.active(), 0);
+            assert_eq!(store.get_page(&id, 0, 0).unwrap().state, RunState::Failed);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(RunEvent::Finished {
+                    state: RunState::Failed,
+                    total: 3
+                })
+            ));
+        }
+
+        // Dropped before its first poll.
+        let (id, _) = store.try_create(RunKind::Crawl, 1).unwrap();
+        let guard = RunFinishGuard::new(store.clone(), id.clone());
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(store.active(), 0);
+    }
 }

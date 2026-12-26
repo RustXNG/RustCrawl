@@ -77,13 +77,17 @@ pub async fn extract_with_llm(
         ]
     });
     let mut endpoint = format!("{}/chat/completions", cfg.base_url);
+    let origin = reqwest::Url::parse(&endpoint)
+        .map_err(|_| Error::InvalidInput("invalid LLM endpoint URL".into()))?
+        .origin();
+    let mut send_key = true;
     let mut resp = None;
     for _ in 0..=3 {
         let mut req = client
             .post(&endpoint)
             .timeout(Duration::from_secs(30))
             .json(&payload);
-        if let Some(key) = &cfg.api_key {
+        if send_key && let Some(key) = &cfg.api_key {
             req = req.bearer_auth(key);
         }
         let r = req.send().await.map_err(|e| {
@@ -97,8 +101,14 @@ pub async fn extract_with_llm(
             && let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok())
             && let Ok(base) = reqwest::Url::parse(&endpoint)
             && let Ok(next) = base.join(loc)
-            && matches!(next.scheme(), "http" | "https")
         {
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(Error::RedirectLimit(
+                    "LLM redirect to a non-HTTP(S) URL".into(),
+                ));
+            }
+            // Once the chain leaves the configured origin, the key stays stripped.
+            send_key &= next.origin() == origin;
             endpoint = next.to_string();
             continue;
         }
@@ -132,4 +142,62 @@ pub async fn extract_with_llm(
         .ok_or_else(|| Error::ParseLimit("LLM response missing message content".into()))?;
     serde_json::from_str::<Value>(content.trim())
         .map_err(|_| Error::ParseLimit("LLM returned non-JSON content".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::post;
+
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    async fn echo_auth(headers: HeaderMap) -> String {
+        let content = json!({ "auth": headers.contains_key("authorization") }).to_string();
+        json!({ "choices": [{ "message": { "content": content } }] }).to_string()
+    }
+
+    async fn run(base_url: String) -> Result<Value> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let cfg = LlmConfig {
+            base_url,
+            api_key: Some("secret".into()),
+            model: "m".into(),
+        };
+        extract_with_llm(&client, &cfg, "doc", None, None).await
+    }
+
+    fn redirect_to(location: String) -> axum::Router {
+        axum::Router::new().route(
+            "/chat/completions",
+            post(move || async move {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, location)],
+                )
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn bearer_key_stays_on_the_configured_origin() {
+        let other = serve(axum::Router::new().route("/chat/completions", post(echo_auth))).await;
+        let base = serve(redirect_to(format!("{other}/chat/completions"))).await;
+        assert_eq!(run(base).await.unwrap(), json!({ "auth": false }));
+
+        let base = serve(redirect_to("/moved".into()).route("/moved", post(echo_auth))).await;
+        assert_eq!(run(base).await.unwrap(), json!({ "auth": true }));
+
+        let base = serve(redirect_to("file:///etc/passwd".into())).await;
+        assert!(matches!(run(base).await, Err(Error::RedirectLimit(_))));
+    }
 }

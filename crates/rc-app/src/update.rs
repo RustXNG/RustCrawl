@@ -1,6 +1,7 @@
 //! Self-update command (`rustcrawl update [--check] [--from DIR]`).
 //! Uses CalVer tags (`vYYYY.M.D`), SHA-256 verification, or source rebuilds.
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -50,17 +51,13 @@ fn update_from_source(dir: &Path, check_only: bool) {
         eprintln!("git fetch failed in {}", dir.display());
         std::process::exit(1);
     }
-    let local = git_out(dir, &["rev-parse", "--short", "HEAD"]);
-    let remote_ref = git_out(
-        dir,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    );
-    let target_ref = if remote_ref.is_empty() {
-        "origin/main"
-    } else {
-        remote_ref.as_str()
+    let (local, target_ref, remote) = match resolve_revs(dir) {
+        Ok(revs) => revs,
+        Err(e) => {
+            eprintln!("cannot check for updates: {e}");
+            std::process::exit(1);
+        }
     };
-    let remote = git_out(dir, &["rev-parse", "--short", target_ref]);
     println!("local={local} {target_ref}={remote}");
     if local == remote {
         println!("already up to date");
@@ -99,15 +96,49 @@ fn update_from_source(dir: &Path, check_only: bool) {
     }
 }
 
-fn git_out(dir: &Path, args: &[&str]) -> String {
-    Command::new("git")
+/// Returns `(local, target_ref, remote)`, failing rather than comparing blanks.
+fn resolve_revs(dir: &Path) -> Result<(String, String, String), String> {
+    let local = git_out(dir, &["rev-parse", "--short", "HEAD"])?;
+    // `origin/HEAD` is unset in some clones.
+    let target_ref = git_out(
+        dir,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .unwrap_or_else(|_| "origin/main".into());
+    let remote = git_out(dir, &["rev-parse", "--short", &target_ref])?;
+    Ok((local, target_ref, remote))
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let cmd = args.join(" ");
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+        .map_err(|e| format!("git {cmd}: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {cmd} failed: {}", err.trim()));
+    }
+    Ok(text)
+}
+
+/// Compares dot-separated numeric versions; `None` if either is not numeric.
+fn compare_calver(a: &str, b: &str) -> Option<Ordering> {
+    let parse = |v: &str| {
+        let mut parts = v
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Some(parts)
+    };
+    Some(parse(a)?.cmp(&parse(b)?))
 }
 
 async fn check_github_release(check_only: bool) -> Result<String, String> {
@@ -141,8 +172,17 @@ async fn check_github_release(check_only: bool) -> Result<String, String> {
     if remote.is_empty() {
         return Err("release missing tag_name".into());
     }
-    if remote == CURRENT_VERSION {
-        return Ok(format!("already up to date (v{CURRENT_VERSION})"));
+    match compare_calver(remote, CURRENT_VERSION) {
+        Some(Ordering::Greater) => {}
+        Some(Ordering::Equal) => {
+            return Ok(format!("already up to date (v{CURRENT_VERSION})"));
+        }
+        Some(Ordering::Less) => {
+            return Ok(format!(
+                "v{CURRENT_VERSION} is newer than the latest release {tag}; nothing to do"
+            ));
+        }
+        None => return Err(format!("cannot compare release tag {tag}")),
     }
     if check_only {
         return Ok(format!("update available: v{CURRENT_VERSION} -> {tag}"));
@@ -291,4 +331,33 @@ fn atomic_install(src: &Path, dst: &Path) -> std::io::Result<PathBuf> {
     let bytes = std::fs::read(src)?;
     atomic_write_exec(dst, &bytes)?;
     Ok(dst.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calver_is_compared_numerically() {
+        let cmp = compare_calver;
+        assert_eq!(cmp("2026.12.26", "2026.12.24"), Some(Ordering::Greater));
+        assert_eq!(cmp("2026.12.24", "2026.12.24"), Some(Ordering::Equal));
+        assert_eq!(cmp("v2026.9.1", "2026.12.1"), Some(Ordering::Less));
+        assert_eq!(cmp("2026.12.24.1", "2026.12.24"), Some(Ordering::Greater));
+        assert_eq!(cmp("2026.12.24.0", "2026.12.24"), Some(Ordering::Equal));
+        assert_eq!(cmp("nightly", "2026.12.24"), None);
+    }
+
+    #[test]
+    fn git_failures_are_not_reported_as_up_to_date() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("rc-update-{}", u64::from_ne_bytes(nonce)));
+        std::fs::create_dir(&dir).unwrap();
+        let init = Command::new("git").arg("init").arg("-q").arg(&dir).status();
+        assert!(init.unwrap().success());
+        let err = resolve_revs(&dir).unwrap_err();
+        assert!(err.contains("rev-parse"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

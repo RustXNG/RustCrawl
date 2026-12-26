@@ -250,7 +250,7 @@ fn is_global_v6(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0))
 }
 
-fn is_allowed_ip(ip: IpAddr, allowed_cidrs: &[IpNet]) -> bool {
+pub(crate) fn is_allowed_ip(ip: IpAddr, allowed_cidrs: &[IpNet]) -> bool {
     is_global(ip) || allowed_cidrs.iter().any(|c| c.contains(ip))
 }
 

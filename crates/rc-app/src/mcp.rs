@@ -17,10 +17,10 @@ use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{FetchClient, FetchHeaders, Payload, WatchStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::api::auth_guard;
-use crate::state::AppState;
+use crate::state::{AppState, GLOBAL_FETCH_LIMIT};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -73,6 +73,7 @@ pub async fn http_post(State(state): State<AppState>, headers: HeaderMap, body: 
                     &state.client,
                     &state.search_client,
                     &state.watches,
+                    &state.fetch_sem,
                     state.rustxng_url.as_deref(),
                     &item,
                 )
@@ -91,6 +92,7 @@ pub async fn http_post(State(state): State<AppState>, headers: HeaderMap, body: 
             &state.client,
             &state.search_client,
             &state.watches,
+            &state.fetch_sem,
             state.rustxng_url.as_deref(),
             &msg,
         )
@@ -130,6 +132,7 @@ pub async fn run_stdio(
     let mut stdout = tokio::io::stdout();
     let search_client = rustxng_client().map_err(std::io::Error::other)?;
     let mut buf = Vec::new();
+    let fetch_sem = Arc::new(Semaphore::new(GLOBAL_FETCH_LIMIT));
 
     loop {
         buf.clear();
@@ -195,6 +198,7 @@ pub async fn run_stdio(
             &client,
             &search_client,
             &watches,
+            &fetch_sem,
             rustxng_url.as_deref(),
             &msg,
         )
@@ -214,6 +218,7 @@ async fn dispatch_message(
     client: &FetchClient,
     search_client: &SearchClient,
     watches: &WatchStore,
+    fetch_sem: &Arc<Semaphore>,
     rustxng_url: Option<&str>,
     msg: &Value,
 ) -> Option<Value> {
@@ -246,7 +251,17 @@ async fn dispatch_message(
         "notifications/initialized" | "initialized" => return None,
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_list(rustxng_url.is_some())),
-        "tools/call" => call_tool(client, search_client, watches, rustxng_url, &params).await,
+        "tools/call" => {
+            call_tool(
+                client,
+                search_client,
+                watches,
+                fetch_sem,
+                rustxng_url,
+                &params,
+            )
+            .await
+        }
         "" => Err((-32600, "missing method".to_string())),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
@@ -349,6 +364,7 @@ async fn call_tool(
     client: &FetchClient,
     search_client: &SearchClient,
     watches: &WatchStore,
+    fetch_sem: &Arc<Semaphore>,
     rustxng_url: Option<&str>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
@@ -380,7 +396,7 @@ async fn call_tool(
                 .unwrap_or(512 * 1024)
                 .clamp(256, 4 * 1024 * 1024);
 
-            match fetch_one_doc(client, url, mode, only_main, chunks, max_bytes).await {
+            match fetch_one_doc(client, fetch_sem, url, mode, only_main, chunks, max_bytes).await {
                 Ok(doc) => text_result(json!(doc), false),
                 Err(e) => text_result(json!({ "error": e }), true),
             }
@@ -433,7 +449,16 @@ async fn call_tool(
             let (tx, mut rx) = mpsc::channel(64);
             let c = client.clone();
             let seed = url.to_string();
+            // Reserve the crawl's whole fan-out from the global fetch budget.
+            let Ok(permits) = fetch_sem
+                .clone()
+                .acquire_many_owned(opts.concurrency as u32)
+                .await
+            else {
+                return text_result(json!({ "error": "server shutting down" }), true);
+            };
             let handle = tokio::spawn(async move {
+                let _permits = permits;
                 run_crawl(&c, &seed, &opts, Arc::new(AtomicBool::new(false)), tx).await
             });
             let mut items = Vec::new();
@@ -460,6 +485,7 @@ async fn call_tool(
                 .unwrap_or(true);
             match fetch_one_doc(
                 client,
+                fetch_sem,
                 url,
                 ExtractMode::Markdown,
                 only_main,
@@ -518,6 +544,7 @@ async fn call_tool(
                 let mut futs = FuturesUnordered::new();
                 for (idx, hit) in hits.iter().enumerate() {
                     let c = client.clone();
+                    let global = fetch_sem.clone();
                     let u = hit.url.clone();
                     let sem_c = sem.clone();
                     futs.push(async move {
@@ -526,8 +553,16 @@ async fn call_tool(
                         };
                         (
                             idx,
-                            fetch_one_doc(&c, &u, ExtractMode::Markdown, true, false, 128 * 1024)
-                                .await,
+                            fetch_one_doc(
+                                &c,
+                                &global,
+                                &u,
+                                ExtractMode::Markdown,
+                                true,
+                                false,
+                                128 * 1024,
+                            )
+                            .await,
                         )
                     });
                 }
@@ -561,12 +596,17 @@ fn str_array(args: &Value, key: &str) -> Vec<String> {
 
 async fn fetch_one_doc(
     client: &FetchClient,
+    fetch_sem: &Semaphore,
     url: &str,
     mode: ExtractMode,
     only_main: bool,
     chunks: bool,
     max_bytes: usize,
 ) -> Result<rc_engine::Document, String> {
+    let _permit = fetch_sem
+        .acquire()
+        .await
+        .map_err(|_| "server shutting down".to_string())?;
     let hdrs = FetchHeaders {
         custom: HashMap::new(),
         if_none_match: None,
@@ -652,7 +692,9 @@ mod tests {
         .unwrap();
         let store = WatchStore::default();
         let params = json!({"name":"watch_page","arguments":{"url":url}});
-        call_tool(&client, &rustxng_client().unwrap(), &store, None, &params)
+        let sem = Arc::new(Semaphore::new(1));
+        let search = rustxng_client().unwrap();
+        call_tool(&client, &search, &store, &sem, None, &params)
             .await
             .unwrap();
         assert_eq!(
@@ -662,5 +704,20 @@ mod tests {
                 Some("Thu, 01 Jan 1970 00:00:00 GMT".into())
             )
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_tools_wait_for_global_permits() {
+        let client = FetchClient::new(rc_engine::FetchConfig::default()).unwrap();
+        let search = rustxng_client().unwrap();
+        let store = WatchStore::default();
+        let sem = Arc::new(Semaphore::new(0));
+        for name in ["fetch_page", "crawl_site", "watch_page"] {
+            // The blocked address fails at once when no permit is required.
+            let params = json!({"name":name,"arguments":{"url":"http://127.0.0.1/"}});
+            let call = call_tool(&client, &search, &store, &sem, None, &params);
+            let waited = tokio::time::timeout(std::time::Duration::from_millis(100), call).await;
+            assert!(waited.is_err(), "{name} ignored the fetch limit");
+        }
     }
 }

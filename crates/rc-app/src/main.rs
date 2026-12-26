@@ -218,7 +218,8 @@ async fn cmd_serve(args: &[String]) {
         env!("CARGO_PKG_VERSION"),
         rc_native::native_active()
     );
-    axum::serve(listener, api::router(state))
+    let app = api::router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
