@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.12.28
+
+### Native Engine & Performance (`rustcrawl-native`)
+- Vectorized SimHash64 bit counting with carry-save adders and 4-wide same-length token hashing
+- Added 32-byte SIMD block prose copying with whitespace folding and single-compare tag/attribute name end scanning
+- Preserved byte-identical Markdown output with `v2026.12.27` while cutting full-pipeline latency by ~18% on the synthetic 64 KiB benchmark and ~26% across real-page fixtures
+
+### Crawler & Document Pipeline (`rustcrawl-engine`)
+- Added a zero-`Url::join` fast path in `doc.rs` for resolving already-normalized relative and absolute links (using `memchr`)
+
 ## 2026.12.27
 
 ### Native Engine & Performance (`rustcrawl-native`)
