@@ -1,6 +1,7 @@
 //! Document model backed by `rc-native`'s zero-DOM C11+ASM engine plus non-HTML renderers.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -467,15 +468,15 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
                 continue;
             }
         }
-        match seen_raw.get_mut(raw_href.as_str()) {
-            Some(already_follow) => {
-                if effective_nf || *already_follow {
+        match seen_raw.entry(raw_href.as_str()) {
+            Entry::Occupied(mut entry) => {
+                if effective_nf || *entry.get() {
                     continue;
                 }
-                *already_follow = true;
+                entry.insert(true);
             }
-            None => {
-                seen_raw.insert(raw_href.as_str(), !effective_nf);
+            Entry::Vacant(entry) => {
+                entry.insert(!effective_nf);
             }
         }
         let Some(resolved) = base.as_ref().and_then(|b| resolve_href_fast(b, raw_href)) else {
@@ -485,8 +486,8 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
             continue;
         }
         let hash = rc_native::xxh64(resolved.as_bytes(), 0);
-        match seen_resolved.get_mut(&hash) {
-            None => {
+        match seen_resolved.entry(hash) {
+            Entry::Vacant(entry) => {
                 let slot = if links.len() < 2_000 && !effective_nf && follow_links.len() < 2_000 {
                     links.push(resolved.clone());
                     let idx = follow_links.len();
@@ -501,15 +502,13 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
                     follow_links.push(resolved);
                     LinkSlot::InFollow(idx)
                 };
-                seen_resolved.insert(
-                    hash,
-                    ResolvedEntry {
-                        slot,
-                        followed: !effective_nf,
-                    },
-                );
+                entry.insert(ResolvedEntry {
+                    slot,
+                    followed: !effective_nf,
+                });
             }
-            Some(entry) => {
+            Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
                 let existing = match entry.slot {
                     LinkSlot::InLinks(idx) => links[idx].as_str(),
                     LinkSlot::InFollow(idx) => follow_links[idx].as_str(),
@@ -1110,7 +1109,7 @@ struct Block<'a> {
     path_id: usize,
     kind: ChunkKind,
     text: Cow<'a, str>,
-    tokens: usize,
+    counts: (usize, usize),
 }
 
 fn wrap_fenced_chunk<'a>(
@@ -1118,7 +1117,7 @@ fn wrap_fenced_chunk<'a>(
     body: &str,
     close_fence: &str,
     path_id: usize,
-    tokens: usize,
+    counts: (usize, usize),
 ) -> Block<'a> {
     let mut text = String::with_capacity(open_line.len() + body.len() + close_fence.len() + 2);
     text.push_str(open_line);
@@ -1132,46 +1131,45 @@ fn wrap_fenced_chunk<'a>(
         path_id,
         kind: ChunkKind::Code,
         text: Cow::Owned(text),
-        tokens,
+        counts,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_code_blocks<'a>(
     blocks: &mut Vec<Block<'a>>,
     path_id: usize,
     raw_block: &'a str,
     open_line: &str,
-    marker: u8,
     width: usize,
     body: &str,
     target: usize,
 ) {
-    let total_tokens = estimate_tokens(raw_block);
-    if total_tokens <= target {
+    let counts = count_utf8_classes(raw_block);
+    if tokens_from_counts(counts.0, counts.1) <= target {
         blocks.push(Block {
             path_id,
             kind: ChunkKind::Code,
             text: Cow::Borrowed(raw_block),
-            tokens: total_tokens,
+            counts,
         });
         return;
     }
 
-    let close_fence = String::from_utf8(vec![marker; width]).unwrap_or_else(|_| "```".to_string());
+    let close_fence = &open_line[..width];
     let (open_a, open_n) = count_utf8_classes(open_line);
-    let (close_a, close_n) = count_utf8_classes(&close_fence);
-    let base_a = open_a + close_a + 2;
-    let base_n = open_n + close_n;
+    let base_a = open_a + width + 2;
+    let base_n = open_n;
+    // Keep repeated fences from outweighing the body on long info strings.
+    let target = target.max(2 * tokens_from_counts(base_a, base_n));
 
     if body.is_empty() {
-        let tokens = tokens_from_counts(open_a + close_a + 1, open_n + close_n);
+        let counts = (base_a - 1, base_n);
         blocks.push(wrap_fenced_chunk(
             open_line,
             "",
-            &close_fence,
+            close_fence,
             path_id,
-            tokens,
+            counts,
         ));
         return;
     }
@@ -1190,9 +1188,9 @@ fn push_code_blocks<'a>(
             blocks.push(wrap_fenced_chunk(
                 open_line,
                 &cur_body,
-                &close_fence,
+                close_fence,
                 path_id,
-                tokens_from_counts(base_a + cur_a, base_n + cur_n),
+                (base_a + cur_a, base_n + cur_n),
             ));
             cur_body.clear();
             cur_a = 0;
@@ -1222,9 +1220,9 @@ fn push_code_blocks<'a>(
                 blocks.push(wrap_fenced_chunk(
                     open_line,
                     &line[start..end],
-                    &close_fence,
+                    close_fence,
                     path_id,
-                    tokens_from_counts(base_a + seg_a, base_n + seg_n),
+                    (base_a + seg_a, base_n + seg_n),
                 ));
                 start = end;
             }
@@ -1244,9 +1242,9 @@ fn push_code_blocks<'a>(
         blocks.push(wrap_fenced_chunk(
             open_line,
             &cur_body,
-            &close_fence,
+            close_fence,
             path_id,
-            tokens_from_counts(base_a + cur_a, base_n + cur_n),
+            (base_a + cur_a, base_n + cur_n),
         ));
     }
 }
@@ -1257,109 +1255,64 @@ fn push_table_blocks<'a>(
     raw_block: &'a str,
     target: usize,
 ) {
-    let total_tokens = estimate_tokens(raw_block);
-    if total_tokens <= target {
+    let counts = count_utf8_classes(raw_block);
+    if tokens_from_counts(counts.0, counts.1) <= target {
         blocks.push(Block {
             path_id,
             kind: ChunkKind::Table,
             text: Cow::Borrowed(raw_block),
-            tokens: total_tokens,
+            counts,
         });
         return;
     }
 
-    let lines: Vec<&str> = raw_block.lines().collect();
-    if lines.len() >= 3 && is_table_separator(lines[1]) {
-        let mut prefix = String::with_capacity(lines[0].len() + lines[1].len() + 1);
-        prefix.push_str(lines[0]);
-        prefix.push('\n');
-        prefix.push_str(lines[1]);
-        let (pre_a, pre_n) = count_utf8_classes(&prefix);
-
-        let mut cur_rows = String::new();
-        let mut cur_a = 0usize;
-        let mut cur_n = 0usize;
-
-        for &row in &lines[2..] {
-            let (ra, rn) = count_utf8_classes(row);
-            let sep = usize::from(!cur_rows.is_empty());
-            let next_tokens = tokens_from_counts(pre_a + 1 + cur_a + sep + ra, pre_n + cur_n + rn);
-            if !cur_rows.is_empty() && next_tokens > target {
-                let mut text = String::with_capacity(prefix.len() + 1 + cur_rows.len());
-                text.push_str(&prefix);
-                text.push('\n');
-                text.push_str(&cur_rows);
-                let tokens = tokens_from_counts(pre_a + 1 + cur_a, pre_n + cur_n);
-                blocks.push(Block {
-                    path_id,
-                    kind: ChunkKind::Table,
-                    text: Cow::Owned(text),
-                    tokens,
-                });
-                cur_rows.clear();
-                cur_a = 0;
-                cur_n = 0;
-            }
-            if !cur_rows.is_empty() {
-                cur_rows.push('\n');
-                cur_a += 1;
-            }
-            cur_rows.push_str(row);
-            cur_a += ra;
-            cur_n += rn;
-        }
-        if !cur_rows.is_empty() {
-            let mut text = String::with_capacity(prefix.len() + 1 + cur_rows.len());
-            text.push_str(&prefix);
-            text.push('\n');
-            text.push_str(&cur_rows);
-            let tokens = tokens_from_counts(pre_a + 1 + cur_a, pre_n + cur_n);
-            blocks.push(Block {
-                path_id,
-                kind: ChunkKind::Table,
-                text: Cow::Owned(text),
-                tokens,
-            });
-        }
-        return;
+    let mut rows = raw_block.lines();
+    let mut probe = rows.clone();
+    let mut prefix = String::new();
+    if let (Some(header), Some(separator)) = (probe.next(), probe.next())
+        && is_table_separator(separator)
+        && probe.clone().next().is_some()
+    {
+        prefix = format!("{header}\n{separator}\n");
+        rows = probe;
     }
-
-    let mut cur = String::new();
-    let mut cur_a = 0usize;
-    let mut cur_n = 0usize;
-    for &row in &lines {
+    let (pre_a, pre_n) = count_utf8_classes(&prefix);
+    // Reserve at least as much space for data as for the repeated header.
+    let target = target.max(2 * tokens_from_counts(pre_a, pre_n));
+    let mut text = String::new();
+    let (mut a, mut n) = (pre_a, pre_n);
+    for row in rows {
         let (ra, rn) = count_utf8_classes(row);
-        let sep = usize::from(!cur.is_empty());
-        if !cur.is_empty() && tokens_from_counts(cur_a + sep + ra, cur_n + rn) > target {
-            let tokens = tokens_from_counts(cur_a, cur_n);
+        if !text.is_empty() && tokens_from_counts(a + 1 + ra, n + rn) > target {
             blocks.push(Block {
                 path_id,
                 kind: ChunkKind::Table,
-                text: Cow::Owned(std::mem::take(&mut cur)),
-                tokens,
+                text: Cow::Owned(std::mem::take(&mut text)),
+                counts: (a, n),
             });
-            cur_a = 0;
-            cur_n = 0;
+            (a, n) = (pre_a, pre_n);
         }
-        if !cur.is_empty() {
-            cur.push('\n');
-            cur_a += 1;
+        if text.is_empty() {
+            text.push_str(&prefix);
+        } else {
+            text.push('\n');
+            a += 1;
         }
-        cur.push_str(row);
-        cur_a += ra;
-        cur_n += rn;
+        text.push_str(row);
+        a += ra;
+        n += rn;
     }
-    if !cur.is_empty() {
-        let tokens = tokens_from_counts(cur_a, cur_n);
+    if !text.is_empty() {
         blocks.push(Block {
             path_id,
             kind: ChunkKind::Table,
-            text: Cow::Owned(cur),
-            tokens,
+            text: Cow::Owned(text),
+            counts: (a, n),
         });
     }
 }
 
+/// Splits Markdown at block boundaries with a soft token target.
 pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usize) -> Vec<Chunk> {
     let target = target_tokens.max(32);
     let overlap = overlap_tokens.min(target / 2);
@@ -1410,7 +1363,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
                 path_id: cur_path_id,
                 kind: ChunkKind::Prose,
                 text: Cow::Borrowed(line),
-                tokens: estimate_tokens(line),
+                counts: count_utf8_classes(line),
             });
             continue;
         }
@@ -1435,16 +1388,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             let text = markdown[line_start..end].trim_end_matches(['\n', '\r']);
             let body_end = close_start.unwrap_or(end).max(body_start);
             let body = markdown[body_start..body_end].trim_end_matches(['\n', '\r']);
-            push_code_blocks(
-                &mut blocks,
-                cur_path_id,
-                text,
-                t,
-                marker,
-                width,
-                body,
-                target,
-            );
+            push_code_blocks(&mut blocks, cur_path_id, text, t, width, body, target);
             continue;
         }
         let kind = if t.starts_with('|') {
@@ -1491,7 +1435,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
                 path_id: cur_path_id,
                 kind,
                 text: Cow::Borrowed(text),
-                tokens: estimate_tokens(text),
+                counts: count_utf8_classes(text),
             });
         }
     }
@@ -1500,44 +1444,47 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
     let mut i = 0;
     while i < blocks.len() {
         let path_id = blocks[i].path_id;
-        let mut j = i;
-        let mut tokens = 0usize;
-        let mut cap = 0usize;
-        while j < blocks.len() {
-            if j > i && blocks[j].path_id != path_id {
+        let mut j = i + 1;
+        let (mut ascii, mut non_ascii) = blocks[i].counts;
+        let mut cap = blocks[i].text.len();
+        let mut kind = blocks[i].kind;
+        while j < blocks.len() && blocks[j].path_id == path_id {
+            let block = &blocks[j];
+            let (a, n) = block.counts;
+            if tokens_from_counts(ascii + 2 + a, non_ascii + n) > target {
                 break;
             }
-            if j > i && tokens + blocks[j].tokens > target {
-                break;
+            ascii += 2 + a;
+            non_ascii += n;
+            cap += block.text.len() + 2;
+            if block.kind != kind {
+                kind = ChunkKind::Mixed;
             }
-            tokens += blocks[j].tokens;
-            cap += blocks[j].text.len() + 2;
             j += 1;
         }
-        let mut kind = blocks[i].kind;
-        for b in &blocks[i + 1..j] {
-            if b.kind != kind {
-                kind = ChunkKind::Mixed;
-                break;
-            }
-        }
-        let mut text = String::with_capacity(cap);
-        for (k, b) in blocks[i..j].iter().enumerate() {
-            if k > 0 {
-                text.push_str("\n\n");
-            }
-            text.push_str(&b.text);
+        let mut text = if j == i + 1 {
+            std::mem::take(&mut blocks[i].text).into_owned()
+        } else {
+            let mut joined = String::with_capacity(cap);
+            joined.push_str(&blocks[i].text);
+            joined
+        };
+        for block in &blocks[i + 1..j] {
+            text.push_str("\n\n");
+            text.push_str(&block.text);
         }
         let id = chunk_id(rc_native::xxh64(text.as_bytes(), i as u64));
         let mut next = j;
         if overlap > 0 && blocks.get(j).is_some_and(|b| b.path_id == path_id) {
-            let mut carried = 0;
+            let (mut carry_a, mut carry_n) = (0, 0);
             while next > i + 1 {
                 let prev = next - 1;
-                if carried + blocks[prev].tokens > overlap {
+                let (a, n) = blocks[prev].counts;
+                carry_a += a + 2 * usize::from(next < j);
+                carry_n += n;
+                if tokens_from_counts(carry_a, carry_n) > overlap {
                     break;
                 }
-                carried += blocks[prev].tokens;
                 next = prev;
             }
         }
@@ -1552,7 +1499,7 @@ pub fn chunk_markdown(markdown: &str, target_tokens: usize, overlap_tokens: usiz
             index: chunks.len(),
             headings,
             kind,
-            tokens_est: tokens,
+            tokens_est: tokens_from_counts(ascii, non_ascii),
             text,
         });
         i = next;
@@ -1723,6 +1670,20 @@ mod tests {
     }
 
     #[test]
+    fn link_limits_are_independent_after_nofollow() {
+        use std::fmt::Write;
+        let mut html = String::from("<a href='/skip' rel='nofollow'>skip</a>");
+        for i in 0..2_002 {
+            write!(html, "<a href='/{i}'>{i}</a>").unwrap();
+        }
+        let doc = parse_html_document("https://example.com/", &html, ParseOpts::default()).unwrap();
+        assert_eq!((doc.links.len(), doc.follow_links.len()), (2_000, 2_000));
+        assert_eq!(doc.links[0], "https://example.com/skip");
+        assert_eq!(doc.links[1..], doc.follow_links[..1_999]);
+        assert_eq!(doc.follow_links[1_999], "https://example.com/1999");
+    }
+
+    #[test]
     fn resolve_href_fast_matches_url_norm() {
         let bases = [
             "https://example.com/dir/page.html?x=1#top",
@@ -1852,6 +1813,57 @@ mod tests {
             }
         }
         assert!(verbatim > 5_000, "fast path barely exercised: {verbatim}");
+    }
+
+    #[test]
+    fn merged_blocks_count_separators_and_round_once() {
+        for paragraph in ["abcd", "あ", "aあ", "abcdあいう"] {
+            let input = [paragraph; 96].join("\n\n");
+            for overlap in [0, 8, 16] {
+                let chunks = chunk_markdown(&input, 32, overlap);
+                assert!(chunks.len() > 1);
+                for chunk in &chunks {
+                    assert_eq!(chunk.tokens_est, estimate_tokens(&chunk.text));
+                    assert!(chunk.tokens_est <= 32);
+                }
+                if overlap == 0 {
+                    assert_eq!(
+                        chunks
+                            .iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                        input
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_fences_and_table_headers_do_not_multiply_output() {
+        let label = "x".repeat(1024);
+        let code = "日".repeat(2048);
+        let rows = "| v |\r\n".repeat(1024);
+        for (md, needle, expected) in [
+            (format!("```{label}\n{code}\n```"), "日", 2048),
+            (format!("| {label} |\r\n| --- |\r\n{rows}"), "| v |", 1024),
+        ] {
+            let chunks = chunk_markdown(&md, 32, 0);
+            assert!(chunks.len() > 1);
+            assert!(chunks.iter().map(|c| c.text.len()).sum::<usize>() < 4 * md.len());
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|c| c.text.matches(needle).count())
+                    .sum::<usize>(),
+                expected
+            );
+            for chunk in chunks {
+                assert_eq!(chunk.tokens_est, estimate_tokens(&chunk.text));
+                assert!(chunk.text.contains(&label));
+            }
+        }
     }
 
     #[test]

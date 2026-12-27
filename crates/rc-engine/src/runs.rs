@@ -215,11 +215,7 @@ impl RunStore {
                 break;
             }
         };
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(persist);
-        } else {
-            persist();
-        }
+        crate::persist::schedule(persist);
     }
 
     fn persist_once(&self, path: &Path) {

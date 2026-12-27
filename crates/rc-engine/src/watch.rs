@@ -271,7 +271,11 @@ impl WatchStore {
             let persist = move || loop {
                 // Only the first writer starts a worker. Changes during I/O trigger another pass.
                 let batch = store.pending.load(Ordering::Acquire);
-                let snapshot = store.inner.read().expect("watch lock poisoned").clone();
+                let snapshot = store
+                    .inner
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 match serde_json::to_vec(&snapshot) {
                     Ok(data) => {
                         if let Err(e) = save_atomic_bytes(&path, &data) {
@@ -284,11 +288,7 @@ impl WatchStore {
                     break;
                 }
             };
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(persist);
-            } else {
-                persist();
-            }
+            crate::persist::schedule(persist);
         }
         entry
     }

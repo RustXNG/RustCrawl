@@ -7,6 +7,7 @@ pub mod filter;
 pub mod llm;
 pub mod net;
 pub mod pdf;
+mod persist;
 pub mod render;
 pub mod robots;
 pub mod runs;

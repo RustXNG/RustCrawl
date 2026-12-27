@@ -215,6 +215,20 @@ pub async fn run_crawl(
     let (mut fetched, mut duplicates, mut errors, mut scheduled) = (0usize, 0usize, 0usize, 0usize);
     let mut truncated = false;
 
+    let stopped = async {
+        let cancelled = async {
+            while !cancel.load(AtomicOrdering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::select! {
+            _ = cancelled => {},
+            _ = tx.closed() => {},
+            _ = tokio::time::sleep_until(deadline.into()) => {},
+        }
+    };
+    tokio::pin!(stopped);
+
     if opts.use_sitemaps && max_depth > 0 && limit > 1 {
         let d_opts = DiscoverOpts {
             limit: (limit * 4).min(2_000),
@@ -225,15 +239,16 @@ pub async fn run_crawl(
             skip_seed_links: true,
             respect_robots: opts.respect_robots,
         };
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if !rem.is_zero()
-            && !cancel.load(AtomicOrdering::Relaxed)
-            && let Ok(Ok(report)) = tokio::time::timeout(
-                rem.min(Duration::from_secs(15)),
-                discover_site(client, &norm_seed, &d_opts),
-            )
-            .await
-        {
+        let report = tokio::select! {
+            biased;
+            _ = &mut stopped => {
+                truncated = true;
+                None
+            }
+            result = tokio::time::timeout(Duration::from_secs(15),
+                discover_site(client, &norm_seed, &d_opts)) => result.ok().and_then(Result::ok),
+        };
+        if let Some(report) = report {
             for item in report.urls {
                 if matches!(
                     item.source,
@@ -254,13 +269,7 @@ pub async fn run_crawl(
 
     let task_opts = Arc::new(opts.clone());
     let mut tasks = JoinSet::new();
-    let cancelled = async {
-        while !cancel.load(AtomicOrdering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    tokio::pin!(cancelled);
-    loop {
+    while !truncated {
         if cancel.load(AtomicOrdering::Relaxed) || tx.is_closed() || Instant::now() >= deadline {
             truncated = true;
             break;
@@ -294,23 +303,27 @@ pub async fn run_crawl(
                 }
                 fetch_one(&client, &item.url, item.depth, &opts).await
             });
+            // A seed redirect can invalidate the queued sitemap URLs.
+            if scheduled == 1 && task_opts.follow_seed_redirect && !task_opts.allow_external {
+                break;
+            }
         }
         if tasks.is_empty() {
             break;
         }
-        // Dropping the set cancels all pending host delays and requests.
+        // Reserve before counting the result. A stalled receiver must not defeat the deadline.
         let joined = tokio::select! {
-            _ = &mut cancelled => None,
-            _ = tx.closed() => None,
-            _ = tokio::time::sleep_until(deadline.into()) => None,
-            result = tasks.join_next() => result,
+            _ = &mut stopped => None,
+            result = async {
+                let page = tasks.join_next().await?;
+                Some((page, tx.reserve().await.ok()?))
+            } => result,
         };
-        let Some(result) = joined else {
+        let Some((result, mut permit)) = joined else {
             truncated = true;
             break;
         };
-        let (page, follow) =
-            result.map_err(|e| Error::Network(format!("crawl task failed: {e}")))?;
+        let page = result.map_err(|e| Error::Network(format!("crawl task failed: {e}")))?;
         match page {
             PageResult::Ok {
                 depth,
@@ -330,24 +343,40 @@ pub async fn run_crawl(
                     {
                         if opts.follow_seed_redirect {
                             scope_url = final_url;
+                            frontier.retain(|entry| in_scope(&scope_url, &entry.url));
                         } else {
                             follow_allowed = false;
                             errors += 1;
-                            let _ = tx
-                                .send(PageResult::Error {
-                                    url: doc.url.clone(),
-                                    depth: 0,
-                                    code: "redirect_out_of_scope".into(),
-                                    message: format!(
-                                        "seed redirected outside crawl scope from {} to {}",
-                                        scope_url.origin().ascii_serialization(),
-                                        final_url.origin().ascii_serialization()
-                                    ),
-                                })
-                                .await;
+                            permit.send(PageResult::Error {
+                                url: doc.url.clone(),
+                                depth: 0,
+                                code: "redirect_out_of_scope".into(),
+                                message: format!(
+                                    "seed redirected outside crawl scope from {} to {}",
+                                    scope_url.origin().ascii_serialization(),
+                                    final_url.origin().ascii_serialization()
+                                ),
+                            });
+                            // The seed also emits its document after the redirect error.
+                            let next = tokio::select! {
+                                _ = &mut stopped => None,
+                                slot = tx.reserve() => slot.ok(),
+                            };
+                            let Some(slot) = next else {
+                                truncated = true;
+                                break;
+                            };
+                            permit = slot;
                         }
                     }
                 } else if !in_scope(&scope_url, &doc.url) {
+                    errors += 1;
+                    permit.send(PageResult::Error {
+                        url: doc.url,
+                        depth,
+                        code: "redirect_out_of_scope".into(),
+                        message: "page redirected outside crawl scope".into(),
+                    });
                     continue;
                 }
                 seen.insert(doc.url.clone());
@@ -373,49 +402,45 @@ pub async fn run_crawl(
                     });
                 if is_dup {
                     duplicates += 1;
-                    let _ = tx
-                        .send(PageResult::Duplicate {
-                            url: doc.url,
-                            depth,
-                            simhash64: doc.simhash64,
-                        })
-                        .await;
+                    permit.send(PageResult::Duplicate {
+                        url: doc.url,
+                        depth,
+                        simhash64: doc.simhash64,
+                    });
                 } else {
                     if let Some(v) = sh {
                         hashes.push(v);
                     }
                     fetched += 1;
                     if follow_allowed && depth < max_depth {
-                        for next in follow {
+                        for next in &doc.follow_links {
                             if seen.len() >= 10_000 {
                                 break;
                             }
-                            if !seen.contains(&next) && in_scope(&scope_url, &next) {
+                            if !seen.contains(next) && in_scope(&scope_url, next) {
                                 seen.insert(next.clone());
                                 frontier.push(Entry {
                                     priority: 1_000u32.saturating_sub((depth as u32 + 1) * 50),
                                     depth: depth + 1,
-                                    url: next,
+                                    url: next.clone(),
                                 });
                             }
                         }
                     }
-                    let _ = tx
-                        .send(PageResult::Ok {
-                            depth,
-                            elapsed_ms,
-                            doc,
-                        })
-                        .await;
+                    permit.send(PageResult::Ok {
+                        depth,
+                        elapsed_ms,
+                        doc,
+                    });
                 }
             }
             err @ PageResult::Error { .. } => {
                 errors += 1;
-                let _ = tx.send(err).await;
+                permit.send(err);
             }
             dup @ PageResult::Duplicate { .. } => {
                 duplicates += 1;
-                let _ = tx.send(dup).await;
+                permit.send(dup);
             }
         }
     }
@@ -435,27 +460,19 @@ pub async fn run_crawl(
     })
 }
 
-async fn fetch_one(
-    client: &FetchClient,
-    url: &str,
-    depth: usize,
-    opts: &CrawlOpts,
-) -> (PageResult, Vec<String>) {
+async fn fetch_one(client: &FetchClient, url: &str, depth: usize, opts: &CrawlOpts) -> PageResult {
     let resp = match client
         .get(url, &FetchHeaders::default(), opts.respect_robots, None)
         .await
     {
         Ok(r) => r,
         Err(e) => {
-            return (
-                PageResult::Error {
-                    url: url.to_string(),
-                    depth,
-                    code: e.code().as_str().to_string(),
-                    message: e.to_string(),
-                },
-                Vec::new(),
-            );
+            return PageResult::Error {
+                url: url.to_string(),
+                depth,
+                code: e.code().as_str().to_string(),
+                message: e.to_string(),
+            };
         }
     };
     let elapsed_ms = resp.elapsed_ms;
@@ -492,34 +509,24 @@ async fn fetch_one(
                     doc.meta.content_type = Some(content_type);
                     doc.meta.etag = resp.etag;
                     doc.meta.last_modified = resp.last_modified;
-                    let follow = doc.follow_links.clone();
-                    (
-                        PageResult::Ok {
-                            depth,
-                            elapsed_ms,
-                            doc: Box::new(doc),
-                        },
-                        follow,
-                    )
+                    PageResult::Ok {
+                        depth,
+                        elapsed_ms,
+                        doc: Box::new(doc),
+                    }
                 }
-                Ok(Err(e)) => (
-                    PageResult::Error {
-                        url: resp.url,
-                        depth,
-                        code: "parse_limit".into(),
-                        message: e.to_string(),
-                    },
-                    Vec::new(),
-                ),
-                Err(_) => (
-                    PageResult::Error {
-                        url: resp.url,
-                        depth,
-                        code: "parse_limit".into(),
-                        message: "parser task panicked".into(),
-                    },
-                    Vec::new(),
-                ),
+                Ok(Err(e)) => PageResult::Error {
+                    url: resp.url,
+                    depth,
+                    code: "parse_limit".into(),
+                    message: e.to_string(),
+                },
+                Err(_) => PageResult::Error {
+                    url: resp.url,
+                    depth,
+                    code: "parse_limit".into(),
+                    message: "parser task panicked".into(),
+                },
             }
         }
         Payload::Text { body, content_type } => {
@@ -537,27 +544,21 @@ async fn fetch_one(
             })
             .await;
             let Ok(mut doc) = parsed else {
-                return (
-                    PageResult::Error {
-                        url: resp.url,
-                        depth,
-                        code: "parse_limit".into(),
-                        message: "text renderer task panicked".into(),
-                    },
-                    Vec::new(),
-                );
+                return PageResult::Error {
+                    url: resp.url,
+                    depth,
+                    code: "parse_limit".into(),
+                    message: "text renderer task panicked".into(),
+                };
             };
             doc.meta.status = Some(resp.status);
             doc.meta.etag = resp.etag;
             doc.meta.last_modified = resp.last_modified;
-            (
-                PageResult::Ok {
-                    depth,
-                    elapsed_ms,
-                    doc: Box::new(doc),
-                },
-                Vec::new(),
-            )
+            PageResult::Ok {
+                depth,
+                elapsed_ms,
+                doc: Box::new(doc),
+            }
         }
         Payload::Binary {
             content_type,
@@ -570,37 +571,28 @@ async fn fetch_one(
                     doc.meta.status = Some(resp.status);
                     doc.meta.etag = resp.etag;
                     doc.meta.last_modified = resp.last_modified;
-                    (
-                        PageResult::Ok {
-                            depth,
-                            elapsed_ms,
-                            doc: Box::new(doc),
-                        },
-                        Vec::new(),
-                    )
-                }
-                Err(e) => (
-                    PageResult::Error {
-                        url: resp.url,
+                    PageResult::Ok {
                         depth,
-                        code: e.code().as_str().to_string(),
-                        message: e.to_string(),
-                    },
-                    Vec::new(),
-                ),
+                        elapsed_ms,
+                        doc: Box::new(doc),
+                    }
+                }
+                Err(e) => PageResult::Error {
+                    url: resp.url,
+                    depth,
+                    code: e.code().as_str().to_string(),
+                    message: e.to_string(),
+                },
             }
         }
         _ => {
             let error = Error::UnsupportedMedia("binary response".into());
-            (
-                PageResult::Error {
-                    url: resp.url,
-                    depth,
-                    code: "unsupported_media".into(),
-                    message: error.to_string(),
-                },
-                Vec::new(),
-            )
+            PageResult::Error {
+                url: resp.url,
+                depth,
+                code: "unsupported_media".into(),
+                message: error.to_string(),
+            }
         }
     }
 }
@@ -689,6 +681,75 @@ mod tests {
             (summary.discovered, summary.fetched, summary.errors),
             (5, 4, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn full_output_channel_respects_deadline_and_cancel() {
+        let app = Router::new()
+            .route("/", get(|| async { Html("<a href='/next'>next</a>") }))
+            .route("/next", get(|| async { Html("<p>done</p>") }));
+        let (client, url) = site(app).await;
+        for explicit in [false, true] {
+            let opts = CrawlOpts {
+                use_sitemaps: false,
+                deadline: if explicit {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_millis(500)
+                },
+                ..Default::default()
+            };
+            let (tx, mut rx) = mpsc::channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let crawl = run_crawl(&client, &url, &opts, cancel.clone(), tx);
+            let stop = async {
+                if explicit {
+                    while rx.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+            };
+            let summary = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(crawl, stop).0.unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(summary.truncated);
+            assert_eq!((summary.fetched, summary.errors), (1, 0));
+            assert!(matches!(rx.try_recv(), Ok(PageResult::Ok { depth: 0, .. })));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_sitemap_discovery() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let app = Router::new().route(
+            "/sitemap.xml",
+            get(move || async move {
+                signal.notify_one();
+                std::future::pending::<String>().await
+            }),
+        );
+        let (client, url) = site(app).await;
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = CrawlOpts::default();
+        let summary = tokio::time::timeout(Duration::from_secs(2), async {
+            let crawl = run_crawl(&client, &url, &opts, cancel.clone(), tx);
+            tokio::join!(crawl, async {
+                started.notified().await;
+                cancel.store(true, AtomicOrdering::Relaxed);
+            })
+            .0
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(summary.truncated);
+        assert_eq!((summary.fetched, summary.errors), (0, 0));
     }
 
     #[tokio::test]
@@ -840,14 +901,54 @@ mod tests {
             .route("/b", get(|| async { Html("<h1>B</h1><p>Done</p>") }));
         let (_c2, target_base) = site(target_app).await;
         let target_a = format!("{target_base}a");
-        let src_app = Router::new().route(
-            "/redir",
-            get(move || {
-                let loc = target_a.clone();
-                async move { Redirect::permanent(&loc) }
-            }),
-        );
+        let old_hit = Arc::new(AtomicBool::new(false));
+        let hit = old_hit.clone();
+        let src_app = Router::new()
+            .route("/", get(|| async { Html("<a href='/redir'>Next</a>") }))
+            .route(
+                "/sitemap.xml",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap();
+                    format!("<urlset><url><loc>http://{host}/old</loc></url></urlset>")
+                }),
+            )
+            .route(
+                "/old",
+                get(move || async move {
+                    hit.store(true, AtomicOrdering::Relaxed);
+                    Html("<p>Old</p>")
+                }),
+            )
+            .route(
+                "/redir",
+                get(move || {
+                    let loc = target_a.clone();
+                    async move { Redirect::permanent(&loc) }
+                }),
+            );
         let (client, src_base) = site(src_app).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let summary = run_crawl(
+            &client,
+            &src_base,
+            &CrawlOpts {
+                use_sitemaps: false,
+                depth: 1,
+                ..Default::default()
+            },
+            Arc::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!((summary.fetched, summary.errors), (1, 1));
+        assert!(matches!(rx.recv().await, Some(PageResult::Ok { doc, .. })
+            if doc.follow_links == [format!("{src_base}redir")]));
+        assert!(
+            matches!(rx.recv().await, Some(PageResult::Error { depth: 1, code, .. })
+            if code == "redirect_out_of_scope")
+        );
+
         let (tx, mut rx) = mpsc::channel(8);
         let summary = run_crawl(
             &client,
@@ -878,8 +979,8 @@ mod tests {
             &client,
             &format!("{src_base}redir"),
             &CrawlOpts {
-                use_sitemaps: false,
-                pages: 5,
+                use_sitemaps: true,
+                pages: 2,
                 depth: 1,
                 follow_seed_redirect: true,
                 ..Default::default()
@@ -890,6 +991,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((summary.fetched, summary.errors), (2, 0));
+        assert!(!old_hit.load(AtomicOrdering::Relaxed));
+        assert!(summary.discovered >= 4);
     }
 
     #[tokio::test]

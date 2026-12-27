@@ -77,7 +77,7 @@ struct Selector(Vec<Compound>);
 
 impl Selector {
     fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().to_ascii_lowercase();
+        let s = raw.trim();
         if s.is_empty() || s.len() > MAX_SELECTOR_BYTES {
             return None;
         }
@@ -155,6 +155,9 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
     let mut stack: Vec<Frame> = Vec::with_capacity(32);
     // One `State` per selector for each frame on `stack`, includes first.
     let width = includes.len() + excludes.len();
+    let mut compounds = includes.iter().chain(&excludes).flat_map(|s| &s.0);
+    let need_id = compounds.clone().any(|c| c.id.is_some());
+    let need_class = compounds.any(|c| !c.classes.is_empty());
     let mut states: Vec<State> = Vec::new();
     let (mut inc_depth, mut exc_depth, mut head_depth) = (0usize, 0usize, 0usize);
     let has_inc = !includes.is_empty();
@@ -171,22 +174,19 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
 
     let mut i = 0usize;
     while i < len {
-        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+        if bytes[i] != b'<' {
+            let next = memchr::memchr(b'<', &bytes[i + 1..]).map_or(len, |p| i + 1 + p);
             if emitting(inc_depth, exc_depth, head_depth) {
-                out.push_str(&html[i..]);
+                out.push_str(&html[i..next]);
             }
-            break;
-        };
-        if rel > 0 && emitting(inc_depth, exc_depth, head_depth) {
-            out.push_str(&html[i..i + rel]);
+            if next == len {
+                break;
+            }
+            i = next;
         }
-        i += rel;
 
         if bytes[i..].starts_with(b"<!--") {
-            let end = bytes[i + 4..]
-                .windows(3)
-                .position(|w| w == b"-->")
-                .map_or(len, |p| i + 4 + p + 3);
+            let end = memchr::memmem::find(&bytes[i + 4..], b"-->").map_or(len, |p| i + 4 + p + 3);
             if emitting(inc_depth, exc_depth, head_depth) {
                 out.push_str(&html[i..end]);
             }
@@ -208,10 +208,13 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         {
             ne += 1;
         }
-        if ne == ns {
-            // Doctype or lone `<`
-            let gt = find_tag_end(bytes, i + 1);
-            let end = if gt < len { gt + 1 } else { len };
+        if ne == ns || !bytes[ns].is_ascii_alphabetic() {
+            // A literal '<' must not consume the next element.
+            let end = if matches!(bytes[i + 1], b'!' | b'?') {
+                (find_tag_end(bytes, i + 1) + 1).min(len)
+            } else {
+                i + 1
+            };
             if emitting(inc_depth, exc_depth, head_depth) {
                 out.push_str(&html[i..end]);
             }
@@ -258,9 +261,11 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         }
 
         let is_void = is_void_tag(tag) || (gt > ne && bytes[gt - 1] == b'/');
-        let attr_str = &html[ne..gt.min(len)];
-        let id_val = extract_attr(attr_str, "id");
-        let class_val = extract_attr(attr_str, "class");
+        let (id_val, class_val) = if (need_id || need_class) && ne < gt {
+            selector_attrs(&html[ne..gt], need_id, need_class)
+        } else {
+            (None, None)
+        };
 
         let base = states.len();
         let (mut hit_inc, mut hit_exc) = (false, false);
@@ -323,7 +328,7 @@ pub fn filter_html_tags(html: &str, include_tags: &[String], exclude_tags: &[Str
         {
             let mut scan = i;
             let mut found_end = len;
-            while let Some(rel_lt) = bytes[scan..].iter().position(|&b| b == b'<') {
+            while let Some(rel_lt) = memchr::memchr(b'<', &bytes[scan..]) {
                 let p = scan + rel_lt;
                 if bytes
                     .get(p..p + pat.len())
@@ -365,17 +370,20 @@ fn find_tag_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+fn selector_attrs(attrs: &str, need_id: bool, need_class: bool) -> (Option<&str>, Option<&str>) {
+    let (mut id, mut class) = (None, None);
     let bytes = attrs.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
+        if i == len {
+            break;
+        }
         let ks = i;
-        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-        {
+        while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/') {
             i += 1;
         }
         let key = &attrs[ks..i];
@@ -383,9 +391,6 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
             i += 1;
         }
         if i >= len || bytes[i] != b'=' {
-            if i == ks {
-                i += attrs[i..].chars().next().unwrap().len_utf8();
-            }
             continue;
         }
         i += 1;
@@ -414,11 +419,16 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
             }
             &attrs[vs..i]
         };
-        if key.eq_ignore_ascii_case(name) {
-            return Some(val);
+        if need_id && id.is_none() && key.eq_ignore_ascii_case("id") {
+            id = Some(val);
+        } else if need_class && class.is_none() && key.eq_ignore_ascii_case("class") {
+            class = Some(val);
+        }
+        if (!need_id || id.is_some()) && (!need_class || class.is_some()) {
+            break;
         }
     }
-    None
+    (id, class)
 }
 
 fn is_void_tag(t: &str) -> bool {
@@ -433,6 +443,27 @@ fn is_void_tag(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attributes_allow_trailing_space_and_require_whole_names() {
+        let html = "<p >A</p><p xml:id=x :class='ad' >B</p><p CLASS=ad id=x >C</p>";
+        assert_eq!(
+            filter_html_tags(html, &[], &["#x".into(), ".ad".into()]),
+            "<p >A</p><p xml:id=x :class='ad' >B</p>"
+        );
+        let item = "<p disabled ID='x' id=y Class='a b' class=c \t>OK</p>";
+        assert_eq!(filter_html_tags(item, &["P#X.B".into()], &[]), item);
+        assert!(filter_html_tags(item, &["#y".into(), ".c".into()], &[]).is_empty());
+    }
+
+    #[test]
+    fn comparison_in_text_does_not_hide_following_tags() {
+        let html = "<p>a < b <span>omit</span> 2<3<span>omit</span></p>";
+        assert_eq!(
+            filter_html_tags(html, &[], &["span".into()]),
+            "<p>a < b  2<3</p>"
+        );
+    }
 
     #[test]
     fn implicit_items_restore_parent_selector_state() {
