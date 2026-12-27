@@ -23,6 +23,7 @@ flate2 = "1"
 futures = "0.3"
 getrandom = "0.4"
 http-body-util = "0.1"
+memchr = "2"
 quick-xml = "0.43"
 rc-engine = { package = "rustcrawl-engine", version = "2026.12.27", path = "crates/rc-engine" }
 rc-native = { package = "rustcrawl-native", version = "2026.12.27", path = "crates/rc-native" }

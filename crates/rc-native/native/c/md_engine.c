@@ -64,64 +64,27 @@ static inline __attribute__((always_inline)) size_t inline_find_byte(const uint8
     return len;
 }
 
+/* '<', '&' and NUL each sit alone at their low nibble, so one shuffle finds all three. */
+#define TEXT_BREAK_ROW 0, -128, -128, -128, -128, -128, '&', -128, -128, -128, -128, -128, '<', -128, \
+                       -128, -128
+
+static inline __attribute__((always_inline)) uint32_t text_break_mask(const uint8_t *p) {
+    const __m256i tbl = _mm256_setr_epi8(TEXT_BREAK_ROW, TEXT_BREAK_ROW);
+    __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_shuffle_epi8(tbl, v), v));
+}
+
 static inline __attribute__((always_inline)) size_t inline_find_text_break(const uint8_t *buf,
                                                                            size_t len) {
     size_t i = 0;
     if (len >= 32) {
-        const __m256i v_lt = _mm256_set1_epi8('<');
-        const __m256i v_amp = _mm256_set1_epi8('&');
-        const __m256i v_nul = _mm256_setzero_si256();
-        for (; i + 64 <= len; i += 64) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
-            __m256i eq0 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_lt), _mm256_cmpeq_epi8(v0, v_amp)),
-                _mm256_cmpeq_epi8(v0, v_nul));
-            uint32_t m0 = (uint32_t)_mm256_movemask_epi8(eq0);
-            if (m0) return i + (size_t)__builtin_ctz(m0);
-            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32));
-            __m256i eq1 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_lt), _mm256_cmpeq_epi8(v1, v_amp)),
-                _mm256_cmpeq_epi8(v1, v_nul));
-            uint32_t m1 = (uint32_t)_mm256_movemask_epi8(eq1);
-            if (m1) return i + 32 + (size_t)__builtin_ctz(m1);
-        }
-        if (i + 32 <= len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
-            __m256i eq = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lt), _mm256_cmpeq_epi8(v, v_amp)),
-                _mm256_cmpeq_epi8(v, v_nul));
-            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        for (; i + 32 <= len; i += 32) {
+            uint32_t m = text_break_mask(buf + i);
             if (m) return i + (size_t)__builtin_ctz(m);
-            i += 32;
         }
         if (i < len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + len - 32));
-            __m256i eq = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lt), _mm256_cmpeq_epi8(v, v_amp)),
-                _mm256_cmpeq_epi8(v, v_nul));
-            uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+            uint32_t m = text_break_mask(buf + len - 32);
             if (m) return (len - 32) + (size_t)__builtin_ctz(m);
-            return len;
-        }
-        return len;
-    }
-    if (len >= 16) {
-        const __m128i v_lt = _mm_set1_epi8('<');
-        const __m128i v_amp = _mm_set1_epi8('&');
-        const __m128i v_nul = _mm_setzero_si128();
-        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)buf);
-        __m128i eq0 = _mm_or_si128(
-            _mm_or_si128(_mm_cmpeq_epi8(v0, v_lt), _mm_cmpeq_epi8(v0, v_amp)),
-            _mm_cmpeq_epi8(v0, v_nul));
-        uint32_t m0 = (uint32_t)_mm_movemask_epi8(eq0);
-        if (m0) return (size_t)__builtin_ctz(m0);
-        if (len > 16) {
-            __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(buf + len - 16));
-            __m128i eq1 = _mm_or_si128(
-                _mm_or_si128(_mm_cmpeq_epi8(v1, v_lt), _mm_cmpeq_epi8(v1, v_amp)),
-                _mm_cmpeq_epi8(v1, v_nul));
-            uint32_t m1 = (uint32_t)_mm_movemask_epi8(eq1);
-            if (m1) return (len - 16) + (size_t)__builtin_ctz(m1);
         }
         return len;
     }
@@ -179,21 +142,51 @@ static const uint8_t ATTR_NAME_STOP_LUT[256] = {
     ['='] = 1, ['>'] = 1, ['/'] = 1,
 };
 
-/* Word-sized runs dominate prose, so copy them without a libc call. */
-static inline __attribute__((always_inline)) uint8_t *copy_run(uint8_t *out, const uint8_t *src,
-                                                               size_t n) {
-    if (n > 16) {
-        memcpy(out, src, n);
-    } else if (n >= 8) {
-        memcpy(out, src, 8);
-        memcpy(out + n - 8, src + n - 8, 8);
-    } else if (n >= 4) {
-        memcpy(out, src, 4);
-        memcpy(out + n - 4, src + n - 4, 4);
-    } else {
-        for (size_t k = 0; k < n; ++k) out[k] = src[k];
+#ifdef __AVX2__
+/* Bit set for each of 16 bytes whose nibble rows share a bit in `lo_tbl` and `hi_tbl`. */
+static inline __attribute__((always_inline)) uint32_t class_mask16(const uint8_t *p, __m128i lo_tbl,
+                                                                   __m128i hi_tbl) {
+    const __m128i nib = _mm_set1_epi8(0x0F);
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i lo = _mm_shuffle_epi8(lo_tbl, _mm_and_si128(v, nib));
+    __m128i hi = _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(v, 4), nib));
+    __m128i none = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
+    return ~(uint32_t)_mm_movemask_epi8(none) & 0xFFFF;
+}
+#endif
+
+/* Index of the first byte at or after `i` that is not a tag-name character. */
+static inline __attribute__((always_inline)) size_t skip_name(const uint8_t *src, size_t len,
+                                                              size_t i) {
+#ifdef __AVX2__
+    if (len - i >= 16) {
+        /* Rows: 1 = '-', 2 = '0'-':', 4 = letters 0x_1-0x_F, 8 = letters 0x_0-0x_A, 16 = '_'. */
+        const __m128i lo = _mm_setr_epi8(10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 4, 4, 5, 4, 20);
+        const __m128i hi = _mm_setr_epi8(0, 0, 1, 2, 4, 24, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0);
+        uint32_t stop = ~class_mask16(src + i, lo, hi) & 0xFFFF;
+        if (stop) return i + (size_t)__builtin_ctz(stop);
+        i += 16;
     }
-    return out + n;
+#endif
+    while (i < len && is_name_char(src[i])) i++;
+    return i;
+}
+
+/* Index of the first byte at or after `i` that ends an attribute name. */
+static inline __attribute__((always_inline)) size_t skip_attr_name(const uint8_t *src, size_t len,
+                                                                   size_t i) {
+#ifdef __AVX2__
+    if (len - i >= 16) {
+        /* Rows: 1 = tab, LF, FF, CR; 2 = space, '/'; 4 = '=', '>'. */
+        const __m128i lo = _mm_setr_epi8(2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 5, 4, 2);
+        const __m128i hi = _mm_setr_epi8(1, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        uint32_t stop = class_mask16(src + i, lo, hi);
+        if (stop) return i + (size_t)__builtin_ctz(stop);
+        i += 16;
+    }
+#endif
+    while (i < len && !ATTR_NAME_STOP_LUT[src[i]]) i++;
+    return i;
 }
 
 static inline bool eq_ci(const uint8_t *a, size_t alen, const char *lit, size_t llen) {
@@ -281,7 +274,7 @@ static bool buf_reserve(RcBuf *b, size_t extra) {
     return true;
 }
 
-static void buf_push_bytes(RcBuf *b, const uint8_t *src, size_t n) {
+static void buf_push_slow(RcBuf *b, const uint8_t *src, size_t n) {
     if (n == 0 || b->truncated) {
         return;
     }
@@ -305,8 +298,22 @@ static void buf_push_bytes(RcBuf *b, const uint8_t *src, size_t n) {
     }
 }
 
-static void buf_push_byte(RcBuf *b, uint8_t c) {
-    buf_push_bytes(b, &c, 1);
+/* `cap` never exceeds `limit`, so spare capacity alone proves the write is allowed. */
+static inline void buf_push_bytes(RcBuf *b, const uint8_t *src, size_t n) {
+    if (n > 0 && n <= b->cap - b->len && !b->truncated) {
+        memcpy(b->data + b->len, src, n);
+        b->len += n;
+        return;
+    }
+    buf_push_slow(b, src, n);
+}
+
+static inline void buf_push_byte(RcBuf *b, uint8_t c) {
+    if (b->len < b->cap && !b->truncated) {
+        b->data[b->len++] = c;
+        return;
+    }
+    buf_push_slow(b, &c, 1);
 }
 
 static void buf_push_str(RcBuf *b, const char *s) {
@@ -421,168 +428,370 @@ static inline __attribute__((always_inline)) uint64_t xxh64_token(const uint8_t 
 }
 
 #ifdef __AVX2__
-static inline __attribute__((always_inline)) uint64_t xxh64_tail_u64(uint64_t h, uint64_t w,
-                                                                     size_t rem) {
-    if (rem >= 4) {
-        h = rotl64(h ^ ((uint64_t)(uint32_t)w * XXH_P1), 23) * XXH_P2 + XXH_P3;
-        w >>= 32;
-        rem -= 4;
-    }
-    for (; rem > 0; --rem) {
-        h = rotl64(h ^ ((w & 0xFF) * XXH_P5), 11) * XXH_P1;
-        w >>= 8;
-    }
-    return xxh64_avalanche(h);
-}
-/* 4x int16_t accumulators (64 lanes) flushed every 16,384 features to prevent overflow. */
+/* Bit-sliced counters: plane k holds bit k of 256 independent counts (4 lanes x 64 bits). */
+#define SIM_SEED 0x51A7A540ULL
+#define SIM_BLOCK 64
+#define SIM_PLANES 13
+#define SIM_FLUSH_BLOCKS 256
+
 typedef struct SimAcc {
+    __m256i planes[SIM_PLANES];
+    uint64_t pending[SIM_BLOCK + 4];
     int32_t totals[64];
+    size_t npending;
+    size_t blocks;
+    uint64_t features;
 } SimAcc;
 
-static inline __attribute__((always_inline)) void sim_flush_vec(__m256i v, int32_t *dst) {
-    __m256i wlo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v));
-    __m256i whi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(v, 1));
-    __m256i cur_lo = _mm256_loadu_si256((const __m256i *)(const void *)dst);
-    __m256i cur_hi = _mm256_loadu_si256((const __m256i *)(const void *)(dst + 8));
-    _mm256_storeu_si256((__m256i *)(void *)dst, _mm256_add_epi32(cur_lo, wlo));
-    _mm256_storeu_si256((__m256i *)(void *)(dst + 8), _mm256_add_epi32(cur_hi, whi));
+static inline __attribute__((always_inline)) void sim_csa(__m256i *hi, __m256i *lo, __m256i a,
+                                                          __m256i b, __m256i c) {
+    __m256i u = _mm256_xor_si256(a, b);
+    *hi = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(u, c));
+    *lo = _mm256_xor_si256(u, c);
 }
 
-static inline __attribute__((always_inline)) void sim_flush(__m256i *v0, __m256i *v1,
-                                                            __m256i *v2, __m256i *v3,
-                                                            int32_t totals[64]) {
-    sim_flush_vec(*v0, &totals[0]);
-    sim_flush_vec(*v1, &totals[16]);
-    sim_flush_vec(*v2, &totals[32]);
-    sim_flush_vec(*v3, &totals[48]);
-#if defined(__GNUC__) || defined(__clang__)
-    /* Keep totals in stack memory so v0..v3 stay in YMM registers across the loop. */
-    __asm__ volatile("" : "+m"(*(int32_t (*)[64])totals));
-#endif
-    *v0 = *v1 = *v2 = *v3 = _mm256_setzero_si256();
+static inline __attribute__((always_inline)) __m256i sim_load(const SimAcc *a, size_t k) {
+    return _mm256_loadu_si256((const __m256i *)(const void *)&a->pending[4 * k]);
 }
 
-static inline __attribute__((always_inline)) __m256i sim_lane16(__m256i acc, __m256i bytes,
-                                                                __m256i shuf, __m256i m16) {
-    __m256i b = _mm256_shuffle_epi8(bytes, shuf);
-    return _mm256_sub_epi16(acc, _mm256_cmpeq_epi16(_mm256_and_si256(b, m16), m16));
-}
-
-static inline __attribute__((always_inline)) uint64_t sim_finish(const int32_t totals[64],
-                                                                 uint64_t features) {
-    const __m256i half = _mm256_set1_epi32((int)(features >> 1));
-    uint64_t out = 0;
-    for (int k = 0; k < 4; ++k) {
-        __m256i lo = _mm256_loadu_si256((const __m256i *)(const void *)&totals[k * 16]);
-        __m256i hi = _mm256_loadu_si256((const __m256i *)(const void *)&totals[k * 16 + 8]);
-        uint64_t blo = (uint64_t)(unsigned)_mm256_movemask_ps(
-            _mm256_castsi256_ps(_mm256_cmpgt_epi32(lo, half)));
-        uint64_t bhi = (uint64_t)(unsigned)_mm256_movemask_ps(
-            _mm256_castsi256_ps(_mm256_cmpgt_epi32(hi, half)));
-        out |= (blo | (bhi << 8)) << (k * 16);
+/* Harley-Seal carry-save step over 16 vectors (64 hashes). */
+static __attribute__((noinline)) void sim_block(SimAcc *a) {
+    __m256i ones = a->planes[0], twos = a->planes[1], fours = a->planes[2], eights = a->planes[3];
+    __m256i t0, t1, f0, f1, e0, e1, carry;
+    sim_csa(&t0, &ones, ones, sim_load(a, 0), sim_load(a, 1));
+    sim_csa(&t1, &ones, ones, sim_load(a, 2), sim_load(a, 3));
+    sim_csa(&f0, &twos, twos, t0, t1);
+    sim_csa(&t0, &ones, ones, sim_load(a, 4), sim_load(a, 5));
+    sim_csa(&t1, &ones, ones, sim_load(a, 6), sim_load(a, 7));
+    sim_csa(&f1, &twos, twos, t0, t1);
+    sim_csa(&e0, &fours, fours, f0, f1);
+    sim_csa(&t0, &ones, ones, sim_load(a, 8), sim_load(a, 9));
+    sim_csa(&t1, &ones, ones, sim_load(a, 10), sim_load(a, 11));
+    sim_csa(&f0, &twos, twos, t0, t1);
+    sim_csa(&t0, &ones, ones, sim_load(a, 12), sim_load(a, 13));
+    sim_csa(&t1, &ones, ones, sim_load(a, 14), sim_load(a, 15));
+    sim_csa(&f1, &twos, twos, t0, t1);
+    sim_csa(&e1, &fours, fours, f0, f1);
+    sim_csa(&carry, &eights, eights, e0, e1);
+    a->planes[0] = ones;
+    a->planes[1] = twos;
+    a->planes[2] = fours;
+    a->planes[3] = eights;
+    for (size_t k = 4; k < SIM_PLANES && !_mm256_testz_si256(carry, carry); ++k) {
+        __m256i next = _mm256_and_si256(a->planes[k], carry);
+        a->planes[k] = _mm256_xor_si256(a->planes[k], carry);
+        carry = next;
     }
+}
+
+/* Folds the planes into totals; 256 blocks bound each position at 16,384, within int16_t. */
+static void sim_flush(SimAcc *a) {
+    const __m256i bit = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128,
+                                          1, 2, 4, 8, 16, 32, 64, 128);
+    __m256i acc[4];
+    for (int q = 0; q < 4; ++q) acc[q] = _mm256_setzero_si256();
+    for (int k = 0; k < SIM_PLANES; ++k) {
+        if (_mm256_testz_si256(a->planes[k], a->planes[k])) continue;
+        const __m256i weight = _mm256_set1_epi16((short)(1 << k));
+        uint64_t lanes[4];
+        _mm256_storeu_si256((__m256i *)(void *)lanes, a->planes[k]);
+        a->planes[k] = _mm256_setzero_si256();
+        for (int l = 0; l < 4; ++l) {
+            for (int q = 0; q < 4; ++q) {
+                uint32_t pair = (uint32_t)(lanes[l] >> (16 * q)) & 0xFFFF;
+                __m256i v = _mm256_setr_m128i(_mm_set1_epi16((short)(pair & 0xFF)),
+                                              _mm_set1_epi16((short)(pair >> 8)));
+                __m256i on = _mm256_cmpeq_epi16(_mm256_and_si256(v, bit), bit);
+                acc[q] = _mm256_add_epi16(acc[q], _mm256_and_si256(on, weight));
+            }
+        }
+    }
+    for (int q = 0; q < 4; ++q) {
+        int32_t *dst = &a->totals[16 * q];
+        __m256i lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(acc[q]));
+        __m256i hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(acc[q], 1));
+        __m256i *d0 = (__m256i *)(void *)dst, *d1 = (__m256i *)(void *)(dst + 8);
+        _mm256_storeu_si256(d0, _mm256_add_epi32(_mm256_loadu_si256(d0), lo));
+        _mm256_storeu_si256(d1, _mm256_add_epi32(_mm256_loadu_si256(d1), hi));
+    }
+    a->blocks = 0;
+}
+
+static void sim_drain(SimAcc *a) {
+    sim_block(a);
+    a->features += SIM_BLOCK;
+    a->npending -= SIM_BLOCK;
+    memcpy(a->pending, a->pending + SIM_BLOCK, 4 * sizeof(a->pending[0]));
+    if (++a->blocks == SIM_FLUSH_BLOCKS) sim_flush(a);
+}
+
+static inline __attribute__((always_inline)) void sim_add(SimAcc *a, uint64_t h) {
+    a->pending[a->npending++] = h;
+    if (__builtin_expect(a->npending >= SIM_BLOCK, 0)) sim_drain(a);
+}
+
+/* Adds the first `n` (1..4) hashes of `h`. */
+static inline __attribute__((always_inline)) void sim_add4(SimAcc *a, __m256i h, size_t n) {
+    _mm256_storeu_si256((__m256i *)(void *)&a->pending[a->npending], h);
+    a->npending += n;
+    if (__builtin_expect(a->npending >= SIM_BLOCK, 0)) sim_drain(a);
+}
+
+static uint64_t sim_finish(SimAcc *a) {
+    if (a->npending > 0) {
+        /* Zero hashes add nothing, so padding keeps the counts exact. */
+        memset(&a->pending[a->npending], 0, (SIM_BLOCK - a->npending) * sizeof(a->pending[0]));
+        sim_block(a);
+        a->features += a->npending;
+    }
+    sim_flush(a);
+    int32_t half = (int32_t)(a->features >> 1);
+    uint64_t out = 0;
+    for (int b = 0; b < 64; ++b) out |= (uint64_t)(a->totals[b] > half) << b;
     return out;
 }
 
-uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
-    const __m256i m16 = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128,
-                                          1, 2, 4, 8, 16, 32, 64, 128);
-    const __m256i shuf0 = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                           1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
-    const __m256i shuf1 = _mm256_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                                           3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3);
-    const __m256i shuf2 = _mm256_setr_epi8(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-                                           5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5);
-    const __m256i shuf3 = _mm256_setr_epi8(6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-                                           7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7);
-    __m256i v0 = _mm256_setzero_si256();
-    __m256i v1 = _mm256_setzero_si256();
-    __m256i v2 = _mm256_setzero_si256();
-    __m256i v3 = _mm256_setzero_si256();
-    int32_t totals[64] = {0};
-    uint32_t chunk = 0;
-    uint64_t features = 0;
-    size_t i = 0;
-    while (i < len) {
-        if (buf[i] >= 0x80) {
-            size_t start = i;
-            while (i < len && buf[i] >= 0x80) {
-                ++i;
-            }
-            size_t run = i - start;
-            if (run >= 3) {
-                size_t step = run > 6 ? 3 : 1;
-                for (size_t j = start; j + 3 <= i; j += step) {
-                    uint64_t x = ((uint64_t)buf[j] | ((uint64_t)buf[j + 1] << 8) |
-                                  ((uint64_t)buf[j + 2] << 16)) ^ 0x51A7A540ULL;
-                    x += 0x9E3779B97F4A7C15ULL;
-                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-                    uint64_t h = x ^ (x >> 31);
-                    const __m256i bytes = _mm256_set1_epi64x((long long)h);
-                    v0 = sim_lane16(v0, bytes, shuf0, m16);
-                    v1 = sim_lane16(v1, bytes, shuf1, m16);
-                    v2 = sim_lane16(v2, bytes, shuf2, m16);
-                    v3 = sim_lane16(v3, bytes, shuf3, m16);
-                    ++features;
-                    if (__builtin_expect(++chunk == 16384, 0)) {
-                        sim_flush(&v0, &v1, &v2, &v3, totals);
-                        chunk = 0;
-                    }
-                }
-            }
-            continue;
-        }
-        if (TOKEN_LUT[buf[i]] == 0) {
-            ++i;
-            continue;
-        }
-        uint8_t tok[64];
-        uint64_t w0 = 0, w1 = 0;
-        size_t tlen = 0;
-        for (uint8_t c; i < len && (c = TOKEN_LUT[buf[i]]) != 0; ++i) {
-            if (tlen < 8) {
-                w0 |= (uint64_t)c << (tlen * 8);
-                tlen++;
-            } else if (tlen < 16) {
-                w1 |= (uint64_t)c << ((tlen - 8) * 8);
-                tlen++;
-            } else if (tlen < sizeof(tok)) {
-                tok[tlen++] = c;
-            }
-        }
-        if (tlen >= 2) {
-            uint64_t h;
-            if (__builtin_expect(tlen < 8, 1)) {
-                h = xxh64_tail_u64((0x51A7A540ULL + XXH_P5) + tlen, w0, tlen);
-            } else if (__builtin_expect(tlen < 16, 1)) {
-                uint64_t acc_h = (0x51A7A540ULL + XXH_P5) + tlen;
-                acc_h = rotl64(acc_h ^ xxh_round(0, w0), 27) * XXH_P1 + XXH_P4;
-                h = xxh64_tail_u64(acc_h, w1, tlen - 8);
-            } else {
-                memcpy(tok, &w0, 8);
-                memcpy(tok + 8, &w1, 8);
-                h = xxh64_token(tok, tlen, 0x51A7A540ULL);
-            }
-            const __m256i bytes = _mm256_set1_epi64x((long long)h);
-            v0 = sim_lane16(v0, bytes, shuf0, m16);
-            v1 = sim_lane16(v1, bytes, shuf1, m16);
-            v2 = sim_lane16(v2, bytes, shuf2, m16);
-            v3 = sim_lane16(v3, bytes, shuf3, m16);
-            ++features;
-            if (__builtin_expect(++chunk == 16384, 0)) {
-                sim_flush(&v0, &v1, &v2, &v3, totals);
-                chunk = 0;
-            }
+/* Bit set for every byte that cannot be part of an ASCII token. */
+static inline __attribute__((always_inline)) uint32_t token_stops(__m256i v) {
+    /* Row bits: 1 = 0x00-0x1F, 2 = 0x20-0x2F, 4 = 0x30-0x3F, 8 = 0x50-0x5F and 0x70-0x7F. */
+    const __m256i lo_tbl = _mm256_setr_epi8(3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 7, 15, 15, 13, 7, 7,
+                                            3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 7, 15, 15, 13, 7, 7);
+    const __m256i hi_tbl = _mm256_setr_epi8(1, 1, 2, 4, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+                                            1, 1, 2, 4, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i nib = _mm256_set1_epi8(0x0F);
+    __m256i lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, nib));
+    __m256i hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib));
+    __m256i word = _mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256());
+    return ~(uint32_t)_mm256_movemask_epi8(word) | (uint32_t)_mm256_movemask_epi8(v);
+}
+
+/* Input window tokenized per pass; positions fit in uint16_t. */
+#define SIM_WINDOW 2048
+#define SIM_MAX_SHORT 15
+
+/* Appends the set bit positions of `bits`; writes up to 8 entries past the end. */
+static inline __attribute__((always_inline)) size_t put_positions(uint16_t *dst, size_t n,
+                                                                  uint64_t bits, size_t base) {
+    size_t count = (size_t)__builtin_popcountll(bits);
+    uint16_t *p = dst + n;
+    for (size_t done = 0; done < count; done += 8) {
+        for (int k = 0; k < 8; ++k) {
+            *p++ = (uint16_t)(base + (size_t)_tzcnt_u64(bits));
+            bits = _blsr_u64(bits);
         }
     }
-    if (features == 0) {
+    return n + count;
+}
+
+/* 64-bit lane multiply by a constant; `narrow` promises that `a` fits in 32 bits. */
+static inline __attribute__((always_inline)) __m256i v_mul(__m256i a, uint64_t c, bool narrow) {
+    const __m256i lo = _mm256_set1_epi64x((long long)c);
+    const __m256i hi = _mm256_set1_epi64x((long long)(c >> 32));
+    __m256i cross = _mm256_mul_epu32(a, hi);
+    if (!narrow) cross = _mm256_add_epi64(cross, _mm256_mul_epu32(_mm256_srli_epi64(a, 32), lo));
+    return _mm256_add_epi64(_mm256_mul_epu32(a, lo), _mm256_slli_epi64(cross, 32));
+}
+
+static inline __attribute__((always_inline)) __m256i v_rotl(__m256i x, int r) {
+    return _mm256_or_si256(_mm256_slli_epi64(x, r), _mm256_srli_epi64(x, 64 - r));
+}
+
+static inline __attribute__((always_inline)) __m256i v_load4(const uint8_t *win,
+                                                             const uint16_t *at, size_t off) {
+    uint64_t w[4];
+    for (int k = 0; k < 4; ++k) memcpy(&w[k], win + at[k] + off, 8);
+    __m256i v = _mm256_set_epi64x((long long)w[3], (long long)w[2], (long long)w[1], (long long)w[0]);
+    __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(v, _mm256_set1_epi8('A' - 1)),
+                                     _mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), v));
+    return _mm256_or_si256(v, _mm256_and_si256(upper, _mm256_set1_epi8(0x20)));
+}
+
+/* XXH64 of four lowercased tokens that all have length `len` (2..15). */
+static inline __attribute__((always_inline)) __m256i v_token_hash(const uint8_t *win,
+                                                                  const uint16_t *at, size_t len) {
+    __m256i h = _mm256_set1_epi64x((long long)(SIM_SEED + XXH_P5 + len));
+    __m256i w = v_load4(win, at, 0);
+    if (len >= 8) {
+        __m256i k = v_mul(v_rotl(v_mul(w, XXH_P2, false), 31), XXH_P1, false);
+        h = v_mul(v_rotl(_mm256_xor_si256(h, k), 27), XXH_P1, false);
+        h = _mm256_add_epi64(h, _mm256_set1_epi64x((long long)XXH_P4));
+        w = len > 8 ? v_load4(win, at, 8) : w;
+    }
+    size_t rem = len & 7;
+    if (rem >= 4) {
+        __m256i lo = _mm256_and_si256(w, _mm256_set1_epi64x(0xFFFFFFFFLL));
+        h = _mm256_xor_si256(h, v_mul(lo, XXH_P1, true));
+        h = v_mul(v_rotl(h, 23), XXH_P2, false);
+        h = _mm256_add_epi64(h, _mm256_set1_epi64x((long long)XXH_P3));
+        w = _mm256_srli_epi64(w, 32);
+        rem -= 4;
+    }
+    for (; rem > 0; --rem) {
+        __m256i b = _mm256_and_si256(w, _mm256_set1_epi64x(0xFF));
+        h = _mm256_xor_si256(h, v_mul(b, XXH_P5, true));
+        h = v_mul(v_rotl(h, 11), XXH_P1, false);
+        w = _mm256_srli_epi64(w, 8);
+    }
+    h = v_mul(_mm256_xor_si256(h, _mm256_srli_epi64(h, 33)), XXH_P2, false);
+    h = v_mul(_mm256_xor_si256(h, _mm256_srli_epi64(h, 29)), XXH_P3, false);
+    return _mm256_xor_si256(h, _mm256_srli_epi64(h, 32));
+}
+
+/* Hashes `n` same-length tokens; `at` must have room for 3 padding entries. */
+static inline __attribute__((always_inline)) void sim_add_tokens(SimAcc *acc, const uint8_t *win,
+                                                                 uint16_t *at, size_t n,
+                                                                 size_t len) {
+    if (n == 0) return;
+    for (size_t k = 0; k < 3; ++k) at[n + k] = at[0];
+    for (size_t k = 0; k < n; k += 4) {
+        size_t left = n - k;
+        sim_add4(acc, v_token_hash(win, at + k, len), left < 4 ? left : 4);
+    }
+}
+
+static void sim_long_token(SimAcc *acc, const uint8_t *p, size_t len) {
+    uint8_t tok[64];
+    size_t n = len < sizeof(tok) ? len : sizeof(tok);
+    for (size_t k = 0; k < n; ++k) tok[k] = TOKEN_LUT[p[k]];
+    sim_add(acc, xxh64_token(tok, n, SIM_SEED));
+}
+
+/* Hashes the byte trigrams of a non-ASCII run; longer runs advance one CJK character. */
+static void sim_wide_run(SimAcc *acc, const uint8_t *p, size_t run) {
+    size_t step = run > 6 ? 3 : 1;
+    size_t j = 0;
+    if (step == 3) {
+        const __m128i lo = _mm_setr_epi8(0, 1, 2, -1, -1, -1, -1, -1, 3, 4, 5, -1, -1, -1, -1, -1);
+        const __m128i hi = _mm_setr_epi8(6, 7, 8, -1, -1, -1, -1, -1, 9, 10, 11, -1, -1, -1, -1, -1);
+        for (; j + 16 <= run; j += 12) {
+            __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(p + j));
+            __m256i x = _mm256_setr_m128i(_mm_shuffle_epi8(b, lo), _mm_shuffle_epi8(b, hi));
+            x = _mm256_xor_si256(x, _mm256_set1_epi64x((long long)SIM_SEED));
+            x = _mm256_add_epi64(x, _mm256_set1_epi64x((long long)0x9E3779B97F4A7C15ULL));
+            x = v_mul(_mm256_xor_si256(x, _mm256_srli_epi64(x, 30)), 0xBF58476D1CE4E5B9ULL, false);
+            x = v_mul(_mm256_xor_si256(x, _mm256_srli_epi64(x, 27)), 0x94D049BB133111EBULL, false);
+            sim_add4(acc, _mm256_xor_si256(x, _mm256_srli_epi64(x, 31)), 4);
+        }
+    }
+    for (; j + 3 <= run; j += step) {
+        uint64_t x = ((uint64_t)p[j] | ((uint64_t)p[j + 1] << 8) | ((uint64_t)p[j + 2] << 16)) ^
+                     SIM_SEED;
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        sim_add(acc, x ^ (x >> 31));
+    }
+}
+
+/* Groups a window's tokens by length so each group hashes without length branches. */
+static void sim_hash_tokens(SimAcc *acc, const uint8_t *win, const uint16_t *starts,
+                            const uint16_t *ends, size_t n) {
+    /* A window holds at most SIM_WINDOW / (len + 1) + 1 tokens of one length. */
+    enum { ROW_PAD = 5 };
+    uint16_t slots[SIM_WINDOW * 2 + SIM_WINDOW / 2 + 17 * ROW_PAD];
+    uint16_t *row[17];
+    size_t count[17] = {0};
+    size_t used = 0;
+    for (size_t len = 1; len <= 16; ++len) {
+        row[len] = slots + used;
+        used += SIM_WINDOW / (len + 1) + ROW_PAD;
+    }
+    for (size_t k = 0; k < n; ++k) {
+        size_t len = (size_t)(ends[k] - starts[k]);
+        if (__builtin_expect(len > SIM_MAX_SHORT, 0)) {
+            sim_long_token(acc, win + starts[k], len);
+            continue;
+        }
+        row[len][count[len]++] = starts[k];
+    }
+#define SIM_ROW(len) sim_add_tokens(acc, win, row[len], count[len], len)
+    SIM_ROW(2);
+    SIM_ROW(3);
+    SIM_ROW(4);
+    SIM_ROW(5);
+    SIM_ROW(6);
+    SIM_ROW(7);
+    SIM_ROW(8);
+    SIM_ROW(9);
+    SIM_ROW(10);
+    SIM_ROW(11);
+    SIM_ROW(12);
+    SIM_ROW(13);
+    SIM_ROW(14);
+    SIM_ROW(15);
+#undef SIM_ROW
+}
+
+uint64_t rc_c_simhash64(const uint8_t *buf, size_t len) {
+    SimAcc acc;
+    memset(&acc, 0, sizeof(acc));
+    /* Item k spans [starts[k], ends[k]). */
+    uint16_t starts[SIM_WINDOW / 2 + 8], ends[SIM_WINDOW / 2 + 8];
+    uint16_t wide_starts[SIM_WINDOW / 2 + 8], wide_ends[SIM_WINDOW / 2 + 8];
+    uint8_t tail[SIM_WINDOW + 64];
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t *win = buf + pos;
+        size_t left = len - pos;
+        size_t wlen = left < SIM_WINDOW ? left : SIM_WINDOW;
+        if (left < SIM_WINDOW + 16) {
+            /* Zero padding acts as separators and keeps the 16-byte token loads in bounds. */
+            memcpy(tail, win, left);
+            memset(tail + left, 0, sizeof(tail) - left);
+            win = tail;
+        }
+        size_t ns = 0, ne = 0, ws = 0, we = 0;
+        uint64_t in_tok = 0, in_wide = 0;
+        for (size_t b = 0; b < wlen; b += 64) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(win + b));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(win + b + 32));
+            uint64_t tok = ~((uint64_t)token_stops(v0) | ((uint64_t)token_stops(v1) << 32));
+            uint64_t wide = (uint64_t)(uint32_t)_mm256_movemask_epi8(v0) |
+                            ((uint64_t)(uint32_t)_mm256_movemask_epi8(v1) << 32);
+            uint64_t prev = (tok << 1) | in_tok;
+            ns = put_positions(starts, ns, tok & ~prev, b);
+            ne = put_positions(ends, ne, ~tok & prev, b);
+            in_tok = tok >> 63;
+            if (wide | in_wide) {
+                prev = (wide << 1) | in_wide;
+                ws = put_positions(wide_starts, ws, wide & ~prev, b);
+                we = put_positions(wide_ends, we, ~wide & prev, b);
+                in_wide = wide >> 63;
+            }
+        }
+        size_t next = pos + wlen;
+        if (ns > ne || ws > we) {
+            /* One item is still open: close it at the end of input, else rescan it whole. */
+            size_t open = ns > ne ? starts[ns - 1] : wide_starts[ws - 1];
+            if (wlen == left) {
+                if (ns > ne) ends[ne++] = (uint16_t)wlen;
+                else wide_ends[we++] = (uint16_t)wlen;
+            } else if (open > 0) {
+                next = pos + open;
+            } else {
+                /* The item fills the window, so it is the only one here. */
+                size_t end = wlen;
+                if (ns > ne) {
+                    while (end < left && TOKEN_LUT[win[end]] != 0) ++end;
+                    sim_long_token(&acc, win, end);
+                } else {
+                    while (end < left && win[end] >= 0x80) ++end;
+                    sim_wide_run(&acc, win, end);
+                }
+                pos += end;
+                continue;
+            }
+        }
+        sim_hash_tokens(&acc, win, starts, ends, ne);
+        for (size_t k = 0; k < we; ++k) {
+            sim_wide_run(&acc, win + wide_starts[k], (size_t)(wide_ends[k] - wide_starts[k]));
+        }
+        pos = next;
+    }
+    if (acc.features == 0 && acc.npending == 0) {
         return rc_asm_xxh64(buf, len, 0);
     }
-    if (chunk > 0) {
-        sim_flush(&v0, &v1, &v2, &v3, totals);
-    }
-    return sim_finish(totals, features);
+    return sim_finish(&acc);
 }
 #else
 typedef struct SimAcc {
@@ -909,9 +1118,7 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
             return i + 1 < len ? i + 1 : len;
         }
         size_t ns = i;
-        while (i < len && !ATTR_NAME_STOP_LUT[src[i]]) {
-            i++;
-        }
+        i = skip_attr_name(src, len, i);
         size_t nlen = i - ns;
         if (nlen == 0) {
             i++;
@@ -1103,6 +1310,8 @@ typedef struct Frame {
 } Frame;
 
 typedef struct ParserState {
+    const uint8_t *html;
+    const uint8_t *html_end;
     RcDoc *doc;
     size_t sp;
     uint16_t open_kinds[FR_KIND_COUNT]; /* frames on the stack, per kind */
@@ -1266,6 +1475,105 @@ static void begin_content(ParserState *st, RcBuf *dst) {
     st->pending_mark_count = first;
 }
 
+/* Bytes that need a backslash in folded text. */
+enum { ESC_PIPE = 1, ESC_LINK = 2 };
+
+static inline __attribute__((always_inline)) bool needs_escape(uint8_t c, unsigned esc) {
+    return ((esc & ESC_PIPE) && c == '|') ||
+           ((esc & ESC_LINK) && (c == '[' || c == ']' || c == '\\'));
+}
+
+#define FOLD_SLACK 32
+
+/*
+ * Copies [p, end) with each whitespace run folded to one space and `esc` bytes escaped.
+ * The slice starts and ends with non-whitespace. `out` needs 2 * (end - p) + FOLD_SLACK bytes
+ * when escaping, else (end - p) + FOLD_SLACK. Loads never pass `src_end`.
+ */
+static inline __attribute__((always_inline)) uint8_t *fold_ws(uint8_t *out, const uint8_t *p,
+                                                              const uint8_t *end,
+                                                              const uint8_t *src_end,
+                                                              unsigned esc) {
+#ifdef __AVX2__
+    const __m256i space = _mm256_set1_epi8(' ');
+    while (p < end && src_end - p >= 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        /* HTML whitespace is 0x20 plus 0x09-0x0D without 0x0B. */
+        __m256i ctl = _mm256_cmpeq_epi8(
+            _mm256_min_epu8(_mm256_sub_epi8(v, _mm256_set1_epi8(9)), _mm256_set1_epi8(4)),
+            _mm256_sub_epi8(v, _mm256_set1_epi8(9)));
+        ctl = _mm256_andnot_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(0x0B)), ctl);
+        __m256i ws = _mm256_or_si256(ctl, _mm256_cmpeq_epi8(v, space));
+        uint32_t wm = (uint32_t)_mm256_movemask_epi8(ws);
+        /* Stop at the second byte of a whitespace run or at a byte to escape. */
+        uint32_t stop = wm & (wm << 1);
+        if (esc & ESC_PIPE) {
+            stop |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('|')));
+        }
+        if (esc & ESC_LINK) {
+            /* '[', '\\' and ']' are 0x5B-0x5D. */
+            __m256i d = _mm256_sub_epi8(v, _mm256_set1_epi8('['));
+            stop |= (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_min_epu8(d, _mm256_set1_epi8(2)), d));
+        }
+        _mm256_storeu_si256((__m256i *)(void *)out, _mm256_blendv_epi8(v, space, ctl));
+        size_t left = (size_t)(end - p);
+        size_t n = stop ? (size_t)__builtin_ctz(stop) : 32;
+        if (n >= left) return out + left;
+        if (!stop) {
+            /* Leave a trailing space to the next round, which may continue its run. */
+            n -= wm >> 31;
+            p += n;
+            out += n;
+            continue;
+        }
+        p += n;
+        out += n;
+        if (needs_escape(*p, esc)) {
+            *out++ = '\\';
+            *out++ = *p++;
+        } else {
+            while (WS_LUT[*p]) ++p;
+        }
+    }
+#else
+    (void)src_end;
+#endif
+    while (p < end) {
+        uint8_t c = *p++;
+        if (WS_LUT[c]) {
+            while (WS_LUT[*p]) ++p;
+            c = ' ';
+        } else if (needs_escape(c, esc)) {
+            *out++ = '\\';
+        }
+        *out++ = c;
+    }
+    return out;
+}
+
+/* Appends a slice that starts with non-whitespace; false means the output cap is too close. */
+static bool emit_folded(ParserState *st, RcBuf *dst, const uint8_t *src, size_t len,
+                        unsigned esc) {
+    size_t worst = (esc ? 2 * len : len) + FOLD_SLACK;
+    if (dst->len + worst > dst->limit || !buf_reserve(dst, worst)) return false;
+    const uint8_t *end = src + len;
+    /* Decoded entities live outside the document, so they get no over-read allowance. */
+    const uint8_t *src_end = src >= st->html && end <= st->html_end ? st->html_end : end;
+    if (WS_LUT[end[-1]]) {
+        st->pending_space = true;
+        do {
+            --end;
+        } while (WS_LUT[end[-1]]);
+    }
+    uint8_t *out = dst->data + dst->len;
+    out = esc == 0 ? fold_ws(out, src, end, src_end, 0)
+        : esc == ESC_PIPE ? fold_ws(out, src, end, src_end, ESC_PIPE)
+        : fold_ws(out, src, end, src_end, esc);
+    dst->len = (size_t)(out - dst->data);
+    return true;
+}
+
 static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, size_t len) {
     if (st->pre_depth > 0 || st->code_depth > 0) {
         buf_push_bytes(dst, src, len);
@@ -1287,31 +1595,8 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
         size_t rem = len - i;
         bool esc = !st->plain;
         bool esc_pipe = esc && st->cell_depth > 0;
-        if (dst->len + 2 * rem <= dst->limit && buf_reserve(dst, 2 * rem)) {
-            uint8_t *out = dst->data + dst->len;
-            const uint8_t *p = src + i;
-            const uint8_t *end = src + len;
-            while (p < end) {
-                uint8_t c = *p++;
-                if (!WS_LUT[c]) {
-                    if ((esc_pipe && c == '|') || (esc && (c == '[' || c == ']' || c == '\\'))) {
-                        *out++ = '\\';
-                    }
-                    *out++ = c;
-                } else {
-                    while (p < end && WS_LUT[*p]) {
-                        ++p;
-                    }
-                    if (p < end) {
-                        *out++ = ' ';
-                    } else {
-                        st->pending_space = true;
-                    }
-                }
-            }
-            dst->len = (size_t)(out - dst->data);
-            return;
-        }
+        unsigned mode = (esc ? ESC_LINK : 0) | (esc_pipe ? ESC_PIPE : 0);
+        if (emit_folded(st, dst, src + i, rem, mode)) return;
         for (; i < len && !dst->truncated; ++i) {
             uint8_t c = src[i];
             if (WS_LUT[c]) {
@@ -1346,39 +1631,7 @@ static void emit_prose_slice(ParserState *st, RcBuf *dst, const uint8_t *src, si
 
     size_t rem = len - i;
     bool escape_pipe = (st->cell_depth > 0 && dst != &st->doc->title && !st->plain);
-    /* Worst case up front, so the loop below never needs a limit check. */
-    size_t worst = (escape_pipe ? 2 * rem : rem) + 2;
-    if (dst->len + worst <= dst->limit && buf_reserve(dst, worst)) {
-        uint8_t *out = dst->data + dst->len;
-        const uint8_t *p = src + i;
-        const uint8_t *end = src + len;
-        while (p < end) {
-            uint8_t c = *p++;
-            if (!WS_LUT[c]) {
-                if (escape_pipe) {
-                    if (c == '|') *out++ = '\\';
-                    *out++ = c;
-                } else {
-                    const uint8_t *run = p - 1;
-                    while (p < end && !WS_LUT[*p]) {
-                        ++p;
-                    }
-                    out = copy_run(out, run, (size_t)(p - run));
-                }
-            } else {
-                while (p < end && WS_LUT[*p]) {
-                    ++p;
-                }
-                if (p < end) {
-                    *out++ = ' ';
-                } else {
-                    st->pending_space = true;
-                }
-            }
-        }
-        dst->len = (size_t)(out - dst->data);
-        return;
-    }
+    if (emit_folded(st, dst, src + i, rem, escape_pipe ? ESC_PIPE : 0)) return;
 
     for (; i < len && !dst->truncated; ++i) {
         uint8_t c = src[i];
@@ -2470,6 +2723,8 @@ static int rc_doc_parse_html_impl(const uint8_t *html, size_t len, int only_main
     ParserState st;
     memset(&st, 0, offsetof(ParserState, stack));
     st.doc = out;
+    st.html = html;
+    st.html_end = html + len;
     st.plain = plain_text;
     buf_init(&st.pre_buf, 0, RC_MAX_PRE_BYTES);
     buf_init(&st.code_buf, 0, RC_MAX_INLINE_BYTES);
@@ -2521,8 +2776,7 @@ static int rc_doc_parse_html_impl(const uint8_t *html, size_t len, int only_main
             i = (i + gt < len) ? (i + gt + 1) : len;
             continue;
         }
-        size_t ne = ns;
-        while (ne < len && is_name_char(html[ne])) ne++;
+        size_t ne = skip_name(html, len, ns);
         size_t nlen = ne - ns;
         if (nlen == 0) {
             emit_text(&st, &c, 1);
@@ -3118,6 +3372,29 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
                     }
                     pending_nl = 0;
                     pending_space = false;
+#ifdef __AVX2__
+                    if (src + src_len - p >= 32 && out.data + out.cap - dst_p >= 32) {
+                        /* Copy words with single spaces between them in one go. */
+                        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+                        __m256i d = _mm256_sub_epi8(v, _mm256_set1_epi8(9));
+                        __m256i ctl = _mm256_cmpeq_epi8(_mm256_min_epu8(d, _mm256_set1_epi8(4)), d);
+                        uint32_t sp = (uint32_t)_mm256_movemask_epi8(
+                            _mm256_cmpeq_epi8(v, _mm256_set1_epi8(' ')));
+                        uint32_t stop = (uint32_t)_mm256_movemask_epi8(ctl) | (sp & (sp << 1));
+                        size_t n = stop ? (size_t)__builtin_ctz(stop) : 32;
+                        if (n > (size_t)(end - p)) n = (size_t)(end - p);
+                        if (n > 0) {
+                            _mm256_storeu_si256((__m256i *)(void *)dst_p, v);
+                            p += n;
+                            dst_p += n;
+                            if (p[-1] == ' ') {
+                                --dst_p;
+                                pending_space = true;
+                            }
+                            continue;
+                        }
+                    }
+#endif
                     do {
                         *dst_p++ = *p++;
                     } while (p < end && !WS_LUT[*p]);
@@ -3149,8 +3426,7 @@ int rc_c_strip_html_fast(const uint8_t *src, size_t src_len,
             size_t ns = i + 1;
             bool is_close = false;
             if (ns < src_len && src[ns] == '/') { is_close = true; ns++; }
-            size_t ne = ns;
-            while (ne < src_len && is_name_char(src[ne])) ne++;
+            size_t ne = skip_name(src, src_len, ns);
             size_t nlen = ne - ns;
             if (nlen == 0 && !is_close &&
                 !(ns < src_len && (src[ns] == '!' || src[ns] == '?'))) {
