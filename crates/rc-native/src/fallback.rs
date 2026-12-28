@@ -86,10 +86,15 @@ fn scan_attrs<'a>(
 }
 
 fn name_end(src: &[u8], from: usize) -> usize {
-    src[from..]
-        .iter()
-        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-')))
-        .map_or(src.len(), |n| from + n)
+    let mut i = from;
+    while i < src.len() {
+        let b = src[i];
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-') {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 /// Returns the index past the close matching one already-open `<name>`.
@@ -201,7 +206,7 @@ fn followable(url: &str) -> bool {
 }
 
 /// Returns `(noindex, nofollow)`; `agent:` scopes the rest of its line.
-fn robots_flags(content: &str) -> (bool, bool) {
+pub(super) fn robots_flags(content: &str) -> (bool, bool) {
     let (mut noindex, mut nofollow) = (false, false);
     for line in content.split('\n') {
         let mut applies = true;
@@ -281,6 +286,7 @@ impl StripOut {
 
 struct Open<'a> {
     name: &'a [u8],
+    tag_id: u8,
     skip: bool,
 }
 
@@ -290,6 +296,26 @@ impl Open<'_> {
             .iter()
             .any(|n| self.name.eq_ignore_ascii_case(n.as_bytes()))
     }
+}
+
+struct OpenCounts([u32; 128]);
+
+impl Default for OpenCounts {
+    fn default() -> Self {
+        Self([0; 128])
+    }
+}
+
+fn tag_id_bytes(name: &[u8]) -> u8 {
+    let mut buf = [0u8; 16];
+    if name.len() > buf.len() {
+        return 0;
+    }
+    for (dst, &b) in buf.iter_mut().zip(name.iter()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let s = std::str::from_utf8(&buf[..name.len()]).unwrap_or("");
+    crate::dom::table::tag_id(s)
 }
 
 struct Anchor {
@@ -303,6 +329,8 @@ struct Parser<'a> {
     plain: bool,
     out: StripOut,
     stack: Vec<Open<'a>>,
+    open_counts: OpenCounts,
+    open_custom: u32,
     anchor: Option<Anchor>,
     pre: Option<Vec<u8>>,
     title: Option<StripOut>,
@@ -480,7 +508,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             // Popped after the flush so it still sees its enclosing quotes.
-            self.stack.pop();
+            if let Some(frame) = self.stack.pop() {
+                if frame.tag_id > 0 {
+                    self.open_counts.0[frame.tag_id as usize] -= 1;
+                } else {
+                    self.open_custom -= 1;
+                }
+            }
             if skip {
                 self.skipped -= 1;
                 continue;
@@ -520,19 +554,42 @@ impl<'a> Parser<'a> {
     }
 
     fn implicit_end_tags(&mut self, tag: &str) {
+        use crate::dom::table::*;
         match tag {
             "li" => {
-                self.implicit_close(&["p"], &["table", "li", "blockquote"]);
-                self.implicit_close(&["li"], &["ul", "ol", "table"]);
+                if self.open_counts.0[TAG_P as usize] != 0 {
+                    self.implicit_close(&["p"], &["table", "li", "blockquote"]);
+                }
+                if self.open_counts.0[TAG_LI as usize] != 0 {
+                    self.implicit_close(&["li"], &["ul", "ol", "table"]);
+                }
             }
-            "dt" | "dd" => self.implicit_close(&["dt", "dd"], &["dl", "table"]),
-            "td" | "th" => self.implicit_close(&["td", "th"], &["tr", "table"]),
-            "tr" => self.implicit_close(&["tr"], &["table"]),
+            "dt" | "dd" => {
+                if (self.open_counts.0[TAG_DT as usize] | self.open_counts.0[TAG_DD as usize]) != 0
+                {
+                    self.implicit_close(&["dt", "dd"], &["dl", "table"]);
+                }
+            }
+            "td" | "th" => {
+                if (self.open_counts.0[TAG_TD as usize] | self.open_counts.0[TAG_TH as usize]) != 0
+                {
+                    self.implicit_close(&["td", "th"], &["tr", "table"]);
+                }
+            }
+            "tr" => {
+                if self.open_counts.0[TAG_TR as usize] != 0 {
+                    self.implicit_close(&["tr"], &["table"]);
+                }
+            }
             "p" | "div" | "section" | "ul" | "ol" | "dl" | "pre" | "table" | "blockquote"
-            | "main" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.implicit_close(
-                &["p"],
-                &["table", "td", "th", "tr", "a", "blockquote", "li"],
-            ),
+            | "main" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                if self.open_counts.0[TAG_P as usize] != 0 =>
+            {
+                self.implicit_close(
+                    &["p"],
+                    &["table", "td", "th", "tr", "a", "blockquote", "li"],
+                );
+            }
             _ => {}
         }
     }
@@ -547,13 +604,30 @@ impl<'a> Parser<'a> {
             }
             return;
         }
+        let id = tag_id_bytes(name);
+        if if id > 0 {
+            self.open_counts.0[id as usize] == 0
+        } else {
+            self.open_custom == 0
+        } {
+            return;
+        }
         if let Some(k) = self
             .stack
             .iter()
-            .rposition(|o| o.name.eq_ignore_ascii_case(name))
+            .rposition(|o| o.tag_id == id && (id > 0 || o.name.eq_ignore_ascii_case(name)))
         {
             self.pop_to(k);
         }
+    }
+
+    fn push_open(&mut self, name: &'a [u8], tag_id: u8, skip: bool) {
+        if tag_id > 0 {
+            self.open_counts.0[tag_id as usize] += 1;
+        } else {
+            self.open_custom += 1;
+        }
+        self.stack.push(Open { name, tag_id, skip });
     }
 
     fn meta(&mut self, attrs: &Attrs<'a>) {
@@ -668,8 +742,18 @@ impl<'a> Parser<'a> {
     }
 
     fn open(&mut self, name: &'a [u8], attrs: &Attrs<'a>, self_close: bool, only_main: bool) {
-        let tag = String::from_utf8_lossy(&name.to_ascii_lowercase()).into_owned();
-        let tag = tag.as_str();
+        let mut lower_buf = [0u8; 16];
+        let owned_lower;
+        let tag: &str = if name.len() <= lower_buf.len() {
+            for (dst, &b) in lower_buf.iter_mut().zip(name.iter()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&lower_buf[..name.len()]).unwrap()
+        } else {
+            owned_lower = String::from_utf8_lossy(&name.to_ascii_lowercase()).into_owned();
+            owned_lower.as_str()
+        };
+        let id = crate::dom::table::tag_id(tag);
         if let Some((outer, depth)) = &mut self.overflow {
             if outer.eq_ignore_ascii_case(name) {
                 *depth += 1;
@@ -772,7 +856,7 @@ impl<'a> Parser<'a> {
         }
         if skip {
             self.skipped += 1;
-            self.stack.push(Open { name, skip });
+            self.push_open(name, id, skip);
             return;
         }
         match tag {
@@ -815,7 +899,7 @@ impl<'a> Parser<'a> {
             | "figcaption" | "details" | "summary" => self.block(2),
             _ => {}
         }
-        self.stack.push(Open { name, skip });
+        self.push_open(name, id, skip);
     }
 }
 
@@ -891,14 +975,23 @@ pub(crate) fn scalar_parse_html(
         }
         p.doc.tag_count += 1;
         let name = &src[ns..ne];
+        if is_close && src.get(ne) == Some(&b'>') {
+            i = ne + 1;
+            p.close(name);
+            continue;
+        }
         let mut attrs = Attrs(Vec::new());
         let mut count = 0usize;
-        let (gt, self_close) = scan_attrs(src, ne, |n, v| {
-            count += 1;
-            if count <= MAX_ATTRS {
-                attrs.0.push((n, v));
-            }
-        });
+        let (gt, self_close) = if src.get(ne) == Some(&b'>') {
+            (ne, false)
+        } else {
+            scan_attrs(src, ne, |n, v| {
+                count += 1;
+                if count <= MAX_ATTRS {
+                    attrs.0.push((n, v));
+                }
+            })
+        };
         if count > MAX_ATTRS {
             return Err(TOO_MANY_ATTRS);
         }
@@ -952,3 +1045,54 @@ pub(crate) fn scalar_parse_html(
     doc.truncated |= cut;
     Ok(doc)
 }
+
+pub(super) fn scan_marks(bytes: &[u8]) -> u32 {
+    let mut marks = 0;
+    let mut dollar = false;
+    for &b in bytes {
+        marks |= u32::from(b >= 128)
+            | (u32::from(b == 0) << 1)
+            | (u32::from(b == 13) << 2)
+            | (u32::from(dollar && b == b'R') << 3)
+            | (u32::from(b == 27) << 4);
+        dollar = b == b'$';
+    }
+    marks
+}
+
+#[inline]
+pub(super) fn visible_metrics(bytes: &[u8]) -> (usize, usize, usize) {
+    let (mut weight, mut chars) = (0, 0);
+    let (mut words, mut wide, mut prev) = (0, 0, false);
+    for (i, &b) in bytes.iter().enumerate() {
+        weight += usize::from(b > 32) + usize::from(b >= 192) + usize::from(b >= 227);
+        chars += usize::from((33..128).contains(&b) || b >= 192);
+        if b == 227 && bytes[i..].starts_with(b"\xe3\x80\x80") {
+            weight -= 2;
+        }
+        let letter = b.is_ascii_alphanumeric() || b >= 128;
+        words += usize::from(letter && !prev && b < 227);
+        wide += usize::from(b >= 227);
+        prev = letter;
+    }
+    (weight, chars, words + wide / 2)
+}
+
+pub(super) fn weigh_utf8(bytes: &[u8]) -> (usize, usize) {
+    let (weight, chars, _) = visible_metrics(bytes);
+    (weight, chars)
+}
+
+pub(super) fn word_count(bytes: &[u8]) -> usize {
+    visible_metrics(bytes).2
+}
+
+#[inline]
+pub(super) fn find_json_escape(buf: &[u8]) -> usize {
+    buf.iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .unwrap_or(buf.len())
+}
+
+#[path = "portable_dom.rs"]
+pub(super) mod dom;

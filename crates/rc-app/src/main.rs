@@ -1,4 +1,5 @@
 mod api;
+mod auto_cli;
 mod bench;
 mod firecrawl;
 mod mcp;
@@ -27,6 +28,9 @@ fn usage() {
         "rustcrawl {} — Zero-DOM streaming web crawler (Rust + C11 + x86_64 AVX2/FMA ASM)\n\
 \n\
 USAGE:\n\
+  rustcrawl auto <url|file>... [OPTIONS]\n\
+  rustcrawl map <url> [--limit N] [--format md|json|text]\n\
+  rustcrawl daemon <status|stop>\n\
   rustcrawl serve [--bind 127.0.0.1:8080] [--watch-file FILE] [--runs-file FILE] [--rustxng-url URL] [--renderer-cmd CMD] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--trust-proxy-headers] [--no-robots]\n\
   rustcrawl mcp [--watch-file FILE] [--rustxng-url URL] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
   rustcrawl fetch <url> [--mode markdown|text|full] [--chunks] [--full-page] [--proxy URL] [--allow-private-proxy] [--allow-cidr CIDR] [--no-robots]\n\
@@ -55,30 +59,73 @@ ENV:\n\
     );
 }
 
-#[tokio::main]
-async fn main() {
+fn build_runtime() -> tokio::runtime::Runtime {
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2);
+    if cpus <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime init failed")
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime init failed")
+    }
+}
+
+fn init_tracing(cmd: &str) {
+    if cmd == "mcp" {
+        return;
+    }
+    // auto/map/daemon print pure Markdown/JSON/NDJSON; keep logs at error level.
+    let default_filter = if matches!(cmd, "auto" | "map" | "daemon") {
+        "error"
+    } else {
+        "info"
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
+        )
+        .init();
+}
+
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Route the daemon worker before tracing init so the socket path stays stable.
+    if args.first().map(String::as_str) == Some(rc_engine::daemon::worker_arg()) {
+        build_runtime().block_on(auto_cli::run_worker(&args));
+    }
     let Some(cmd) = args.first().map(String::as_str) else {
         usage();
         return;
     };
-    if cmd != "mcp" {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-            )
-            .init();
-    }
     match cmd {
-        "serve" => cmd_serve(&args[1..]).await,
-        "mcp" => cmd_mcp(&args[1..]).await,
-        "fetch" => cmd_fetch(&args[1..]).await,
-        "crawl" => cmd_crawl(&args[1..]).await,
-        "discover" => cmd_discover(&args[1..]).await,
-        "watch" => cmd_watch(&args[1..]).await,
-        "update" => update::run(&args[1..]).await,
         "bench" => bench::run(),
         "-h" | "--help" | "help" => usage(),
+        "auto" | "map" | "daemon" | "serve" | "mcp" | "fetch" | "crawl" | "discover" | "watch"
+        | "update" => {
+            init_tracing(cmd);
+            let rest = &args[1..];
+            build_runtime().block_on(async {
+                match cmd {
+                    "auto" => auto_cli::run_auto(rest).await,
+                    "map" => auto_cli::run_map(rest).await,
+                    "daemon" => auto_cli::run_daemon(rest).await,
+                    "serve" => cmd_serve(rest).await,
+                    "mcp" => cmd_mcp(rest).await,
+                    "fetch" => cmd_fetch(rest).await,
+                    "crawl" => cmd_crawl(rest).await,
+                    "discover" => cmd_discover(rest).await,
+                    "watch" => cmd_watch(rest).await,
+                    "update" => update::run(rest).await,
+                    _ => unreachable!(),
+                }
+            });
+        }
         other => {
             eprintln!("unknown subcommand: {other}");
             usage();

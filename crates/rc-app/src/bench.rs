@@ -35,6 +35,7 @@ struct BenchResult {
     median_us: f64,
     iqr_us: f64,
     median_gb_s: f64,
+    interleaved_order: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pages_per_s: Option<f64>,
 }
@@ -160,6 +161,7 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] + (sorted[hi] - sorted[lo]) * frac
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summarize_samples(
     name: String,
     group: &'static str,
@@ -167,6 +169,7 @@ fn summarize_samples(
     iters: usize,
     us_samples: Vec<f64>,
     gb_s_samples: Vec<f64>,
+    interleaved_order: bool,
     include_pages_per_s: bool,
 ) -> BenchResult {
     let mut us_sorted = us_samples.clone();
@@ -192,6 +195,7 @@ fn summarize_samples(
         median_us,
         iqr_us: q3_us - q1_us,
         median_gb_s,
+        interleaved_order,
         pages_per_s,
     }
 }
@@ -214,6 +218,44 @@ fn time_once(bytes: usize, iters: usize, mut f: impl FnMut()) -> (f64, f64) {
 struct TrialSamples {
     us: Vec<f64>,
     gb_s: Vec<f64>,
+}
+
+// Scalar baselines mirroring rc-native's portable fallback kernel semantics.
+fn scalar_scan_marks(bytes: &[u8]) -> u32 {
+    let mut marks = 0;
+    let mut dollar = false;
+    for &b in bytes {
+        marks |= u32::from(b >= 128)
+            | (u32::from(b == 0) << 1)
+            | (u32::from(b == 13) << 2)
+            | (u32::from(dollar && b == b'R') << 3)
+            | (u32::from(b == 27) << 4);
+        dollar = b == b'$';
+    }
+    marks
+}
+
+fn scalar_weigh_utf8(bytes: &[u8]) -> (usize, usize) {
+    let (mut weight, mut chars) = (0, 0);
+    for (i, &b) in bytes.iter().enumerate() {
+        weight += usize::from(b > 32) + usize::from(b >= 192) + usize::from(b >= 227);
+        chars += usize::from((33..128).contains(&b) || b >= 192);
+        if b == 227 && bytes[i..].starts_with(b"\xe3\x80\x80") {
+            weight -= 2;
+        }
+    }
+    (weight, chars)
+}
+
+fn scalar_word_count(bytes: &[u8]) -> usize {
+    let (mut words, mut wide, mut prev) = (0, 0, false);
+    for &b in bytes {
+        let letter = b.is_ascii_alphanumeric() || b >= 128;
+        words += usize::from(letter && !prev && b < 227);
+        wide += usize::from(b >= 227);
+        prev = letter;
+    }
+    words + wide / 2
 }
 
 fn measure_pair(
@@ -284,6 +326,7 @@ fn push_pair(
         iters_a,
         sa.us,
         sa.gb_s,
+        true,
         include_pages_per_s,
     ));
     results.push(summarize_samples(
@@ -293,6 +336,45 @@ fn push_pair(
         iters_b,
         sb.us,
         sb.gb_s,
+        true,
+        include_pages_per_s,
+    ));
+}
+
+fn measure_single(bytes: usize, iters: usize, trials: usize, mut f: impl FnMut()) -> TrialSamples {
+    for _ in 0..WARMUP_ITERS {
+        f();
+    }
+    let mut us = Vec::with_capacity(trials);
+    let mut gb = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        let (u, g) = time_once(bytes, iters, &mut f);
+        us.push(u);
+        gb.push(g);
+    }
+    TrialSamples { us, gb_s: gb }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_single(
+    results: &mut Vec<BenchResult>,
+    group: &'static str,
+    name: String,
+    bytes: usize,
+    iters: usize,
+    trials: usize,
+    include_pages_per_s: bool,
+    f: impl FnMut(),
+) {
+    let s = measure_single(bytes, iters, trials, f);
+    results.push(summarize_samples(
+        name,
+        group,
+        bytes,
+        iters,
+        s.us,
+        s.gb_s,
+        false,
         include_pages_per_s,
     ));
 }
@@ -306,7 +388,10 @@ pub fn run() {
             std::process::exit(2);
         }
     };
-    let _ = run_inner(&cfg);
+    if let Err(e) = run_inner(&cfg) {
+        eprintln!("bench error: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
@@ -322,7 +407,7 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
     let plain = vec![b'a'; 64 * 1024];
     let mut lower_buf = vec![0u8; bytes.len()];
 
-    let mut results = Vec::with_capacity(18);
+    let mut results = Vec::with_capacity(26);
     let trials = cfg.trials;
 
     push_pair(
@@ -358,6 +443,24 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
         },
         || {
             black_box(rc_native::find_text_break(black_box(&plain)));
+        },
+    );
+
+    push_pair(
+        &mut results,
+        "kernels",
+        plain.len(),
+        2000,
+        2000,
+        trials,
+        false,
+        "json_escape (Rust scalar)".to_string(),
+        format!("json_escape ({backend})"),
+        || {
+            black_box(rc_native::scalar::find_json_escape(black_box(&plain)));
+        },
+        || {
+            black_box(rc_native::find_json_escape(black_box(&plain)));
         },
     );
 
@@ -436,6 +539,60 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
 
     push_pair(
         &mut results,
+        "kernels",
+        bytes.len(),
+        2000,
+        2000,
+        trials,
+        false,
+        "scan_marks (Rust scalar)".to_string(),
+        format!("scan_marks ({backend})"),
+        || {
+            black_box(scalar_scan_marks(black_box(bytes)));
+        },
+        || {
+            black_box(rc_native::scan_marks(black_box(bytes)));
+        },
+    );
+
+    push_pair(
+        &mut results,
+        "kernels",
+        bytes.len(),
+        2000,
+        2000,
+        trials,
+        false,
+        "weigh_utf8 (Rust scalar)".to_string(),
+        format!("weigh_utf8 ({backend})"),
+        || {
+            black_box(scalar_weigh_utf8(black_box(bytes)));
+        },
+        || {
+            black_box(rc_native::weigh_utf8(black_box(bytes)));
+        },
+    );
+
+    push_pair(
+        &mut results,
+        "kernels",
+        bytes.len(),
+        2000,
+        2000,
+        trials,
+        false,
+        "word_count (Rust scalar)".to_string(),
+        format!("word_count ({backend})"),
+        || {
+            black_box(scalar_word_count(black_box(bytes)));
+        },
+        || {
+            black_box(rc_native::word_count(black_box(bytes)));
+        },
+    );
+
+    push_pair(
+        &mut results,
         "extraction",
         bytes.len(),
         500,
@@ -484,6 +641,31 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
         },
     );
 
+    push_single(
+        &mut results,
+        "extraction",
+        format!("distill_html ({pipeline_backend})"),
+        bytes.len(),
+        200,
+        trials,
+        true,
+        || {
+            let d = rc_native::distill_html(
+                black_box(&html),
+                &rc_native::DistillOpts {
+                    url: "https://example.com/".into(),
+                    plain_text: false,
+                    keep_title: true,
+                    keep_all: false,
+                    skip_links: false,
+                    max_bytes: 0,
+                },
+            )
+            .unwrap();
+            black_box(d);
+        },
+    );
+
     let a: Vec<f32> = (0..768).map(|i| (i as f32 * 0.01).sin()).collect();
     let b: Vec<f32> = (0..768).map(|i| (i as f32 * 0.02).cos()).collect();
     push_pair(
@@ -519,7 +701,7 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
             },
             synthetic_input_bytes: bytes.len(),
             trials,
-            interleaved_order: true,
+            interleaved_order: results.iter().all(|r| r.interleaved_order),
             benchmarks: results,
         };
         serde_json::to_writer_pretty(&mut out, &report).map_err(io::Error::other)?;
@@ -563,7 +745,7 @@ fn run_inner(cfg: &BenchConfig) -> io::Result<()> {
 
     writeln!(
         out,
-        "\n=== End-to-End Synthetic 64 KiB EN/JA HTML Extraction ({trials} trials, AB/BA) ==="
+        "\n=== End-to-End Synthetic 64 KiB EN/JA HTML Extraction ({trials} trials, AB/BA paired / single) ==="
     )?;
     writeln!(
         out,
@@ -658,5 +840,48 @@ mod tests {
         assert_eq!(percentile_sorted(&s, 0.5), 3.0);
         assert_eq!(percentile_sorted(&s, 0.75), 4.0);
         assert_eq!(percentile_sorted(&[7.0], 0.5), 7.0);
+    }
+
+    #[test]
+    fn scalar_baselines_match_native_dispatch() {
+        let html = sample_html(64 * 1024);
+        let bytes = html.as_bytes();
+        assert_eq!(scalar_scan_marks(bytes), rc_native::scan_marks(bytes));
+        assert_eq!(scalar_weigh_utf8(bytes), rc_native::weigh_utf8(bytes));
+        assert_eq!(scalar_word_count(bytes), rc_native::word_count(bytes));
+        assert_eq!(
+            rc_native::scalar::find_json_escape(bytes),
+            rc_native::find_json_escape(bytes)
+        );
+        let plain = vec![b'a'; 4096];
+        assert_eq!(scalar_scan_marks(&plain), rc_native::scan_marks(&plain));
+        assert_eq!(scalar_weigh_utf8(&plain), rc_native::weigh_utf8(&plain));
+        assert_eq!(scalar_word_count(&plain), rc_native::word_count(&plain));
+        assert_eq!(
+            rc_native::scalar::find_json_escape(&plain),
+            rc_native::find_json_escape(&plain)
+        );
+    }
+
+    #[test]
+    fn interleaved_order_flag_tracks_pair_vs_single() {
+        let mut results = Vec::new();
+        push_pair(
+            &mut results,
+            "g",
+            16,
+            1,
+            1,
+            2,
+            false,
+            "a".into(),
+            "b".into(),
+            || {},
+            || {},
+        );
+        push_single(&mut results, "g", "c".into(), 16, 1, 2, false, || {});
+        assert!(results[0].interleaved_order);
+        assert!(results[1].interleaved_order);
+        assert!(!results[2].interleaved_order);
     }
 }

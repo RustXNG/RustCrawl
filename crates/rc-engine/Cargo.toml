@@ -20,11 +20,13 @@ chrono.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
+libc.workspace = true
 memchr.workspace = true
 quick-xml.workspace = true
 rc-native.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true

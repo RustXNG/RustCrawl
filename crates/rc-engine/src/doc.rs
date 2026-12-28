@@ -420,7 +420,21 @@ pub fn parse_html_document(url: &str, html: &str, opts: ParseOpts<'_>) -> Result
     let digest = sha256_hex(html.as_bytes());
 
     let (header_noindex, header_nofollow) = x_robots_tag.map(robots_directives).unwrap_or_default();
-    let parsed = if mode == ExtractMode::Text {
+    let parsed = if only_main {
+        rc_native::distill_html(
+            html,
+            &rc_native::DistillOpts {
+                // Keep relative links in `doc.content` unexpanded for SimHash parity with `parse_html_to_doc`.
+                url: String::new(),
+                plain_text: mode == ExtractMode::Text,
+                keep_title: true,
+                keep_all: false,
+                skip_links: false,
+                max_bytes: cap,
+            },
+        )
+        .map(|d| d.parsed)
+    } else if mode == ExtractMode::Text {
         rc_native::parse_html_to_text(html, only_main, cap)
     } else {
         rc_native::parse_html_to_doc(html, only_main, cap)

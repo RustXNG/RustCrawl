@@ -252,6 +252,11 @@ fn is_global_v6(v6: Ipv6Addr) -> bool {
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0))
 }
 
+/// Returns true for a globally routable unicast address.
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    is_global(ip)
+}
+
 pub(crate) fn is_allowed_ip(ip: IpAddr, allowed_cidrs: &[IpNet]) -> bool {
     is_global(ip) || allowed_cidrs.iter().any(|c| c.contains(ip))
 }
@@ -317,7 +322,14 @@ impl DnsCache {
     }
 }
 
-struct PolicyResolver {
+pub(crate) fn public_dns_resolver() -> Arc<PolicyResolver> {
+    Arc::new(PolicyResolver {
+        allowed_cidrs: Arc::from([]),
+        cache: Arc::default(),
+    })
+}
+
+pub(crate) struct PolicyResolver {
     allowed_cidrs: Arc<[IpNet]>,
     cache: Arc<DnsCache>,
 }
@@ -746,7 +758,10 @@ impl FetchClient {
             .get_or_init(|| async {
                 let robots_url = format!("{origin}/robots.txt");
                 let (parsed, ttl) = match self.fetch_robots(&robots_url).await {
-                    Ok(Some(text)) => (Arc::new(Robots::parse(&text, "rustcrawl")), ROBOTS_TTL),
+                    Ok(Some(text)) => (
+                        Arc::new(Robots::parse(&text, product_token(&self.cfg.user_agent))),
+                        ROBOTS_TTL,
+                    ),
                     Ok(None) => (Arc::new(Robots::default()), ROBOTS_TTL),
                     // RFC 9309: fail closed on 5xx/unreachable with a shorter TTL.
                     Err(_) => (Arc::new(Robots::deny_all()), ROBOTS_DENY_TTL),
@@ -840,6 +855,14 @@ fn error_chain_is_blocked(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Returns the product token of `user_agent`, as RFC 9309 user-agent groups match on it.
+fn product_token(user_agent: &str) -> &str {
+    user_agent
+        .split(['/', ' '])
+        .find(|token| !token.is_empty())
+        .unwrap_or("rustcrawl")
+}
+
 fn hdr_val(hdrs: &HeaderMap, name: header::HeaderName) -> Option<String> {
     hdrs.get(name)
         .and_then(|v| v.to_str().ok())
@@ -927,12 +950,12 @@ pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
 }
 
 // Moves valid UTF-8 without copying; BOMs and other charsets take the decoder.
-fn decode_body_owned(bytes: Vec<u8>, content_type: &str) -> String {
+pub(crate) fn decode_body_owned(bytes: Vec<u8>, content_type: &str) -> String {
     let enc = body_encoding(&bytes, content_type);
     if enc != encoding_rs::UTF_8 || bytes.starts_with(b"\xef\xbb\xbf") {
         return enc.decode(&bytes).0.into_owned();
     }
-    String::from_utf8(bytes).unwrap_or_else(|e| enc.decode(e.as_bytes()).0.into_owned())
+    rc_native::vec_into_utf8(bytes).unwrap_or_else(|b| enc.decode(&b).0.into_owned())
 }
 
 fn body_encoding(bytes: &[u8], content_type: &str) -> &'static encoding_rs::Encoding {
@@ -1087,6 +1110,18 @@ fn sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn robots_product_token_comes_from_the_configured_agent() {
+        assert_eq!(product_token("rustcrawl/2026.12.28"), "rustcrawl");
+        assert_eq!(product_token("MyBot"), "MyBot");
+        assert_eq!(product_token("/1.0"), "1.0");
+        assert_eq!(product_token(""), "rustcrawl");
+        // A group scoped to the configured token must win over the wildcard group.
+        let rules = "User-agent: *\nDisallow: /\nUser-agent: mybot\nDisallow:";
+        assert!(Robots::parse(rules, product_token("MyBot/2")).is_allowed("/page"));
+        assert!(!Robots::parse(rules, product_token("rustcrawl/1")).is_allowed("/page"));
+    }
 
     #[test]
     fn charset_examples_do_not_recode_content() {

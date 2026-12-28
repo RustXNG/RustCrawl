@@ -14,6 +14,7 @@ use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl};
 use rc_engine::doc::{
     ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
 };
+use rc_engine::pipeline::{AutoContext, run_auto_one};
 use rc_engine::search::{SearchClient, SearchQuery, query_rustxng_rich, rustxng_client};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
 use rc_engine::{FetchClient, FetchHeaders, Payload, WatchStore};
@@ -21,8 +22,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::api::{auth_guard, record_watch};
-use crate::state::{AppState, GLOBAL_FETCH_LIMIT};
+use crate::api::{
+    FetchReq, auth_guard, auto_opts_from_req, record_watch_scoped, report_to_doc,
+    validate_remote_url,
+};
+use crate::state::{AppState, GLOBAL_FETCH_LIMIT, server_auto_opts};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -303,7 +307,19 @@ fn tool_list(has_search: bool) -> Value {
                     "mode": { "type": "string", "enum": ["markdown", "text", "full"], "default": "markdown" },
                     "only_main": { "type": "boolean", "default": true },
                     "chunks": { "type": "boolean", "default": false },
-                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 4194304 }
+                    "max_bytes": { "type": "integer", "minimum": 256, "maximum": 4194304 },
+                    "tier": { "type": "string", "enum": ["auto", "http", "browser", "headed"], "default": "auto" },
+                    "outline": { "type": "boolean", "default": false, "description": "Return the heading outline" },
+                    "section": { "type": "string", "description": "Extract one section by heading spec" },
+                    "query": { "type": "string", "description": "Relevance-ranked passages around the query" },
+                    "tables": { "type": "boolean", "default": false, "description": "Extract GFM tables" },
+                    "select": { "type": "string", "description": "CSS-select a fragment" },
+                    "max_chars": { "type": "integer", "minimum": 1, "description": "Truncate output to N characters" },
+                    "token_budget": { "type": "integer", "minimum": 1, "description": "Truncate output to ~N tokens" },
+                    "wrap_untrusted": { "type": "boolean", "default": false, "description": "Wrap output in untrusted-content markers" },
+                    "archive_fallback": { "type": "boolean", "default": false, "description": "Retry via archive.org on failure" },
+                    "keep_title": { "type": "boolean", "default": false, "description": "Keep the page <title> in output" },
+                    "no_js": { "type": "boolean", "default": false, "description": "Disable the JS sandbox tier" }
                 }
             }
         }),
@@ -427,7 +443,85 @@ async fn call_tool(
                 .map(|n| n as usize)
                 .unwrap_or(512 * 1024)
                 .clamp(256, 4 * 1024 * 1024);
-
+            let req = FetchReq {
+                url: url.to_string(),
+                mode,
+                only_main,
+                chunks,
+                max_bytes: Some(max_bytes),
+                tier: args.get("tier").and_then(Value::as_str).map(str::to_string),
+                outline: args
+                    .get("outline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                section: args
+                    .get("section")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                query: args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                tables: args.get("tables").and_then(Value::as_bool).unwrap_or(false),
+                select: args
+                    .get("select")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                max_chars: args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                token_budget: args
+                    .get("token_budget")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                wrap_untrusted: args
+                    .get("wrap_untrusted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                archive_fallback: args
+                    .get("archive_fallback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                keep_title: args.get("keep_title").and_then(Value::as_bool),
+                no_js: args.get("no_js").and_then(Value::as_bool).unwrap_or(false),
+                ..Default::default()
+            };
+            if req.wants_auto() {
+                let _permit = match fetch_sem.acquire().await {
+                    Ok(p) => p,
+                    Err(_) => return text_result(json!({ "error": "server shutting down" }), true),
+                };
+                if let Err(e) = validate_remote_url(client, url) {
+                    return text_result(
+                        json!({ "error": e.to_string(), "code": e.code().as_str() }),
+                        true,
+                    );
+                }
+                let opts = match auto_opts_from_req(client.config(), &req) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return text_result(json!({ "error": e, "code": "invalid_input" }), true);
+                    }
+                };
+                let ctx = match AutoContext::new(&server_auto_opts(client.config())) {
+                    Ok(c) => c,
+                    Err(e) => return text_result(json!({ "error": e }), true),
+                };
+                let report = run_auto_one(&ctx, url, None, &opts).await;
+                ctx.shutdown().await;
+                return if report.ok {
+                    text_result(json!(report_to_doc(report, req.mode, req.chunks)), false)
+                } else {
+                    let message = report
+                        .error_message
+                        .unwrap_or_else(|| "extraction failed".into());
+                    text_result(
+                        json!({ "error": message, "error_kind": format!("{:?}", report.error_kind) }),
+                        true,
+                    )
+                };
+            }
             match fetch_one_doc(client, fetch_sem, url, mode, only_main, chunks, max_bytes).await {
                 Ok(doc) => text_result(json!(doc), false),
                 Err(e) => text_result(json!({ "error": e }), true),
@@ -538,7 +632,11 @@ async fn call_tool(
                 .get("only_main")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            match fetch_one_doc(
+            let scope =
+                rc_engine::watch_scope(ExtractMode::Markdown, &HashMap::new(), &[], &[], None);
+            let (if_none_match, if_modified_since) =
+                watches.validators_scoped(url, only_main, &scope);
+            match fetch_one_doc_conditional(
                 client,
                 fetch_sem,
                 url,
@@ -546,11 +644,26 @@ async fn call_tool(
                 only_main,
                 false,
                 512 * 1024,
+                if_none_match,
+                if_modified_since,
             )
             .await
             {
-                Ok(doc) => {
-                    let (doc, diff) = record_watch(watches, doc, only_main).await;
+                Ok((doc, true)) => text_result(
+                    json!({
+                        "not_modified": true,
+                        "diff": {
+                            "url": doc.url,
+                            "status": "unchanged",
+                            "recorded_at": chrono::Utc::now().to_rfc3339(),
+                            "hamming_distance": 0,
+                        },
+                        "title": doc.meta.title,
+                    }),
+                    false,
+                ),
+                Ok((doc, false)) => {
+                    let (doc, diff) = record_watch_scoped(watches, doc, only_main, scope).await;
                     text_result(json!({ "diff": diff, "title": doc.meta.title }), false)
                 }
                 Err(e) => text_result(json!({ "error": e }), true),
@@ -645,25 +758,58 @@ async fn fetch_one_doc(
     chunks: bool,
     max_bytes: usize,
 ) -> Result<rc_engine::Document, String> {
+    fetch_one_doc_conditional(
+        client, fetch_sem, url, mode, only_main, chunks, max_bytes, None, None,
+    )
+    .await
+    .map(|(doc, _)| doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_one_doc_conditional(
+    client: &FetchClient,
+    fetch_sem: &Semaphore,
+    url: &str,
+    mode: ExtractMode,
+    only_main: bool,
+    chunks: bool,
+    max_bytes: usize,
+    if_none_match: Option<String>,
+    if_modified_since: Option<String>,
+) -> Result<(rc_engine::Document, bool), String> {
     let _permit = fetch_sem
         .acquire()
         .await
         .map_err(|_| "server shutting down".to_string())?;
     let hdrs = FetchHeaders {
         custom: HashMap::new(),
-        if_none_match: None,
-        if_modified_since: None,
+        if_none_match,
+        if_modified_since,
     };
     let resp = client
         .get(url, &hdrs, None, None)
         .await
         .map_err(|e| e.to_string())?;
+    let mut not_modified = false;
     let mut doc = match resp.payload {
+        Payload::NotModified => {
+            not_modified = true;
+            Ok(rc_engine::Document {
+                url: resp.url,
+                meta: rc_engine::Meta {
+                    status: Some(304),
+                    etag: resp.etag.clone(),
+                    last_modified: resp.last_modified.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
         Payload::Html {
             body,
+            content_type,
             x_robots,
             link,
-            ..
         } => {
             let final_url = resp.url;
             tokio::task::spawn_blocking(move || {
@@ -679,6 +825,10 @@ async fn fetch_one_doc(
                         link_header: link.as_deref(),
                     },
                 )
+                .map(|mut d| {
+                    d.meta.content_type = Some(content_type);
+                    d
+                })
                 .map_err(|e| e.to_string())
             })
             .await
@@ -699,9 +849,12 @@ async fn fetch_one_doc(
         }
         _ => Err("unsupported binary content type".into()),
     }?;
+    if !not_modified {
+        doc.meta.status = Some(resp.status);
+    }
     doc.meta.etag = resp.etag;
     doc.meta.last_modified = resp.last_modified;
-    Ok(doc)
+    Ok((doc, not_modified))
 }
 
 #[cfg(test)]
@@ -761,5 +914,112 @@ mod tests {
             let waited = tokio::time::timeout(std::time::Duration::from_millis(100), call).await;
             assert!(waited.is_err(), "{name} ignored the fetch limit");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_page_auto_rejects_local_file_paths() {
+        let client = FetchClient::new(rc_engine::FetchConfig::default()).unwrap();
+        let search = rustxng_client().unwrap();
+        let store = WatchStore::default();
+        let sem = Arc::new(Semaphore::new(1));
+        for url in ["/etc/passwd", "file:///etc/passwd", "ftp://example.com/"] {
+            let params = json!({
+                "name": "fetch_page",
+                "arguments": { "url": url, "outline": true }
+            });
+            let res = call_tool(&client, &search, &store, &sem, None, &params)
+                .await
+                .unwrap();
+            assert_eq!(res["isError"], true, "{url}: {res}");
+            let text = res["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed["code"], "invalid_input", "{url}: {parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_page_auto_invalid_tier_returns_tool_error() {
+        let client = FetchClient::new(rc_engine::FetchConfig::default()).unwrap();
+        let search = rustxng_client().unwrap();
+        let store = WatchStore::default();
+        let sem = Arc::new(Semaphore::new(1));
+        let params = json!({
+            "name": "fetch_page",
+            "arguments": { "url": "https://example.com/", "tier": "bogus" }
+        });
+        let res = call_tool(&client, &search, &store, &sem, None, &params)
+            .await
+            .unwrap();
+        assert_eq!(res["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn watch_page_sends_conditional_validators_and_handles_304() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: HeaderMap| async move {
+                let inm = headers.get("if-none-match").and_then(|v| v.to_str().ok());
+                let ims = headers
+                    .get("if-modified-since")
+                    .and_then(|v| v.to_str().ok());
+                if inm == Some("\"v2\"") && ims == Some("Thu, 01 Jan 1970 00:00:00 GMT") {
+                    StatusCode::NOT_MODIFIED.into_response()
+                } else {
+                    (
+                        [
+                            ("etag", "\"v2\""),
+                            ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                        ],
+                        axum::response::Html("<p>ok</p>"),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = FetchClient::new(rc_engine::FetchConfig {
+            allow_private_for_tests: true,
+            respect_robots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let store = WatchStore::default();
+        let sem = Arc::new(Semaphore::new(1));
+        let search = rustxng_client().unwrap();
+        let params = json!({ "name": "watch_page", "arguments": { "url": url } });
+
+        let first = call_tool(&client, &search, &store, &sem, None, &params)
+            .await
+            .unwrap();
+        assert_eq!(first["isError"], false);
+
+        let second = call_tool(&client, &search, &store, &sem, None, &params)
+            .await
+            .unwrap();
+        assert_eq!(second["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["not_modified"], true);
+        assert_eq!(parsed["diff"]["status"], "unchanged");
+    }
+
+    #[test]
+    fn tool_list_exposes_keep_title() {
+        let tools = tool_list(false);
+        let fetch = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "fetch_page")
+            .unwrap();
+        assert!(
+            fetch["inputSchema"]["properties"]
+                .get("keep_title")
+                .is_some()
+        );
     }
 }

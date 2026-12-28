@@ -92,7 +92,7 @@ rc_asm_find_byte:
 
     .p2align 5
 /* size_t rc_asm_find_html_delim(const uint8_t *buf, size_t len)
- * Finds first byte in {'<', '>', '&', '\0'}. */
+ * Finds first byte in {'<', '>', '&', '\0'} via 4x32B vpshufb nibble-LUT. */
     .globl rc_asm_find_html_delim
     .type rc_asm_find_html_delim, @function
 rc_asm_find_html_delim:
@@ -102,50 +102,54 @@ rc_asm_find_html_delim:
     cmpq    $32, %rsi
     jb      .Lhd_tail
 
-    movl    $0x3c, %eax
-    vmovd   %eax, %xmm0
-    vpbroadcastb %xmm0, %ymm0
-    movl    $0x3e, %eax
-    vmovd   %eax, %xmm1
-    vpbroadcastb %xmm1, %ymm1
-    movl    $0x26, %eax
-    vmovd   %eax, %xmm2
-    vpbroadcastb %xmm2, %ymm2
-    vpxor   %ymm3, %ymm3, %ymm3
+    vmovdqa .Lhtml_delim_lut(%rip), %ymm0
+    cmpq    $128, %rsi
+    jb      .Lhd_rem64
 
-    cmpq    $64, %rsi
-    jb      .Lhd_vec32
-
-.Lhd_loop64:
-    vmovdqu (%rdi, %r8), %ymm4
-    vpcmpeqb %ymm0, %ymm4, %ymm5
-    vpcmpeqb %ymm1, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm2, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm3, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpmovmskb %ymm5, %eax
+    .p2align 6
+.Lhd_loop128:
+    vmovdqu (%rdi, %r8), %ymm1
+    vmovdqu 32(%rdi, %r8), %ymm2
+    vmovdqu 64(%rdi, %r8), %ymm3
+    vmovdqu 96(%rdi, %r8), %ymm4
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpshufb %ymm2, %ymm0, %ymm6
+    vpshufb %ymm3, %ymm0, %ymm7
+    vpshufb %ymm4, %ymm0, %ymm8
+    vpcmpeqb %ymm1, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm6, %ymm6
+    vpcmpeqb %ymm3, %ymm7, %ymm7
+    vpcmpeqb %ymm4, %ymm8, %ymm8
+    vpor    %ymm6, %ymm5, %ymm9
+    vpor    %ymm8, %ymm7, %ymm10
+    vpor    %ymm10, %ymm9, %ymm9
+    vpmovmskb %ymm9, %eax
     testl   %eax, %eax
-    jnz     .Lhd_hit
+    jnz     .Lhd_hit128
 
-    vmovdqu 32(%rdi, %r8), %ymm4
-    vpcmpeqb %ymm0, %ymm4, %ymm5
-    vpcmpeqb %ymm1, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm2, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm3, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpmovmskb %ymm5, %eax
-    testl   %eax, %eax
-    jnz     .Lhd_hit32
+    addq    $128, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $128, %r9
+    jae     .Lhd_loop128
 
-    addq    $64, %r8
+.Lhd_rem64:
     movq    %rsi, %r9
     subq    %r8, %r9
     cmpq    $64, %r9
-    jae     .Lhd_loop64
+    jb      .Lhd_vec32
+
+    vmovdqu (%rdi, %r8), %ymm1
+    vmovdqu 32(%rdi, %r8), %ymm2
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpshufb %ymm2, %ymm0, %ymm6
+    vpcmpeqb %ymm1, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm6, %ymm6
+    vpor    %ymm6, %ymm5, %ymm9
+    vpmovmskb %ymm9, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit64
+    addq    $64, %r8
 
 .Lhd_vec32:
     movq    %rsi, %r9
@@ -153,14 +157,9 @@ rc_asm_find_html_delim:
     cmpq    $32, %r9
     jb      .Lhd_overlap32
 
-    vmovdqu (%rdi, %r8), %ymm4
-    vpcmpeqb %ymm0, %ymm4, %ymm5
-    vpcmpeqb %ymm1, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm2, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm3, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
+    vmovdqu (%rdi, %r8), %ymm1
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpcmpeqb %ymm1, %ymm5, %ymm5
     vpmovmskb %ymm5, %eax
     testl   %eax, %eax
     jnz     .Lhd_hit
@@ -170,14 +169,9 @@ rc_asm_find_html_delim:
     cmpq    %rsi, %r8
     jae     .Lhd_done_vzero
 
-    vmovdqu -32(%rdi, %rsi), %ymm4
-    vpcmpeqb %ymm0, %ymm4, %ymm5
-    vpcmpeqb %ymm1, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm2, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
-    vpcmpeqb %ymm3, %ymm4, %ymm6
-    vpor    %ymm6, %ymm5, %ymm5
+    vmovdqu -32(%rdi, %rsi), %ymm1
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpcmpeqb %ymm1, %ymm5, %ymm5
     vpmovmskb %ymm5, %eax
     testl   %eax, %eax
     jnz     .Lhd_hit_overlap
@@ -193,8 +187,32 @@ rc_asm_find_html_delim:
     vzeroupper
     ret
 
+.Lhd_hit128:
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit
+    vpmovmskb %ymm6, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit32
+    vpmovmskb %ymm7, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit64_lane
+    vpmovmskb %ymm8, %eax
+    tzcntl  %eax, %eax
+    leaq    96(%r8, %rax), %rax
+    vzeroupper
+    ret
+
+.Lhd_hit64:
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Lhd_hit
+    vpmovmskb %ymm6, %eax
 .Lhd_hit32:
     addq    $32, %r8
+    jmp     .Lhd_hit
+.Lhd_hit64_lane:
+    addq    $64, %r8
 .Lhd_hit:
     tzcntl  %eax, %eax
     addq    %r8, %rax
@@ -222,7 +240,7 @@ rc_asm_find_html_delim:
 
     .p2align 5
 /* size_t rc_asm_find_text_break(const uint8_t *buf, size_t len)
- * Finds first byte in {'<', '&', '\0'} for the zero-DOM HTML->Markdown text fast path. */
+ * Finds first byte in {'<', '&', '\0'} via 4x32B vpshufb nibble-LUT. */
     .globl rc_asm_find_text_break
     .type rc_asm_find_text_break, @function
 rc_asm_find_text_break:
@@ -232,42 +250,55 @@ rc_asm_find_text_break:
     cmpq    $32, %rsi
     jb      .Ltb_tail
 
-    movl    $0x3c, %eax
-    vmovd   %eax, %xmm0
-    vpbroadcastb %xmm0, %ymm0
-    movl    $0x26, %eax
-    vmovd   %eax, %xmm1
-    vpbroadcastb %xmm1, %ymm1
-    vpxor   %ymm2, %ymm2, %ymm2
-
-    cmpq    $64, %rsi
-    jb      .Ltb_vec32
+    vmovdqa .Ltext_break_lut(%rip), %ymm0
+    cmpq    $128, %rsi
+    jb      .Ltb_rem64
 
     # Aligned so its speed does not depend on where the linker places the function.
     .p2align 6
-.Ltb_loop64:
-    vmovdqu (%rdi, %r8), %ymm3
-    vmovdqu 32(%rdi, %r8), %ymm6
-    vpcmpeqb %ymm0, %ymm3, %ymm4
-    vpcmpeqb %ymm1, %ymm3, %ymm5
-    vpcmpeqb %ymm2, %ymm3, %ymm3
-    vpor    %ymm5, %ymm4, %ymm4
-    vpor    %ymm3, %ymm4, %ymm4
-    vpcmpeqb %ymm0, %ymm6, %ymm7
-    vpcmpeqb %ymm1, %ymm6, %ymm5
+.Ltb_loop128:
+    vmovdqu (%rdi, %r8), %ymm1
+    vmovdqu 32(%rdi, %r8), %ymm2
+    vmovdqu 64(%rdi, %r8), %ymm3
+    vmovdqu 96(%rdi, %r8), %ymm4
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpshufb %ymm2, %ymm0, %ymm6
+    vpshufb %ymm3, %ymm0, %ymm7
+    vpshufb %ymm4, %ymm0, %ymm8
+    vpcmpeqb %ymm1, %ymm5, %ymm5
     vpcmpeqb %ymm2, %ymm6, %ymm6
-    vpor    %ymm5, %ymm7, %ymm7
-    vpor    %ymm6, %ymm7, %ymm7
-    vpor    %ymm7, %ymm4, %ymm5
-    vpmovmskb %ymm5, %eax
+    vpcmpeqb %ymm3, %ymm7, %ymm7
+    vpcmpeqb %ymm4, %ymm8, %ymm8
+    vpor    %ymm6, %ymm5, %ymm9
+    vpor    %ymm8, %ymm7, %ymm10
+    vpor    %ymm10, %ymm9, %ymm9
+    vpmovmskb %ymm9, %eax
     testl   %eax, %eax
-    jnz     .Ltb_hit64
+    jnz     .Ltb_hit128
 
-    addq    $64, %r8
+    addq    $128, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $128, %r9
+    jae     .Ltb_loop128
+
+.Ltb_rem64:
     movq    %rsi, %r9
     subq    %r8, %r9
     cmpq    $64, %r9
-    jae     .Ltb_loop64
+    jb      .Ltb_vec32
+
+    vmovdqu (%rdi, %r8), %ymm1
+    vmovdqu 32(%rdi, %r8), %ymm2
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpshufb %ymm2, %ymm0, %ymm6
+    vpcmpeqb %ymm1, %ymm5, %ymm5
+    vpcmpeqb %ymm2, %ymm6, %ymm6
+    vpor    %ymm6, %ymm5, %ymm9
+    vpmovmskb %ymm9, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit64
+    addq    $64, %r8
 
 .Ltb_vec32:
     movq    %rsi, %r9
@@ -275,13 +306,10 @@ rc_asm_find_text_break:
     cmpq    $32, %r9
     jb      .Ltb_overlap32
 
-    vmovdqu (%rdi, %r8), %ymm3
-    vpcmpeqb %ymm0, %ymm3, %ymm4
-    vpcmpeqb %ymm1, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpcmpeqb %ymm2, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpmovmskb %ymm4, %eax
+    vmovdqu (%rdi, %r8), %ymm1
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpcmpeqb %ymm1, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
     testl   %eax, %eax
     jnz     .Ltb_hit
     addq    $32, %r8
@@ -290,13 +318,10 @@ rc_asm_find_text_break:
     cmpq    %rsi, %r8
     jae     .Ltb_done_vzero
 
-    vmovdqu -32(%rdi, %rsi), %ymm3
-    vpcmpeqb %ymm0, %ymm3, %ymm4
-    vpcmpeqb %ymm1, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpcmpeqb %ymm2, %ymm3, %ymm5
-    vpor    %ymm5, %ymm4, %ymm4
-    vpmovmskb %ymm4, %eax
+    vmovdqu -32(%rdi, %rsi), %ymm1
+    vpshufb %ymm1, %ymm0, %ymm5
+    vpcmpeqb %ymm1, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
     testl   %eax, %eax
     jnz     .Ltb_hit_overlap
 
@@ -311,13 +336,32 @@ rc_asm_find_text_break:
     vzeroupper
     ret
 
-.Ltb_hit64:
-    vpmovmskb %ymm4, %eax
+.Ltb_hit128:
+    vpmovmskb %ymm5, %eax
     testl   %eax, %eax
     jnz     .Ltb_hit
+    vpmovmskb %ymm6, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit32
     vpmovmskb %ymm7, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit64_lane
+    vpmovmskb %ymm8, %eax
+    tzcntl  %eax, %eax
+    leaq    96(%r8, %rax), %rax
+    vzeroupper
+    ret
+
+.Ltb_hit64:
+    vpmovmskb %ymm5, %eax
+    testl   %eax, %eax
+    jnz     .Ltb_hit
+    vpmovmskb %ymm6, %eax
 .Ltb_hit32:
     addq    $32, %r8
+    jmp     .Ltb_hit
+.Ltb_hit64_lane:
+    addq    $64, %r8
 .Ltb_hit:
     tzcntl  %eax, %eax
     addq    %r8, %rax
@@ -340,6 +384,197 @@ rc_asm_find_text_break:
     movq    %r8, %rax
     ret
     .size rc_asm_find_text_break, .-rc_asm_find_text_break
+
+    .p2align 5
+/* size_t rc_asm_find_json_escape(const uint8_t *buf, size_t len)
+ * Finds first byte requiring JSON escaping: b < 0x20 || b == '"' || b == '\\'. */
+    .globl rc_asm_find_json_escape
+    .type rc_asm_find_json_escape, @function
+rc_asm_find_json_escape:
+    xorq    %r8, %r8
+    testq   %rsi, %rsi
+    jz      .Lje_done
+    cmpq    $32, %rsi
+    jb      .Lje_tail
+
+    movl    $0x1f, %eax
+    vmovd   %eax, %xmm0
+    vpbroadcastb %xmm0, %ymm0
+    movl    $0x22, %eax
+    vmovd   %eax, %xmm1
+    vpbroadcastb %xmm1, %ymm1
+    movl    $0x5c, %eax
+    vmovd   %eax, %xmm2
+    vpbroadcastb %xmm2, %ymm2
+
+    cmpq    $128, %rsi
+    jb      .Lje_rem64
+
+    .p2align 6
+.Lje_loop128:
+    vmovdqu (%rdi, %r8), %ymm3
+    vmovdqu 32(%rdi, %r8), %ymm4
+    vmovdqu 64(%rdi, %r8), %ymm5
+    vmovdqu 96(%rdi, %r8), %ymm6
+
+    vpmaxub  %ymm0, %ymm3, %ymm7
+    vpmaxub  %ymm0, %ymm4, %ymm8
+    vpmaxub  %ymm0, %ymm5, %ymm9
+    vpmaxub  %ymm0, %ymm6, %ymm10
+    vpcmpeqb %ymm0, %ymm7, %ymm7
+    vpcmpeqb %ymm0, %ymm8, %ymm8
+    vpcmpeqb %ymm0, %ymm9, %ymm9
+    vpcmpeqb %ymm0, %ymm10, %ymm10
+
+    vpcmpeqb %ymm1, %ymm3, %ymm11
+    vpcmpeqb %ymm1, %ymm4, %ymm12
+    vpcmpeqb %ymm1, %ymm5, %ymm13
+    vpcmpeqb %ymm1, %ymm6, %ymm14
+    vpor     %ymm11, %ymm7, %ymm7
+    vpor     %ymm12, %ymm8, %ymm8
+    vpor     %ymm13, %ymm9, %ymm9
+    vpor     %ymm14, %ymm10, %ymm10
+
+    vpcmpeqb %ymm2, %ymm3, %ymm11
+    vpcmpeqb %ymm2, %ymm4, %ymm12
+    vpcmpeqb %ymm2, %ymm5, %ymm13
+    vpcmpeqb %ymm2, %ymm6, %ymm14
+    vpor     %ymm11, %ymm7, %ymm7
+    vpor     %ymm12, %ymm8, %ymm8
+    vpor     %ymm13, %ymm9, %ymm9
+    vpor     %ymm14, %ymm10, %ymm10
+
+    vpor     %ymm8, %ymm7, %ymm11
+    vpor     %ymm10, %ymm9, %ymm12
+    vpor     %ymm12, %ymm11, %ymm11
+    vpmovmskb %ymm11, %eax
+    testl    %eax, %eax
+    jnz      .Lje_hit128
+
+    addq    $128, %r8
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $128, %r9
+    jae     .Lje_loop128
+
+.Lje_rem64:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $64, %r9
+    jb      .Lje_vec32
+
+    vmovdqu (%rdi, %r8), %ymm3
+    vmovdqu 32(%rdi, %r8), %ymm4
+    vpmaxub  %ymm0, %ymm3, %ymm7
+    vpmaxub  %ymm0, %ymm4, %ymm8
+    vpcmpeqb %ymm0, %ymm7, %ymm7
+    vpcmpeqb %ymm0, %ymm8, %ymm8
+    vpcmpeqb %ymm1, %ymm3, %ymm11
+    vpcmpeqb %ymm1, %ymm4, %ymm12
+    vpor     %ymm11, %ymm7, %ymm7
+    vpor     %ymm12, %ymm8, %ymm8
+    vpcmpeqb %ymm2, %ymm3, %ymm11
+    vpcmpeqb %ymm2, %ymm4, %ymm12
+    vpor     %ymm11, %ymm7, %ymm7
+    vpor     %ymm12, %ymm8, %ymm8
+    vpor     %ymm8, %ymm7, %ymm11
+    vpmovmskb %ymm11, %eax
+    testl    %eax, %eax
+    jnz      .Lje_hit64
+    addq    $64, %r8
+
+.Lje_vec32:
+    movq    %rsi, %r9
+    subq    %r8, %r9
+    cmpq    $32, %r9
+    jb      .Lje_overlap32
+
+    vmovdqu (%rdi, %r8), %ymm3
+    vpmaxub  %ymm0, %ymm3, %ymm7
+    vpcmpeqb %ymm0, %ymm7, %ymm7
+    vpcmpeqb %ymm1, %ymm3, %ymm11
+    vpor     %ymm11, %ymm7, %ymm7
+    vpcmpeqb %ymm2, %ymm3, %ymm11
+    vpor     %ymm11, %ymm7, %ymm7
+    vpmovmskb %ymm7, %eax
+    testl    %eax, %eax
+    jnz      .Lje_hit
+    addq    $32, %r8
+
+.Lje_overlap32:
+    cmpq    %rsi, %r8
+    jae     .Lje_done_vzero
+
+    vmovdqu -32(%rdi, %rsi), %ymm3
+    vpmaxub  %ymm0, %ymm3, %ymm7
+    vpcmpeqb %ymm0, %ymm7, %ymm7
+    vpcmpeqb %ymm1, %ymm3, %ymm11
+    vpor     %ymm11, %ymm7, %ymm7
+    vpcmpeqb %ymm2, %ymm3, %ymm11
+    vpor     %ymm11, %ymm7, %ymm7
+    vpmovmskb %ymm7, %eax
+    testl    %eax, %eax
+    jnz      .Lje_hit_overlap
+
+.Lje_done_vzero:
+    movq    %rsi, %rax
+    vzeroupper
+    ret
+
+.Lje_hit_overlap:
+    tzcntl  %eax, %eax
+    leaq    -32(%rsi, %rax), %rax
+    vzeroupper
+    ret
+
+.Lje_hit128:
+    vpmovmskb %ymm7, %eax
+    testl   %eax, %eax
+    jnz     .Lje_hit
+    vpmovmskb %ymm8, %eax
+    testl   %eax, %eax
+    jnz     .Lje_hit32
+    vpmovmskb %ymm9, %eax
+    testl   %eax, %eax
+    jnz     .Lje_hit64_lane
+    vpmovmskb %ymm10, %eax
+    tzcntl  %eax, %eax
+    leaq    96(%r8, %rax), %rax
+    vzeroupper
+    ret
+
+.Lje_hit64:
+    vpmovmskb %ymm7, %eax
+    testl   %eax, %eax
+    jnz     .Lje_hit
+    vpmovmskb %ymm8, %eax
+.Lje_hit32:
+    addq    $32, %r8
+    jmp     .Lje_hit
+.Lje_hit64_lane:
+    addq    $64, %r8
+.Lje_hit:
+    tzcntl  %eax, %eax
+    addq    %r8, %rax
+    vzeroupper
+    ret
+
+.Lje_tail:
+    movzbl  (%rdi, %r8), %eax
+    cmpl    $0x20, %eax
+    jb      .Lje_done
+    cmpl    $0x22, %eax
+    je      .Lje_done
+    cmpl    $0x5c, %eax
+    je      .Lje_done
+    incq    %r8
+    cmpq    %rsi, %r8
+    jb      .Lje_tail
+
+.Lje_done:
+    movq    %r8, %rax
+    ret
+    .size rc_asm_find_json_escape, .-rc_asm_find_json_escape
 
     .p2align 5
 /* size_t rc_asm_find_prose_special(const uint8_t *buf, size_t len)
@@ -1056,5 +1291,252 @@ rc_asm_simhash_acc64:
     .p2align 5
 .Lsimhash_masks:
     .long 1, 2, 4, 8, 16, 32, 64, 128
+.Lhtml_delim_lut:
+    .byte 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x26, 0x80
+    .byte 0x80, 0x80, 0x80, 0x80, 0x3c, 0x80, 0x3e, 0x80
+    .byte 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x26, 0x80
+    .byte 0x80, 0x80, 0x80, 0x80, 0x3c, 0x80, 0x3e, 0x80
+.Ltext_break_lut:
+    .byte 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x26, 0x80
+    .byte 0x80, 0x80, 0x80, 0x80, 0x3c, 0x80, 0x80, 0x80
+    .byte 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x26, 0x80
+    .byte 0x80, 0x80, 0x80, 0x80, 0x3c, 0x80, 0x80, 0x80
 
     .section .note.GNU-stack,"",@progbits
+
+    .text
+    .macro rc_splat value, reg
+    movl $\value, %eax
+    vmovd %eax, %xmm\reg
+    vpbroadcastb %xmm\reg, %ymm\reg
+    .endm
+
+    .p2align 6
+    .globl rc_asm_scan_marks
+    .type rc_asm_scan_marks, @function
+rc_asm_scan_marks:
+    xorl %r8d, %r8d
+    cmpq $33, %rsi
+    jb .Lmarks_tail
+    vpxor %ymm0, %ymm0, %ymm0
+    rc_splat 13, 1
+    rc_splat 27, 2
+    rc_splat 36, 3
+    rc_splat 82, 4
+    vpxor %ymm8, %ymm8, %ymm8
+    vpxor %ymm9, %ymm9, %ymm9
+    vpxor %ymm10, %ymm10, %ymm10
+    vpxor %ymm11, %ymm11, %ymm11
+    vpxor %ymm12, %ymm12, %ymm12
+.Lmarks_loop:
+    vmovdqu (%rdi), %ymm5
+    vpor %ymm5, %ymm8, %ymm8
+    vpcmpeqb %ymm0, %ymm5, %ymm6
+    vpor %ymm6, %ymm9, %ymm9
+    vpcmpeqb %ymm1, %ymm5, %ymm6
+    vpor %ymm6, %ymm10, %ymm10
+    vpcmpeqb %ymm2, %ymm5, %ymm6
+    vpor %ymm6, %ymm12, %ymm12
+    vpcmpeqb %ymm3, %ymm5, %ymm6
+    vpcmpeqb 1(%rdi), %ymm4, %ymm7
+    vpand %ymm7, %ymm6, %ymm6
+    vpor %ymm6, %ymm11, %ymm11
+    addq $32, %rdi
+    subq $32, %rsi
+    cmpq $33, %rsi
+    jae .Lmarks_loop
+    .irp reg,12,11,10,9,8
+    vpmovmskb %ymm\reg, %eax
+    negl %eax
+    adcl %r8d, %r8d
+    .endr
+.Lmarks_tail:
+    testq %rsi, %rsi
+    jz .Lmarks_done
+.Lmarks_byte:
+    movzbl (%rdi), %eax
+    testb %al, %al
+    jns 1f
+    orl $1, %r8d
+1:  testb %al, %al
+    jnz 2f
+    orl $2, %r8d
+2:  cmpb $13, %al
+    jne 3f
+    orl $4, %r8d
+3:  cmpb $27, %al
+    jne 4f
+    orl $16, %r8d
+4:  cmpb $36, %al
+    jne 5f
+    cmpq $2, %rsi
+    jb 5f
+    cmpb $82, 1(%rdi)
+    jne 5f
+    orl $8, %r8d
+5:  incq %rdi
+    decq %rsi
+    jnz .Lmarks_byte
+.Lmarks_done:
+    movl %r8d, %eax
+    vzeroupper
+    ret
+    .size rc_asm_scan_marks, .-rc_asm_scan_marks
+
+    .p2align 6
+    .globl rc_asm_weigh_utf8
+    .type rc_asm_weigh_utf8, @function
+rc_asm_weigh_utf8:
+    xorq %r8, %r8
+    xorq %r9, %r9
+    cmpq $34, %rsi
+    jb .Lweigh_tail
+    rc_splat 32, 1
+    rc_splat 192, 2
+    rc_splat 227, 3
+    rc_splat 128, 4
+.Lweigh_loop:
+    vmovdqu (%rdi), %ymm0
+    vpcmpgtb %ymm1, %ymm0, %ymm5
+    vpmovmskb %ymm5, %eax
+    popcntl %eax, %eax
+    addq %rax, %r8
+    addq %rax, %r9
+    vpmovmskb %ymm0, %ecx
+    testl %ecx, %ecx
+    jz .Lweigh_next
+    popcntl %ecx, %ecx
+    addq %rcx, %r8
+    vpminub %ymm2, %ymm0, %ymm5
+    vpcmpeqb %ymm2, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    popcntl %eax, %eax
+    addq %rax, %r8
+    addq %rax, %r9
+    vpminub %ymm3, %ymm0, %ymm5
+    vpcmpeqb %ymm3, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    popcntl %eax, %eax
+    addq %rax, %r8
+    vpcmpeqb %ymm3, %ymm0, %ymm5
+    vpcmpeqb 1(%rdi), %ymm4, %ymm6
+    vpcmpeqb 2(%rdi), %ymm4, %ymm7
+    vpand %ymm6, %ymm5, %ymm5
+    vpand %ymm7, %ymm5, %ymm5
+    vpmovmskb %ymm5, %eax
+    popcntl %eax, %eax
+    addl %eax, %eax
+    subq %rax, %r8
+.Lweigh_next:
+    addq $32, %rdi
+    subq $32, %rsi
+    cmpq $34, %rsi
+    jae .Lweigh_loop
+.Lweigh_tail:
+    testq %rsi, %rsi
+    jz .Lweigh_done
+.Lweigh_byte:
+    movzbl (%rdi), %eax
+    cmpl $32, %eax
+    jbe 2f
+    incq %r8
+    cmpl $128, %eax
+    jb 1f
+    cmpl $192, %eax
+    jb 2f
+    incq %r8
+    cmpl $227, %eax
+    jb 1f
+    leaq 1(%r8), %r8
+    jne 1f
+    cmpq $3, %rsi
+    jb 1f
+    cmpw $0x8080, 1(%rdi)
+    jne 1f
+    subq $2, %r8
+1:  incq %r9
+2:  incq %rdi
+    decq %rsi
+    jnz .Lweigh_byte
+.Lweigh_done:
+    movq %r9, (%rdx)
+    movq %r8, %rax
+    vzeroupper
+    ret
+    .size rc_asm_weigh_utf8, .-rc_asm_weigh_utf8
+
+    .p2align 6
+    .globl rc_asm_word_count
+    .type rc_asm_word_count, @function
+rc_asm_word_count:
+    xorq %r8, %r8
+    xorq %r9, %r9
+    xorl %edx, %edx
+    cmpq $32, %rsi
+    jb .Lwords_tail
+    rc_splat 32, 1
+    rc_splat 97, 2
+    rc_splat 25, 3
+    rc_splat 48, 4
+    rc_splat 9, 5
+    rc_splat 227, 6
+.Lwords_loop:
+    vmovdqu (%rdi), %ymm0
+    vpor %ymm1, %ymm0, %ymm7
+    vpsubb %ymm2, %ymm7, %ymm7
+    vpmaxub %ymm3, %ymm7, %ymm7
+    vpcmpeqb %ymm3, %ymm7, %ymm7
+    vpsubb %ymm4, %ymm0, %ymm8
+    vpmaxub %ymm5, %ymm8, %ymm8
+    vpcmpeqb %ymm5, %ymm8, %ymm8
+    vpor %ymm7, %ymm8, %ymm7
+    vpor %ymm0, %ymm7, %ymm7
+    vpmovmskb %ymm7, %eax
+    vpminub %ymm6, %ymm0, %ymm8
+    vpcmpeqb %ymm6, %ymm8, %ymm8
+    vpmovmskb %ymm8, %ecx
+    popcntl %ecx, %r10d
+    addq %r10, %r9
+    leal (%rdx,%rax,2), %edx
+    orl %ecx, %edx
+    andnl %eax, %edx, %ecx
+    popcntl %ecx, %ecx
+    addq %rcx, %r8
+    movl $31, %ecx
+    shrxl %ecx, %eax, %edx
+    addq $32, %rdi
+    subq $32, %rsi
+    cmpq $32, %rsi
+    jae .Lwords_loop
+.Lwords_tail:
+    testq %rsi, %rsi
+    jz .Lwords_done
+.Lwords_byte:
+    movzbl (%rdi), %eax
+    cmpl $227, %eax
+    jb 1f
+    incq %r9
+    jmp 3f
+1:  cmpl $128, %eax
+    jae 2f
+    leal -48(%rax), %ecx
+    cmpl $9, %ecx
+    jbe 2f
+    orl $32, %eax
+    subl $97, %eax
+    cmpl $25, %eax
+    jbe 2f
+    xorl %edx, %edx
+    jmp 4f
+2:  xorl $1, %edx
+    addq %rdx, %r8
+3:  movl $1, %edx
+4:  incq %rdi
+    decq %rsi
+    jnz .Lwords_byte
+.Lwords_done:
+    shrq $1, %r9
+    leaq (%r8,%r9), %rax
+    vzeroupper
+    ret
+    .size rc_asm_word_count, .-rc_asm_word_count

@@ -323,7 +323,15 @@ pub async fn run_crawl(
             truncated = true;
             break;
         };
-        let page = result.map_err(|e| Error::Network(format!("crawl task failed: {e}")))?;
+        // A panicked or cancelled task costs one page, never the whole crawl.
+        let page = match result {
+            Ok(page) => page,
+            Err(err) => {
+                errors += 1;
+                tracing::warn!("crawl task failed: {err}");
+                continue;
+            }
+        };
         match page {
             PageResult::Ok {
                 depth,

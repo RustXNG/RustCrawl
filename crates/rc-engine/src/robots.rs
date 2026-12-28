@@ -135,7 +135,7 @@ impl Robots {
         let mut best_allow = true;
         for r in &self.rules {
             if wildcard_match(&r.pattern, &norm, !r.allow) {
-                let len = r.pattern.len();
+                let len = pattern_weight(&r.pattern);
                 if len > best_len || (len == best_len && r.allow) {
                     best_len = len;
                     best_allow = r.allow;
@@ -182,6 +182,14 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Returns the specificity of `pattern`; RFC 9309 weights literal bytes only.
+fn pattern_weight(pattern: &str) -> usize {
+    pattern
+        .bytes()
+        .filter(|byte| *byte != b'*' && *byte != b'$')
+        .count()
 }
 
 fn wildcard_match(pattern: &str, text: &str, on_exhaustion: bool) -> bool {
@@ -269,6 +277,17 @@ mod tests {
 
         let versioned = "User-agent: RustCrawl/1.0\nDisallow: /private";
         assert!(!Robots::parse(versioned, "rustcrawl").is_allowed("/private"));
+    }
+
+    #[test]
+    fn wildcards_and_anchors_do_not_add_specificity() {
+        // Equal literal length: the allow rule must win, so the page is reachable.
+        let rules = "User-agent: *\nDisallow: /*.pdf$\nAllow: /docs/*.pdf$";
+        assert!(Robots::parse(rules, "rustcrawl").is_allowed("/docs/a.pdf"));
+        assert!(!Robots::parse(rules, "rustcrawl").is_allowed("/other/a.pdf"));
+        assert_eq!(pattern_weight("/*.pdf$"), 5);
+        assert_eq!(pattern_weight("/docs/*.pdf$"), 10);
+        assert_eq!(pattern_weight("$"), 0);
     }
 
     #[test]

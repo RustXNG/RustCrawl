@@ -18,94 +18,6 @@
 #define RC_MAX_PRE_BYTES (256 * 1024)
 #define RC_MAX_INLINE_BYTES (16 * 1024)
 
-#ifdef __AVX2__
-static inline __attribute__((always_inline)) size_t inline_find_byte(const uint8_t *buf, size_t len,
-                                                                     uint8_t needle) {
-    size_t i = 0;
-    if (len >= 32) {
-        const __m256i v_needle = _mm256_set1_epi8((char)needle);
-        for (; i + 64 <= len; i += 64) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
-            uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_needle));
-            if (m0) return i + (size_t)__builtin_ctz(m0);
-            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32));
-            uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_needle));
-            if (m1) return i + 32 + (size_t)__builtin_ctz(m1);
-        }
-        if (i + 32 <= len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
-            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_needle));
-            if (m) return i + (size_t)__builtin_ctz(m);
-            i += 32;
-        }
-        if (i < len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(buf + len - 32));
-            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_needle));
-            if (m) return (len - 32) + (size_t)__builtin_ctz(m);
-            return len;
-        }
-        return len;
-    }
-    if (len >= 16) {
-        const __m128i v_needle = _mm_set1_epi8((char)needle);
-        __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)buf);
-        uint32_t m0 = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v0, v_needle));
-        if (m0) return (size_t)__builtin_ctz(m0);
-        if (len > 16) {
-            __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(buf + len - 16));
-            uint32_t m1 = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v1, v_needle));
-            if (m1) return (len - 16) + (size_t)__builtin_ctz(m1);
-        }
-        return len;
-    }
-    for (; i < len; ++i) {
-        if (buf[i] == needle) return i;
-    }
-    return len;
-}
-
-/* '<', '&' and NUL each sit alone at their low nibble, so one shuffle finds all three. */
-#define TEXT_BREAK_ROW 0, -128, -128, -128, -128, -128, '&', -128, -128, -128, -128, -128, '<', -128, \
-                       -128, -128
-
-static inline __attribute__((always_inline)) uint32_t text_break_mask(const uint8_t *p) {
-    const __m256i tbl = _mm256_setr_epi8(TEXT_BREAK_ROW, TEXT_BREAK_ROW);
-    __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
-    return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_shuffle_epi8(tbl, v), v));
-}
-
-static inline __attribute__((always_inline)) size_t inline_find_text_break(const uint8_t *buf,
-                                                                           size_t len) {
-    size_t i = 0;
-    if (len >= 32) {
-        for (; i + 32 <= len; i += 32) {
-            uint32_t m = text_break_mask(buf + i);
-            if (m) return i + (size_t)__builtin_ctz(m);
-        }
-        if (i < len) {
-            uint32_t m = text_break_mask(buf + len - 32);
-            if (m) return (len - 32) + (size_t)__builtin_ctz(m);
-        }
-        return len;
-    }
-    for (; i < len; ++i) {
-        uint8_t c = buf[i];
-        if (c == '<' || c == '&' || c == 0) return i;
-    }
-    return len;
-}
-#else
-static inline __attribute__((always_inline)) size_t inline_find_byte(const uint8_t *buf, size_t len,
-                                                                     uint8_t needle) {
-    return rc_asm_find_byte(buf, len, needle);
-}
-
-static inline __attribute__((always_inline)) size_t inline_find_text_break(const uint8_t *buf,
-                                                                           size_t len) {
-    return rc_asm_find_text_break(buf, len);
-}
-#endif
-
 static inline uint8_t to_lower(uint8_t c) {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 0x20) : c;
 }
@@ -121,73 +33,7 @@ static inline bool is_ws(uint8_t c) {
     return WS_LUT[c] != 0;
 }
 
-/* 256-entry LUT for tag/attribute name characters: [A-Za-z0-9_:-]. */
-static const uint8_t NAME_CHAR_LUT[256] = {
-    /* 0x00..0x1F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    /* 0x20..0x2F */ 0,0,0,0,0,0,0,0, 0,0,0,0,0,1,0,0,
-    /* 0x30..0x3F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0,
-    /* 0x40..0x4F */ 0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-    /* 0x50..0x5F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,1,
-    /* 0x60..0x6F */ 0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-    /* 0x70..0x7F */ 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0,
-};
-
-static inline bool is_name_char(uint8_t c) {
-    return NAME_CHAR_LUT[c] != 0;
-}
-
-/* Bytes that end an attribute name: HTML whitespace, '=', '>' and '/'. */
-static const uint8_t ATTR_NAME_STOP_LUT[256] = {
-    ['\t'] = 1, ['\n'] = 1, ['\f'] = 1, ['\r'] = 1, [' '] = 1,
-    ['='] = 1, ['>'] = 1, ['/'] = 1,
-};
-
-#ifdef __AVX2__
-/* Bit set for each of 16 bytes whose nibble rows share a bit in `lo_tbl` and `hi_tbl`. */
-static inline __attribute__((always_inline)) uint32_t class_mask16(const uint8_t *p, __m128i lo_tbl,
-                                                                   __m128i hi_tbl) {
-    const __m128i nib = _mm_set1_epi8(0x0F);
-    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
-    __m128i lo = _mm_shuffle_epi8(lo_tbl, _mm_and_si128(v, nib));
-    __m128i hi = _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(v, 4), nib));
-    __m128i none = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
-    return ~(uint32_t)_mm_movemask_epi8(none) & 0xFFFF;
-}
-#endif
-
-/* Index of the first byte at or after `i` that is not a tag-name character. */
-static inline __attribute__((always_inline)) size_t skip_name(const uint8_t *src, size_t len,
-                                                              size_t i) {
-#ifdef __AVX2__
-    if (len - i >= 16) {
-        /* Rows: 1 = '-', 2 = '0'-':', 4 = letters 0x_1-0x_F, 8 = letters 0x_0-0x_A, 16 = '_'. */
-        const __m128i lo = _mm_setr_epi8(10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 4, 4, 5, 4, 20);
-        const __m128i hi = _mm_setr_epi8(0, 0, 1, 2, 4, 24, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0);
-        uint32_t stop = ~class_mask16(src + i, lo, hi) & 0xFFFF;
-        if (stop) return i + (size_t)__builtin_ctz(stop);
-        i += 16;
-    }
-#endif
-    while (i < len && is_name_char(src[i])) i++;
-    return i;
-}
-
-/* Index of the first byte at or after `i` that ends an attribute name. */
-static inline __attribute__((always_inline)) size_t skip_attr_name(const uint8_t *src, size_t len,
-                                                                   size_t i) {
-#ifdef __AVX2__
-    if (len - i >= 16) {
-        /* Rows: 1 = tab, LF, FF, CR; 2 = space, '/'; 4 = '=', '>'. */
-        const __m128i lo = _mm_setr_epi8(2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 5, 4, 2);
-        const __m128i hi = _mm_setr_epi8(1, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        uint32_t stop = class_mask16(src + i, lo, hi);
-        if (stop) return i + (size_t)__builtin_ctz(stop);
-        i += 16;
-    }
-#endif
-    while (i < len && !ATTR_NAME_STOP_LUT[src[i]]) i++;
-    return i;
-}
+#include "name_scan.h"
 
 static inline bool eq_ci(const uint8_t *a, size_t alen, const char *lit, size_t llen) {
     if (alen != llen) {
@@ -1118,7 +964,7 @@ static size_t scan_tag_attrs(const uint8_t *src, size_t len, size_t pos, TagAttr
             return i + 1 < len ? i + 1 : len;
         }
         size_t ns = i;
-        i = skip_attr_name(src, len, i);
+        i = scan_attr_name(false, src, len, i);
         size_t nlen = i - ns;
         if (nlen == 0) {
             i++;
@@ -1179,8 +1025,7 @@ static size_t find_nested_close(const uint8_t *src, size_t len, size_t from,
             i++;
             continue;
         }
-        size_t ne = ns;
-        while (ne < len && is_name_char(src[ne])) ne++;
+        size_t ne = skip_name(src, len, ns);
         bool same = eq_ci(src + ns, ne - ns, name, nlen) && ne < len &&
                     (src[ne] == '>' || src[ne] == '/' || is_ws(src[ne]));
         size_t gt = scan_tag_attrs(src, len, ne, &scratch);
@@ -1939,7 +1784,9 @@ static void handle_meta_tag(RcDoc *doc, const TagAttrs *attrs) {
     } else if (eq_ci(key->val, key->vlen, "og:title", 8) ||
                eq_ci(key->val, key->vlen, "twitter:title", 13)) {
         if (doc->title.len == 0) {
-            push_decoded_attr(&doc->title, content->val, content->vlen);
+            size_t s = 0, e = content->vlen;
+            trim_ws(content->val, &s, &e);
+            if (e > s) push_decoded_attr(&doc->title, content->val + s, e - s);
         }
     } else if (eq_ci(key->val, key->vlen, "author", 6) ||
                eq_ci(key->val, key->vlen, "article:author", 14) ||
@@ -2661,6 +2508,7 @@ static void handle_close_tag(ParserState *st, const uint8_t *name, size_t nlen) 
         }
     }
     uint8_t want = classify_close(name, nlen);
+    if ((st->open_mask & (FR_BIT(want) | FR_BIT(FR_SKIP_CHROME))) == 0) return;
     bool blocked = false; /* a structural boundary was crossed */
     for (size_t k = st->sp; k > 0; --k) {
         const Frame *f = &st->stack[k - 1];
@@ -2697,7 +2545,8 @@ static int rc_doc_parse_html_impl(const uint8_t *html, size_t len, int only_main
                                   size_t max_md_bytes, RcDoc *out, bool plain_text) {
     memset(out, 0, sizeof(*out));
     size_t md_limit = max_md_bytes > 0 ? max_md_bytes : (4 * 1024 * 1024);
-    size_t md_init = len / 2 + 256;
+    size_t md_init = len / 8 + 4096;
+    if (md_init > 65536) md_init = 65536;
     if (md_init > md_limit) md_init = md_limit;
     buf_init(&out->markdown, md_init, md_limit);
     buf_init(&out->title, 0, RC_MAX_META_BYTES);

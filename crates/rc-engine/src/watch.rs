@@ -47,6 +47,7 @@ pub struct DiffEntry {
 }
 
 const MAX_SNAP_TEXT_BYTES: usize = 64 * 1024;
+const MAX_WATCH_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WATCH_ENTRIES: usize = 1024;
 const MAX_DIFF_LINES: usize = 120;
 const MAX_LCS_LINES: usize = 256;
@@ -64,52 +65,86 @@ impl Default for WatchStore {
     }
 }
 
+/// Reads a persisted watch map, backing up a corrupt file instead of stalling.
+fn load_watch_file(path: &Path, writable: &mut bool) -> BTreeMap<String, Arc<StoredSnapshot>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            *writable = false;
+            tracing::warn!("watch file read failed: {err}");
+            return BTreeMap::new();
+        }
+    };
+    match serde_json::from_slice::<BTreeMap<String, Arc<StoredSnapshot>>>(&bytes) {
+        Ok(map) => map,
+        Err(err) => {
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(format!(
+                ".corrupt-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            tracing::warn!("watch file parse failed: {err}");
+            if let Err(rename_err) = std::fs::rename(path, backup) {
+                *writable = false;
+                tracing::warn!("watch backup failed, disabling persistence: {rename_err}");
+            }
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Keeps the newest [`MAX_WATCH_ENTRIES`] entries so memory stays bounded.
+fn cap_loaded_entries(
+    mut map: BTreeMap<String, Arc<StoredSnapshot>>,
+) -> BTreeMap<String, Arc<StoredSnapshot>> {
+    if map.len() <= MAX_WATCH_ENTRIES {
+        return map;
+    }
+    let mut by_age: Vec<(String, String)> = map
+        .iter()
+        .map(|(key, snap)| (key.clone(), snap.recorded_at.clone()))
+        .collect();
+    by_age.sort_by(|left, right| right.1.cmp(&left.1));
+    for (key, _) in by_age.into_iter().skip(MAX_WATCH_ENTRIES) {
+        map.remove(&key);
+    }
+    map
+}
+
 impl WatchStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
         let mut writable = true;
         let initial = match persist_path.as_deref() {
-            Some(p) if p.exists() => match std::fs::read(p) {
-                Ok(b) => {
-                    match serde_json::from_slice::<BTreeMap<String, Arc<StoredSnapshot>>>(&b) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            let mut backup = p.as_os_str().to_owned();
-                            backup.push(format!(
-                                ".corrupt-{}",
-                                Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                            ));
-                            tracing::warn!("watch file parse failed: {e}");
-                            if let Err(err) = std::fs::rename(p, backup) {
-                                writable = false;
-                                tracing::warn!("watch backup failed, disabling persistence: {err}");
-                            }
-                            BTreeMap::new()
-                        }
-                    }
-                }
-                Err(e) => {
+            Some(p) if p.exists() => {
+                // Refuse an oversized file before reading it into memory.
+                if std::fs::metadata(p).is_ok_and(|meta| meta.len() > MAX_WATCH_FILE_BYTES) {
                     writable = false;
-                    tracing::warn!("watch file read failed: {e}");
+                    tracing::warn!(
+                        "watch file {} exceeds {MAX_WATCH_FILE_BYTES} bytes; ignoring",
+                        p.display()
+                    );
                     BTreeMap::new()
+                } else {
+                    load_watch_file(p, &mut writable)
                 }
-            },
+            }
             _ => BTreeMap::new(),
         };
         Self {
-            inner: Arc::new(RwLock::new(initial)),
+            inner: Arc::new(RwLock::new(cap_loaded_entries(initial))),
             path: persist_path.filter(|_| writable),
             pending: Arc::default(),
         }
     }
 
     pub fn count(&self) -> usize {
-        self.inner.read().expect("watch lock poisoned").len()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn list(&self) -> Vec<String> {
         self.inner
             .read()
-            .expect("watch lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|s| s.url.clone())
             .collect()
@@ -130,7 +165,7 @@ impl WatchStore {
         let key = watch_key(url, only_main, scope);
         self.inner
             .read()
-            .expect("watch lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .map(|s| (s.etag.clone(), s.last_modified.clone()))
             .unwrap_or((None, None))
@@ -229,12 +264,12 @@ impl WatchStore {
         let prev = self
             .inner
             .read()
-            .expect("watch lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned();
         let mut entry = compare(prev.as_ref());
 
-        let mut map = self.inner.write().expect("watch lock poisoned");
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let current = map.get(&key);
         if current.map(Arc::as_ptr) != prev.as_ref().map(Arc::as_ptr) {
             entry = compare(current);
@@ -620,5 +655,53 @@ mod tests {
                 DiffStatus::Unchanged
             )
         );
+    }
+
+    fn snapshot(url: &str, recorded_at: &str) -> Arc<StoredSnapshot> {
+        Arc::new(StoredSnapshot {
+            url: url.to_string(),
+            only_main: true,
+            xxh64: "h".into(),
+            sha256: "s".into(),
+            simhash64: 0,
+            etag: None,
+            last_modified: None,
+            recorded_at: recorded_at.into(),
+            text: String::new(),
+        })
+    }
+
+    #[test]
+    fn loading_caps_entries_and_keeps_the_newest() {
+        let mut loaded = BTreeMap::new();
+        for index in 0..MAX_WATCH_ENTRIES + 5 {
+            let stamp = format!("{:08}", index);
+            loaded.insert(format!("k{index}"), snapshot("https://example.com", &stamp));
+        }
+        let capped = cap_loaded_entries(loaded);
+        assert_eq!(capped.len(), MAX_WATCH_ENTRIES);
+        assert!(!capped.contains_key("k0"), "the oldest entries are dropped");
+        assert!(capped.contains_key(&format!("k{}", MAX_WATCH_ENTRIES + 4)));
+    }
+
+    #[test]
+    fn oversized_watch_file_is_ignored_without_reading_it() {
+        let path = std::env::temp_dir().join(format!(
+            "rc-watch-oversized-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_WATCH_FILE_BYTES + 1).expect("sparse len");
+        drop(file);
+
+        let store = WatchStore::new(Some(path.clone()));
+        assert_eq!(store.count(), 0, "an oversized file must not be parsed");
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len(),
+            MAX_WATCH_FILE_BYTES + 1,
+            "an ignored file must not be rewritten"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

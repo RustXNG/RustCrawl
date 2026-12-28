@@ -108,13 +108,10 @@ impl ScrapeOptions {
             chunks: false,
             max_bytes,
             timeout_ms: self.timeout,
-            ignore_robots: None,
             headers: self.headers.clone(),
             include_tags: self.include_tags.clone(),
             exclude_tags: self.exclude_tags.clone(),
-            if_none_match: None,
-            if_modified_since: None,
-            watch_id: None,
+            ..Default::default()
         }
     }
 }

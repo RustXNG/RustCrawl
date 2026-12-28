@@ -94,19 +94,21 @@ fn update_from_source(dir: &Path, check_only: bool) -> Result<String, String> {
         });
     }
     verify_checkout(dir, &branch, &local)?;
-    if local != remote {
+    let installed = if local != remote {
         git(dir, &["fetch", "--quiet", "origin", &branch])?;
         git(dir, &["merge", "--ff-only", &remote])?;
-        // A fast-forward-only merge also succeeds if the checkout is ahead.
-        verify_checkout(dir, &branch, &remote)?;
-    }
+        // A fast-forward-only merge leaves HEAD untouched when the checkout is ahead.
+        verify_at_or_ahead(dir, &branch, &remote)?
+    } else {
+        local
+    };
     // HEAD cannot tell us whether a previous build or install succeeded.
     let built = build_binary(dir)?;
-    verify_checkout(dir, &branch, &remote)?;
+    verify_checkout(dir, &branch, &installed)?;
     let exe = std::env::current_exe()
         .and_then(|exe| atomic_install(&built, &exe))
         .map_err(|e| format!("failed to replace binary: {e}"))?;
-    Ok(format!("installed {} from {remote}", exe.display()))
+    Ok(format!("installed {} from {installed}", exe.display()))
 }
 
 fn build_binary(dir: &Path) -> Result<PathBuf, String> {
@@ -150,6 +152,34 @@ fn verify_checkout(dir: &Path, branch: &str, commit: &str) -> Result<(), String>
         return Err("source checkout must be clean".into());
     }
     Ok(())
+}
+
+fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .map_err(|e| format!("git merge-base --is-ancestor: {e}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("git merge-base --is-ancestor failed with {status}")),
+    }
+}
+
+fn verify_at_or_ahead(dir: &Path, branch: &str, remote: &str) -> Result<String, String> {
+    if git_out(dir, &["symbolic-ref", "HEAD"])? != branch {
+        return Err(format!("expected branch {branch}"));
+    }
+    let head = git_out(dir, &["rev-parse", "--verify", "HEAD"])?;
+    if head != remote && !is_ancestor(dir, remote, &head)? {
+        return Err(format!("expected {branch} at or ahead of {remote}"));
+    }
+    if !git(dir, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        return Err("source checkout must be clean".into());
+    }
+    Ok(head)
 }
 
 fn resolve_revs(dir: &Path) -> Result<(String, String, String), String> {
@@ -277,15 +307,7 @@ async fn check_github_release(check_only: bool) -> Result<String, String> {
 
     let sums = fetch_github_bytes(&client, sums_url, 15, 256 * 1024).await?;
     let sums = String::from_utf8_lossy(&sums);
-    let expected_hash = sums
-        .lines()
-        .find_map(|line| {
-            let mut parts = line.split_whitespace();
-            let hash = parts.next()?;
-            let name = parts.next()?.trim_start_matches('*');
-            (name == asset_name).then(|| hash.to_ascii_lowercase())
-        })
-        .ok_or_else(|| format!("SHA256SUMS missing entry for {asset_name}"))?;
+    let expected_hash = parse_sha256sums(&sums, asset_name)?;
 
     let bytes = fetch_github_bytes(&client, bin_url, 60, 64 * 1024 * 1024).await?;
     let actual_hash = rc_engine::doc::sha256_hex(&bytes);
@@ -301,6 +323,43 @@ async fn check_github_release(check_only: bool) -> Result<String, String> {
         "updated {} to {tag} (SHA-256 verified)",
         exe.display()
     ))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_sha256sums(sums: &str, asset_name: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for line in sums.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts
+            .next()
+            .ok_or_else(|| "SHA256SUMS contains malformed line".to_string())?;
+        let name = parts
+            .next()
+            .map(|n| n.trim_start_matches('*'))
+            .ok_or_else(|| "SHA256SUMS contains malformed line".to_string())?;
+        if !is_sha256_hex(hash) {
+            return Err(format!("SHA256SUMS contains invalid hash for {name}"));
+        }
+        if name == asset_name {
+            if let Some(prev) = &found {
+                if prev != hash {
+                    return Err(format!(
+                        "SHA256SUMS has conflicting entries for {asset_name}"
+                    ));
+                }
+            } else {
+                found = Some(hash.to_string());
+            }
+        }
+    }
+    found.ok_or_else(|| format!("SHA256SUMS missing entry for {asset_name}"))
 }
 
 async fn fetch_github_bytes(
@@ -332,8 +391,10 @@ async fn fetch_github_bytes(
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or("redirect missing Location")?;
-            current = current
+            let joined = current
                 .join(loc)
+                .map_err(|e| format!("invalid redirect URL: {e}"))?;
+            current = rc_engine::validate_public_url(joined.as_str())
                 .map_err(|e| format!("invalid redirect URL: {e}"))?;
             continue;
         }
@@ -368,10 +429,24 @@ fn expected_asset_name() -> &'static str {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn atomic_write_exec(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
+    getrandom::fill(&mut nonce)
+        .map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
     let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let name = dst
         .file_name()
@@ -381,18 +456,29 @@ fn atomic_write_exec(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o755);
-    }
+    let mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = std::fs::metadata(dst)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o755);
+        opts.mode(mode);
+        mode
+    };
     let mut f = opts.open(&tmp)?;
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        active: true,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, dst) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    std::fs::rename(&tmp, dst)?;
+    guard.active = false;
     Ok(())
 }
 
@@ -465,5 +551,95 @@ mod tests {
         let err = resolve_revs(&dir).unwrap_err();
         assert!(err.contains("rev-parse"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sha256sums_validates_format_and_conflicts() {
+        let good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let sums = format!("{good}  rustcrawl-linux-x86_64\n{other} *rustcrawl-macos-aarch64\n");
+        assert_eq!(
+            parse_sha256sums(&sums, "rustcrawl-linux-x86_64").unwrap(),
+            good
+        );
+        // Reject uppercase hex and short hashes.
+        let upper = good.to_ascii_uppercase();
+        assert!(
+            parse_sha256sums(
+                &format!("{upper}  rustcrawl-linux-x86_64"),
+                "rustcrawl-linux-x86_64"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sha256sums("deadbeef  rustcrawl-linux-x86_64", "rustcrawl-linux-x86_64").is_err()
+        );
+        // Reject conflicting duplicates, accept identical duplicates.
+        let dup_bad = format!("{good}  rustcrawl-linux-x86_64\n{other}  rustcrawl-linux-x86_64\n");
+        assert!(parse_sha256sums(&dup_bad, "rustcrawl-linux-x86_64").is_err());
+        let dup_ok = format!("{good}  rustcrawl-linux-x86_64\n{good}  rustcrawl-linux-x86_64\n");
+        assert_eq!(
+            parse_sha256sums(&dup_ok, "rustcrawl-linux-x86_64").unwrap(),
+            good
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_exec_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("rc-upd-mode-{}", u64::from_ne_bytes(nonce)));
+        std::fs::create_dir(&dir).unwrap();
+        let dst = dir.join("rustcrawl");
+        std::fs::write(&dst, b"old").unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        atomic_write_exec(&dst, b"new").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o750);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_at_or_ahead_accepts_local_ahead_and_rejects_diverged() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("rc-upd-ahead-{}", u64::from_ne_bytes(nonce)));
+        std::fs::create_dir(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        let base = git_out(&dir, &["rev-parse", "HEAD"]).unwrap();
+
+        std::fs::write(dir.join("a.txt"), "2").unwrap();
+        run_git(&["commit", "-q", "-am", "ahead"]);
+        let ahead = git_out(&dir, &["rev-parse", "HEAD"]).unwrap();
+
+        assert_eq!(
+            verify_at_or_ahead(&dir, "refs/heads/main", &base).unwrap(),
+            ahead
+        );
+
+        run_git(&["checkout", "-q", "-b", "other", &base]);
+        std::fs::write(dir.join("b.txt"), "3").unwrap();
+        run_git(&["add", "b.txt"]);
+        run_git(&["commit", "-q", "-m", "diverge"]);
+        assert!(verify_at_or_ahead(&dir, "refs/heads/other", &ahead).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

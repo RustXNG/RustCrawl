@@ -2,10 +2,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rc_engine::FetchConfig;
 use rc_engine::llm::LlmConfig;
+use rc_engine::pipeline::{AutoContext, AutoOpts};
 use rc_engine::search::{SearchClient, rustxng_client};
 use rc_engine::{FetchClient, RunStore, WatchStore};
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::ratelimit::{ApiAuth, RateLimiter};
 
@@ -85,6 +87,7 @@ pub struct AppState {
     pub llm: Option<Arc<LlmConfig>>,
     pub bind_host: Option<Arc<str>>,
     pub trust_proxy_headers: bool,
+    pub auto_ctx: Arc<OnceCell<AutoContext>>,
 }
 
 impl AppState {
@@ -112,7 +115,15 @@ impl AppState {
             llm: None,
             bind_host: None,
             trust_proxy_headers: false,
+            auto_ctx: Arc::new(OnceCell::new()),
         }
+    }
+
+    /// Shared pipeline context built from the server's fetch config.
+    pub async fn auto_ctx(&self) -> Result<&AutoContext, String> {
+        self.auto_ctx
+            .get_or_try_init(|| async { AutoContext::new(&server_auto_opts(self.client.config())) })
+            .await
     }
 
     pub fn with_auth(mut self, auth: ApiAuth) -> Self {
@@ -148,5 +159,17 @@ impl AppState {
     pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
         self.trust_proxy_headers = trust;
         self
+    }
+}
+
+/// Context-level opts: no disk cache, no daemon, and the server's egress policy.
+pub(crate) fn server_auto_opts(config: &FetchConfig) -> AutoOpts {
+    AutoOpts {
+        cache_policy: rc_engine::cache::CachePolicy::Disabled,
+        no_daemon: true,
+        timeout_ms: config.timeout.as_millis() as u64,
+        allow_private: config.allow_private_proxy || config.allow_private_for_tests,
+        proxies: config.proxy.clone().into_iter().collect(),
+        ..AutoOpts::default()
     }
 }

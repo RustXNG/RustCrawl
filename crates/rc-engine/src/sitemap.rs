@@ -18,7 +18,26 @@ pub const MAX_DISCOVER_URLS: usize = 5_000;
 const MAX_SITEMAP_ENTRIES: usize = 50_000;
 const MAX_SITEMAPS: usize = 32;
 const MAX_GZ_BYTES: u64 = 16 * 1024 * 1024;
+/// Reported errors are capped so a hostile sitemap cannot inflate the report.
+const MAX_ERRORS: usize = 64;
 const DEADLINE: Duration = Duration::from_secs(45);
+
+fn push_error(errors: &mut Vec<String>, message: String) {
+    if errors.len() < MAX_ERRORS {
+        errors.push(message);
+    }
+}
+
+/// Inflates a gzip sitemap, refusing output larger than [`MAX_GZ_BYTES`].
+fn gunzip_capped(bytes: &[u8]) -> std::result::Result<Vec<u8>, ()> {
+    let mut buf = Vec::new();
+    let mut decoder = GzDecoder::new(bytes).take(MAX_GZ_BYTES + 1);
+    decoder.read_to_end(&mut buf).map_err(|_| ())?;
+    if buf.len() as u64 > MAX_GZ_BYTES {
+        return Err(());
+    }
+    Ok(buf)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,7 +153,7 @@ pub async fn discover_site(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    errors.push(format!("{sm_url}: {e}"));
+                    push_error(&mut errors, format!("{sm_url}: {e}"));
                     continue;
                 }
             };
@@ -143,15 +162,19 @@ pub async fn discover_site(
                 Payload::Binary { bytes, .. }
                     if sm_url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) =>
                 {
-                    let dec = GzDecoder::new(bytes.as_slice());
-                    let mut buf = Vec::new();
-                    if dec.take(MAX_GZ_BYTES + 1).read_to_end(&mut buf).is_err()
-                        || buf.len() as u64 > MAX_GZ_BYTES
-                    {
-                        errors.push(format!("{sm_url}: gzip sitemap invalid or exceeds cap"));
-                        continue;
+                    // Inflation is CPU-bound and unbounded in time, so keep it off
+                    // the async worker threads.
+                    let inflated = tokio::task::spawn_blocking(move || gunzip_capped(&bytes)).await;
+                    match inflated {
+                        Ok(Ok(buf)) => buf,
+                        _ => {
+                            push_error(
+                                &mut errors,
+                                format!("{sm_url}: gzip sitemap invalid or exceeds cap"),
+                            );
+                            continue;
+                        }
                     }
-                    buf
                 }
                 _ => continue,
             };
@@ -164,7 +187,7 @@ pub async fn discover_site(
                         error,
                     } = parsed_sm;
                     if let Some(e) = error {
-                        errors.push(format!("{sm_url}: {e}"));
+                        push_error(&mut errors, format!("{sm_url}: {e}"));
                     }
                     used_sitemap = true;
                     if hit_cap {
@@ -187,7 +210,10 @@ pub async fn discover_site(
                             if allowed {
                                 queue.push((loc, DiscoverySource::SitemapIndex));
                             } else {
-                                errors.push(format!("{loc}: skipped out-of-scope sitemap"));
+                                push_error(
+                                    &mut errors,
+                                    format!("{loc}: skipped out-of-scope sitemap"),
+                                );
                             }
                         }
                     } else {
@@ -213,7 +239,7 @@ pub async fn discover_site(
                         }
                     }
                 }
-                Err(e) => errors.push(format!("{sm_url}: {e}")),
+                Err(e) => push_error(&mut errors, format!("{sm_url}: {e}")),
             }
         }
     }
@@ -406,6 +432,31 @@ pub fn parse_sitemap_xml(xml: &[u8], limit: usize) -> Result<SitemapParsed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gzip_cap_and_error_cap_bound_the_report() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&vec![b'a'; (MAX_GZ_BYTES + 1) as usize])
+            .expect("compress");
+        let inflated = encoder.finish().expect("finish");
+        assert!(
+            gunzip_capped(&inflated).is_err(),
+            "an inflating sitemap must stop at the cap"
+        );
+
+        let mut errors = Vec::new();
+        for index in 0..MAX_ERRORS + 5 {
+            push_error(&mut errors, format!("e{index}"));
+        }
+        assert_eq!(errors.len(), MAX_ERRORS);
+        assert_eq!(errors[0], "e0");
+        assert_eq!(errors[MAX_ERRORS - 1], format!("e{}", MAX_ERRORS - 1));
+    }
+
     #[test]
     fn keeps_page_loc_and_joins_xml_fragments() {
         let xml=br#"<urlset><url><loc> https://example.com/?a=1&amp;b=2 </loc><image:image><image:loc>image</image:loc></image:image><image:loc>other</image:loc></url>

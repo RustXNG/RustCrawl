@@ -15,8 +15,10 @@ include = [
     "build.rs",
     "src/**/*.rs",
     "native/c/*.h",
+    "native/c/*.txt",
     "native/c/*.c",
     "native/asm/*.S",
+    "native/third_party/quickjs/**",
 ]
 
 [lib]
@@ -24,5 +26,9 @@ name = "rc_native"
 path = "src/lib.rs"
 
 [features]
-default = ["native-kernels"]
+default = ["native-kernels", "js-sandbox"]
 native-kernels = []
+js-sandbox = []
+
+[dependencies]
+simdutf8 = "0.1"

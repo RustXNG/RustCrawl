@@ -1,19 +1,32 @@
 //! Core engine for RustCrawl: original zero-DOM streaming web crawler and extractor.
 
+pub mod archive;
+pub mod cache;
+pub mod cdp;
 pub mod crawl;
+pub mod daemon;
 pub mod doc;
+pub mod egress_proxy;
+pub mod embedded;
 pub mod error;
 pub mod filter;
+pub mod judge;
 pub mod llm;
 pub mod net;
+pub mod office;
 pub mod pdf;
+pub mod pdf_native;
 mod persist;
+pub mod pipeline;
 pub mod render;
 pub mod robots;
 pub mod runs;
 pub mod search;
+pub mod site_readers;
 pub mod sitemap;
+pub mod slice;
 pub mod url_norm;
+pub mod waf;
 pub mod watch;
 
 pub use crawl::{CrawlOpts, CrawlSummary, PageResult, run_crawl, validate_crawl_opts};

@@ -251,7 +251,7 @@ impl RunStore {
 
     /// Creates a new run, returning `None` if active or total capacity is exhausted.
     pub fn try_create(&self, kind: RunKind, total: usize) -> Option<(String, Arc<AtomicBool>)> {
-        let mut s = self.inner.write().expect("run store poisoned");
+        let mut s = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let active = s
             .map
             .values()
@@ -286,7 +286,7 @@ impl RunStore {
     }
 
     pub fn subscribe(&self, id: &str) -> Option<(broadcast::Receiver<RunEvent>, Option<RunState>)> {
-        let s = self.inner.read().expect("run store poisoned");
+        let s = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let e = s.map.get(id)?;
         let terminal = (e.state != RunState::Running).then_some(e.state);
         Some((e.events.subscribe(), terminal))
@@ -305,7 +305,7 @@ impl RunStore {
         // Declared before the lock so an unused clone is also dropped outside it.
         let mut live = self.has_subscribers(id).then(|| value.clone());
         let value = Arc::new(value);
-        let mut s = self.inner.write().expect("run store poisoned");
+        let mut s = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let Some(e) = s.map.get_mut(id) else { return };
         if e.state != RunState::Running {
             return;
@@ -348,7 +348,7 @@ impl RunStore {
     fn has_subscribers(&self, id: &str) -> bool {
         self.inner
             .read()
-            .expect("run store poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .map
             .get(id)
             .is_some_and(|e| e.events.receiver_count() > 0)
@@ -356,7 +356,7 @@ impl RunStore {
 
     /// Returns a run's total without cloning its items or errors.
     pub fn run_total(&self, id: &str) -> Option<usize> {
-        let s = self.inner.read().expect("run store poisoned");
+        let s = self.inner.read().unwrap_or_else(|e| e.into_inner());
         s.map.get(id).map(|e| e.total)
     }
 
@@ -408,7 +408,7 @@ impl RunStore {
     }
 
     pub fn get_page(&self, id: &str, offset: usize, limit: usize) -> Option<RunSnapshot> {
-        let s = self.inner.read().expect("run store poisoned");
+        let s = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let e = s.map.get(id)?;
         let start = offset.min(e.items.len());
         let end = start.saturating_add(limit).min(e.items.len());
@@ -435,7 +435,7 @@ impl RunStore {
     pub fn list(&self) -> Vec<Value> {
         self.inner
             .read()
-            .expect("run store poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .map
             .values()
             .map(|e| {
@@ -456,7 +456,7 @@ impl RunStore {
     pub fn active(&self) -> usize {
         self.inner
             .read()
-            .expect("run store poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .map
             .values()
             .filter(|e| e.state == RunState::Running)
@@ -774,5 +774,28 @@ mod tests {
         assert_eq!(page.items, ["before", "after"]);
         assert_eq!(page.errors, ["bad"]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn poisoned_lock_still_serves_state() {
+        let store = RunStore::default();
+        let (id, _) = store.try_create(RunKind::Batch, 3).expect("slot");
+        let poisoner = store.clone();
+        let id_clone = id.clone();
+        // Panic while holding the write guard so the mutex is poisoned.
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.inner.write().expect("lock");
+            let _ = id_clone;
+            panic!("poison the store");
+        })
+        .join();
+        assert!(store.inner.is_poisoned());
+        store.push_item(&id, Value::from("after-poison"));
+        assert_eq!(store.get_page(&id, 0, 10).map(|page| page.count), Some(1));
+        store.finish(&id, RunState::Done, 1);
+        assert_eq!(
+            store.get_page(&id, 0, 10).map(|page| page.state),
+            Some(RunState::Done)
+        );
     }
 }

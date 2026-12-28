@@ -1,0 +1,36 @@
+callout note tip warning callout admonition caution important alert
+thread actionbar usertitle userbanner signature sig avatar badge badges flair jumpbox teaser guest similar notice crumbs extras pairs toolbar likes reactions postprofile muted
+shop review reviews rating ratings feedback upsell upsells teaser teasers related recommendations recommended crosssell similar filter filters tooltip flyout yotpo okendo testimonials viewed disclaimer disclaimers carousel legal newsletter quantity
+review review reviews feedback testimonials
+testimonial testimonial testimonials
+list review reviews filter filters facet facets toolbar sorting quickview wishlist swatch swatches refinement refinements tooltip
+stamp byline timestamp dateline
+byline byline author authors date dateline published time meta updated timestamp datetime
+panel accordion accordian collapse collapsible faq faqs answer tab tabs tabpanel expander expandable toggle panel readmore
+modal modal popup dialog overlay lightbox cookie cookies consent login signin signup newsletter menu nav search cart tooltip
+window modal popup lightbox
+cover modal popup lightbox overlay
+gutter gutter linenos lineno linenumber linenumbers copy copybtn
+caption caption figcaption
+reference reference
+links nav navbar navigation menu submenu sidebar sidenav topbar masthead toc tableofcontents breadcrumb breadcrumbs pagination pager sitemap skip skiplink navbox banner
+footer footer
+teasers related recommended recommend recommendations trending popular
+share share sharing social sns
+companion bio biography authorbox tags taglist recirculation recirc relatedposts outbrain taboola sharedaddy caption credit
+comments comment comments commentlist respond disqus
+control editsection votecell voting sidemenu megamenu
+banner cookie cookies cookiebanner consent gdpr onetrust cookiebot ad ads advert advertisement adsbygoogle sponsored promo popup modal newsletter subscribe paywall
+unseen clipped visually-hidden-text screenreader-only screen-reader-only sr-only visually-hidden visuallyhidden screen-reader-text sronly print-header print-only printonly visible-print-block d-print-block
+bar bar
+banner_but_modal cookie cookies cookiebanner consent gdpr onetrust cookiebot ad ads advert advertisement adsbygoogle sponsored promo popup newsletter subscribe paywall
+banner_but_promo cookie cookies cookiebanner consent gdpr onetrust cookiebot ad ads advert advertisement adsbygoogle sponsored popup modal newsletter subscribe paywall
+text_body articlebody articlecontent articletext storybody postbody postcontent
+names_forum discussion discourse xenforo phpbb vbulletin
+names_thread forum thread topic
+post post reply message answer topic
+post_part body content text post message reply answer
+product product products item
+product_part card tile item grid miniature list
+manual docs doc sphinxsidebar documentation toctree
+cart add-to-cart add_to_cart addtocart AddToCart add-to-bag add-to-basket buy-now buynow

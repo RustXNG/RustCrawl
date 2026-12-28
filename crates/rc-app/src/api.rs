@@ -17,10 +17,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::stream::{self, FuturesUnordered, StreamExt};
+use rc_engine::cache::CachePolicy;
 use rc_engine::crawl::{CrawlOpts, PageResult, run_crawl, validate_crawl_opts};
 use rc_engine::doc::{
-    Document, ExtractMode, ParseOpts, parse_html_document, render_text_document_with_chunks,
+    Document, ExtractMode, Meta, ParseOpts, parse_html_document, render_text_document_with_chunks,
 };
+use rc_engine::judge::FailKind;
+use rc_engine::pipeline::{AutoOpts, AutoReport, AutoTier, OutputFormat, SliceView, run_auto_one};
 use rc_engine::runs::{RunFinishGuard, RunKind, RunState, WebhookTarget, fire_webhook};
 use rc_engine::search::{SearchQuery, query_rustxng_rich};
 use rc_engine::sitemap::{DiscoverOpts, discover_site};
@@ -176,16 +179,7 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
     state.limiter.check(&bucket).err().map(rate_limited)
 }
 
-/// Records a snapshot off the async workers and hands `doc` back.
-pub(crate) async fn record_watch(
-    watches: &WatchStore,
-    doc: Document,
-    only_main: bool,
-) -> (Document, DiffEntry) {
-    record_watch_scoped(watches, doc, only_main, String::new()).await
-}
-
-/// Like [`record_watch`], keyed by a non-default extraction scope.
+/// Records a watch snapshot off the async workers and hands `doc` back.
 pub(crate) async fn record_watch_scoped(
     watches: &WatchStore,
     doc: Document,
@@ -250,6 +244,11 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "engine": engine_name(),
         "native_active": rc_native::native_active(),
+        "distill_native": rc_native::native_active(),
+        "js_sandbox": rc_native::js_sandbox_available(),
+        "native_pdf": true,
+        "native_office": true,
+        "cdp_available": rc_engine::cdp::discover_chrome(None).is_some(),
         "caps": {
             "compiled_native": c.compiled_native,
             "avx2_fma": c.avx2_fma,
@@ -305,6 +304,252 @@ pub struct FetchReq {
     pub if_modified_since: Option<String>,
     #[serde(default)]
     pub watch_id: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub outline: bool,
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub tables: bool,
+    #[serde(default)]
+    pub select: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+    #[serde(default)]
+    pub wrap_untrusted: bool,
+    #[serde(default)]
+    pub archive_fallback: bool,
+    #[serde(default)]
+    pub keep_title: Option<bool>,
+    #[serde(default)]
+    pub no_js: bool,
+}
+
+impl Default for FetchReq {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            mode: ExtractMode::default(),
+            only_main: true,
+            chunks: false,
+            max_bytes: None,
+            timeout_ms: None,
+            ignore_robots: None,
+            headers: HashMap::new(),
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            if_none_match: None,
+            if_modified_since: None,
+            watch_id: None,
+            tier: None,
+            outline: false,
+            section: None,
+            query: None,
+            tables: false,
+            select: None,
+            max_chars: None,
+            token_budget: None,
+            wrap_untrusted: false,
+            archive_fallback: false,
+            keep_title: None,
+            no_js: false,
+        }
+    }
+}
+
+impl FetchReq {
+    /// Returns true when the request opts into the 5-tier pipeline or slicing.
+    pub(crate) fn wants_auto(&self) -> bool {
+        self.tier.is_some()
+            || self.outline
+            || self.section.is_some()
+            || self.query.is_some()
+            || self.tables
+            || self.select.is_some()
+            || self.max_chars.is_some()
+            || self.token_budget.is_some()
+            || self.wrap_untrusted
+            || self.archive_fallback
+            || self.keep_title.unwrap_or(false)
+            || self.no_js
+    }
+}
+
+/// Validates that `raw` is an http(s) URL with a non-empty host permitted by `client`.
+pub(crate) fn validate_remote_url(client: &FetchClient, raw: &str) -> Result<(), Error> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let is_http = bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
+    let is_https = bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://");
+    if !is_http && !is_https {
+        return Err(Error::InvalidInput(
+            "only http:// and https:// URLs are allowed".into(),
+        ));
+    }
+    let rest = if is_https {
+        &trimmed[8..]
+    } else {
+        &trimmed[7..]
+    };
+    if rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'\\' | b'?' | b'#') {
+        return Err(Error::InvalidInput("URL missing host".into()));
+    }
+    let parsed = client.check_url(trimmed)?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(Error::InvalidInput("URL missing host".into()));
+    }
+    Ok(())
+}
+
+/// Builds pipeline opts for a request, inheriting the server's SSRF/proxy policy.
+pub(crate) fn auto_opts_from_req(
+    config: &rc_engine::FetchConfig,
+    req: &FetchReq,
+) -> Result<AutoOpts, String> {
+    let tier = match req.tier.as_deref() {
+        None | Some("auto") => AutoTier::Auto,
+        Some("http") => AutoTier::Http,
+        Some("browser") => AutoTier::Browser,
+        Some("headed") => AutoTier::Headed,
+        Some(other) => return Err(format!("invalid tier `{other}`")),
+    };
+    let mut headers = Vec::with_capacity(req.headers.len());
+    for (name, value) in &req.headers {
+        rc_engine::pipeline::validate_custom_header(name, value)?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let view = if req.outline {
+        SliceView::Outline
+    } else if let Some(spec) = &req.section {
+        SliceView::Section(spec.clone())
+    } else if let Some(q) = &req.query {
+        SliceView::Query(q.clone())
+    } else if req.tables {
+        SliceView::Tables
+    } else if let Some(sel) = &req.select {
+        SliceView::Select(sel.clone())
+    } else {
+        SliceView::None
+    };
+    // Views that slice markdown structure force an Md pipeline pass.
+    let md_view = matches!(
+        view,
+        SliceView::Outline | SliceView::Section(_) | SliceView::Tables
+    );
+    Ok(AutoOpts {
+        tier,
+        format: if req.mode == ExtractMode::Full && !md_view {
+            OutputFormat::Html
+        } else if req.mode == ExtractMode::Text && !md_view {
+            OutputFormat::Text
+        } else {
+            OutputFormat::Md
+        },
+        view,
+        keep_title: req.keep_title.unwrap_or(false),
+        max_chars: req.max_chars,
+        token_budget: req.token_budget,
+        wrap_untrusted: req.wrap_untrusted,
+        headers,
+        timeout_ms: req
+            .timeout_ms
+            .unwrap_or(config.timeout.as_millis() as u64)
+            .clamp(500, 60_000),
+        no_js: req.no_js,
+        archive_fallback: req.archive_fallback,
+        // The daemon is a CLI optimization; the server keeps browser use in-process.
+        no_daemon: true,
+        // Preserve /fetch freshness semantics: no transparent disk cache.
+        cache_policy: CachePolicy::Disabled,
+        allow_private: config.allow_private_proxy || config.allow_private_for_tests,
+        proxies: config.proxy.clone().into_iter().collect(),
+        ..AutoOpts::default()
+    })
+}
+
+/// Maps a failed pipeline report to the closest API error.
+pub(crate) fn report_error(report: &AutoReport) -> Error {
+    let msg = report
+        .error_message
+        .clone()
+        .unwrap_or_else(|| "extraction failed".into());
+    match report.error_kind {
+        FailKind::None => Error::Network(msg),
+        FailKind::InvalidUrl => Error::InvalidInput(msg),
+        FailKind::Timeout => Error::Timeout(report.elapsed_ms.max(1)),
+        FailKind::NotFound | FailKind::UnsupportedType => Error::UpstreamStatus {
+            status: report.status.unwrap_or(500),
+            retry_after: None,
+        },
+        FailKind::Thin
+        | FailKind::Empty
+        | FailKind::SelectNoMatch
+        | FailKind::SectionNoMatch
+        | FailKind::TablesNoMatch => Error::ParseLimit(msg),
+        FailKind::NetworkError
+        | FailKind::RateLimited
+        | FailKind::Blocked
+        | FailKind::LoginRequired => Error::Network(msg),
+    }
+}
+
+/// Converts a pipeline report into the API Document shape.
+pub(crate) fn report_to_doc(
+    report: AutoReport,
+    mode: ExtractMode,
+    include_chunks: bool,
+) -> Document {
+    let url = report
+        .final_url
+        .clone()
+        .unwrap_or_else(|| report.url.clone());
+    let content = report.markdown;
+    let sha256 = rc_engine::doc::sha256_hex(content.as_bytes());
+    let chunks = if include_chunks && !content.is_empty() {
+        rc_engine::doc::chunk_markdown(&content, 512, 64)
+    } else {
+        Vec::new()
+    };
+    let content_type = if report.negotiated_markdown {
+        Some("text/markdown".to_string())
+    } else if report.html.is_some() {
+        Some("text/html".to_string())
+    } else {
+        None
+    };
+    let raw = (mode == ExtractMode::Full).then_some(report.html).flatten();
+    Document {
+        url,
+        content,
+        raw,
+        meta: Meta {
+            title: (!report.title.is_empty()).then_some(report.title),
+            description: report.description,
+            canonical: report.canonical_url,
+            lang: report.language,
+            author: report.author,
+            published: report.published_at,
+            modified: report.modified_at,
+            site_name: report.site_name,
+            og_type: report.page_type,
+            content_type,
+            status: report.status,
+            ..Meta::default()
+        },
+        links: report.links.unwrap_or_default(),
+        chunks,
+        xxh64: report.xxh64.unwrap_or_default(),
+        simhash64: report.simhash64.unwrap_or_default(),
+        sha256,
+        truncated: report.truncated,
+        parse_us: report.parse_us.unwrap_or_default(),
+        ..Document::default()
+    }
 }
 
 fn yes() -> bool {
@@ -353,6 +598,9 @@ pub(crate) async fn fetch_doc(
         .acquire_owned()
         .await
         .map_err(|_| Error::Network("server shutting down".into()))?;
+    if req.wants_auto() {
+        return fetch_doc_auto(state, req).await;
+    }
     let hdrs = FetchHeaders {
         custom: req.headers.clone(),
         if_none_match: req.if_none_match.clone(),
@@ -496,6 +744,23 @@ pub(crate) async fn fetch_doc(
     }
 }
 
+/// Handles /fetch requests that opt into tier selection or slicing.
+async fn fetch_doc_auto(state: &AppState, req: &FetchReq) -> Result<(Document, u64, bool), Error> {
+    validate_remote_url(&state.client, &req.url)?;
+    let opts = auto_opts_from_req(state.client.config(), req).map_err(Error::InvalidInput)?;
+    let ctx = state.auto_ctx().await.map_err(Error::Network)?;
+    let report = run_auto_one(ctx, &req.url, None, &opts).await;
+    if !report.ok {
+        return Err(report_error(&report));
+    }
+    let elapsed_ms = report.elapsed_ms;
+    Ok((
+        report_to_doc(report, req.mode, req.chunks),
+        elapsed_ms,
+        false,
+    ))
+}
+
 async fn fetch_post(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -540,14 +805,7 @@ async fn fetch_get(
         only_main: q.only_main.unwrap_or(true),
         chunks: q.chunks.unwrap_or(false),
         max_bytes: None,
-        timeout_ms: None,
-        ignore_robots: None,
-        headers: HashMap::new(),
-        include_tags: Vec::new(),
-        exclude_tags: Vec::new(),
-        if_none_match: None,
-        if_modified_since: None,
-        watch_id: None,
+        ..Default::default()
     };
     fetch_post(State(state), headers, Json(req)).await
 }
@@ -625,12 +883,7 @@ async fn batch_post(
                         max_bytes: None,
                         timeout_ms: None,
                         ignore_robots: ignore,
-                        headers: HashMap::new(),
-                        include_tags: Vec::new(),
-                        exclude_tags: Vec::new(),
-                        if_none_match: None,
-                        if_modified_since: None,
-                        watch_id: None,
+                        ..Default::default()
                     };
                     let line = match fetch_doc(&s, &fr).await {
                         Ok((doc, elapsed_ms, _)) => {
@@ -699,12 +952,7 @@ async fn batch_post(
                     max_bytes: None,
                     timeout_ms: None,
                     ignore_robots: ignore,
-                    headers: HashMap::new(),
-                    include_tags: Vec::new(),
-                    exclude_tags: Vec::new(),
-                    if_none_match: None,
-                    if_modified_since: None,
-                    watch_id: None,
+                    ..Default::default()
                 };
                 Some((url, fetch_doc(&s, &fr).await))
             });
@@ -1159,12 +1407,7 @@ async fn search_post(
                         max_bytes: Some(max_bytes),
                         timeout_ms: None,
                         ignore_robots: None,
-                        headers: HashMap::new(),
-                        include_tags: Vec::new(),
-                        exclude_tags: Vec::new(),
-                        if_none_match: None,
-                        if_modified_since: None,
-                        watch_id: None,
+                        ..Default::default()
                     };
                     match fetch_doc(&s, &fr).await {
                         Ok((d, _, _)) => {
@@ -1217,12 +1460,7 @@ async fn search_post(
                     max_bytes: Some(max_bytes),
                     timeout_ms: None,
                     ignore_robots: None,
-                    headers: HashMap::new(),
-                    include_tags: Vec::new(),
-                    exclude_tags: Vec::new(),
-                    if_none_match: None,
-                    if_modified_since: None,
-                    watch_id: None,
+                    ..Default::default()
                 };
                 (
                     idx,
@@ -1483,5 +1721,101 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_crawl(&client, "http://127.0.0.1/a", &too_many).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_and_watch_auto_reject_local_and_non_http_urls() {
+        let app = router(state());
+        for (path, url) in [
+            ("/fetch", "/etc/passwd"),
+            ("/fetch", "file:///etc/passwd"),
+            ("/fetch", "relative/path.html"),
+            ("/fetch", "https:///missing-host"),
+            ("/fetch", "ftp://example.com/file"),
+            ("/watch", "/etc/passwd"),
+        ] {
+            let body = serde_json::json!({ "url": url, "tier": "http" }).to_string();
+            let req = Request::post(path)
+                .header(header::AUTHORIZATION, "Bearer good")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {url}");
+            let payload: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(payload["code"], "invalid_input", "{path} {url}: {payload}");
+        }
+    }
+
+    #[test]
+    fn auto_opts_clamp_timeout_and_validate_headers() {
+        let cfg = FetchConfig::default();
+        let req = FetchReq {
+            url: "https://example.com".into(),
+            timeout_ms: Some(u64::MAX),
+            mode: ExtractMode::Full,
+            headers: HashMap::from([("X-Custom".into(), "ok".into())]),
+            ..Default::default()
+        };
+        let opts = auto_opts_from_req(&cfg, &req).unwrap();
+        assert_eq!(opts.timeout_ms, 60_000);
+        assert_eq!(opts.format, OutputFormat::Html);
+        assert_eq!(opts.headers, vec![("X-Custom".into(), "ok".into())]);
+
+        let low = FetchReq {
+            timeout_ms: Some(1),
+            ..req.clone()
+        };
+        assert_eq!(auto_opts_from_req(&cfg, &low).unwrap().timeout_ms, 500);
+
+        let bad_hdr = FetchReq {
+            headers: HashMap::from([("Host".into(), "evil.example".into())]),
+            ..req
+        };
+        assert!(auto_opts_from_req(&cfg, &bad_hdr).is_err());
+    }
+
+    #[test]
+    fn report_to_doc_populates_sha_raw_chunks_and_meta() {
+        let report = AutoReport {
+            ok: true,
+            url: "https://example.com/a".into(),
+            final_url: Some("https://example.com/b".into()),
+            status: Some(200),
+            title: "Title".into(),
+            markdown: "# Heading\n\nBody text.".into(),
+            html: Some("<h1>Heading</h1><p>Body text.</p>".into()),
+            description: Some("Desc".into()),
+            author: Some("Auth".into()),
+            published_at: Some("2026-01-01".into()),
+            modified_at: Some("2026-01-02".into()),
+            canonical_url: Some("https://example.com/b".into()),
+            language: Some("en".into()),
+            site_name: Some("Example".into()),
+            ..Default::default()
+        };
+        let doc = report_to_doc(report, ExtractMode::Full, true);
+        assert_eq!(doc.url, "https://example.com/b");
+        assert_eq!(
+            doc.sha256,
+            rc_engine::doc::sha256_hex(doc.content.as_bytes())
+        );
+        assert_eq!(
+            doc.raw.as_deref(),
+            Some("<h1>Heading</h1><p>Body text.</p>")
+        );
+        assert!(!doc.chunks.is_empty());
+        assert_eq!(doc.meta.status, Some(200));
+        assert_eq!(doc.meta.content_type.as_deref(), Some("text/html"));
+        assert_eq!(doc.meta.title.as_deref(), Some("Title"));
+        assert_eq!(doc.meta.description.as_deref(), Some("Desc"));
+        assert_eq!(doc.meta.author.as_deref(), Some("Auth"));
+        assert_eq!(doc.meta.published.as_deref(), Some("2026-01-01"));
+        assert_eq!(doc.meta.modified.as_deref(), Some("2026-01-02"));
+        assert_eq!(doc.meta.canonical.as_deref(), Some("https://example.com/b"));
+        assert_eq!(doc.meta.lang.as_deref(), Some("en"));
+        assert_eq!(doc.meta.site_name.as_deref(), Some("Example"));
     }
 }

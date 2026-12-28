@@ -43,6 +43,19 @@ impl LlmConfig {
     }
 }
 
+/// Returns true when `url`'s host is a name or a globally routable address.
+fn host_is_public(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => crate::net::is_public_ip(std::net::IpAddr::V4(addr)),
+        Some(url::Host::Ipv6(addr)) => crate::net::is_public_ip(std::net::IpAddr::V6(addr)),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host != "localhost" && !host.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
 /// Calls an OpenAI-compatible `/chat/completions` endpoint in JSON mode.
 pub async fn extract_with_llm(
     client: &reqwest::Client,
@@ -77,9 +90,11 @@ pub async fn extract_with_llm(
         ]
     });
     let mut endpoint = format!("{}/chat/completions", cfg.base_url);
-    let origin = reqwest::Url::parse(&endpoint)
-        .map_err(|_| Error::InvalidInput("invalid LLM endpoint URL".into()))?
-        .origin();
+    let endpoint_url = reqwest::Url::parse(&endpoint)
+        .map_err(|_| Error::InvalidInput("invalid LLM endpoint URL".into()))?;
+    let origin = endpoint_url.origin();
+    // A loopback endpoint (local Ollama/vLLM) may only redirect within its origin.
+    let local_endpoint = !host_is_public(&endpoint_url);
     let mut send_key = true;
     let mut resp = None;
     for _ in 0..=3 {
@@ -105,6 +120,18 @@ pub async fn extract_with_llm(
             if !matches!(next.scheme(), "http" | "https") {
                 return Err(Error::RedirectLimit(
                     "LLM redirect to a non-HTTP(S) URL".into(),
+                ));
+            }
+            if local_endpoint {
+                // Otherwise a local endpoint could redirect the call at metadata.
+                if next.origin() != origin {
+                    return Err(Error::RedirectLimit(
+                        "LLM redirect left the local endpoint origin".into(),
+                    ));
+                }
+            } else if crate::net::validate_public_url(next.as_str()).is_err() {
+                return Err(Error::RedirectLimit(
+                    "LLM redirect to a non-public URL".into(),
                 ));
             }
             // Once the chain leaves the configured origin, the key stays stripped.
@@ -190,14 +217,43 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_key_stays_on_the_configured_origin() {
+        // A loopback endpoint may not be redirected to another origin at all.
         let other = serve(axum::Router::new().route("/chat/completions", post(echo_auth))).await;
         let base = serve(redirect_to(format!("{other}/chat/completions"))).await;
-        assert_eq!(run(base).await.unwrap(), json!({ "auth": false }));
+        assert!(matches!(run(base).await, Err(Error::RedirectLimit(_))));
 
         let base = serve(redirect_to("/moved".into()).route("/moved", post(echo_auth))).await;
         assert_eq!(run(base).await.unwrap(), json!({ "auth": true }));
 
         let base = serve(redirect_to("file:///etc/passwd".into())).await;
         assert!(matches!(run(base).await, Err(Error::RedirectLimit(_))));
+    }
+
+    #[tokio::test]
+    async fn local_endpoint_cannot_redirect_at_metadata_or_arbitrary_hosts() {
+        for target in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://localhost:1/chat/completions",
+        ] {
+            let base = serve(redirect_to(target.into())).await;
+            assert!(
+                matches!(run(base).await, Err(Error::RedirectLimit(_))),
+                "{target} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_host_classification_prefers_public_names() {
+        let public = |raw: &str| host_is_public(&reqwest::Url::parse(raw).expect("url"));
+        assert!(public("https://api.openai.com"));
+        assert!(public("https://8.8.8.8/v1"));
+        assert!(!public("http://127.0.0.1:11434"));
+        assert!(!public("http://localhost:8000"));
+        assert!(!public("http://ollama.localhost:11434"));
+        assert!(!public("http://169.254.169.254"));
+        assert!(!public("http://10.1.2.3"));
+        assert!(!public("http://[::1]:11434"));
     }
 }

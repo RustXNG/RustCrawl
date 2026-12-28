@@ -103,6 +103,48 @@ pub async fn extract_pdf_document(
 ) -> Result<Document> {
     let t0 = Instant::now();
     let cap = max_bytes.clamp(256, MAX_PDF_TEXT_BYTES);
+    match crate::pdf_native::extract_pdf_native(bytes) {
+        Ok(out) => {
+            let mut content = out.markdown;
+            let mut truncated = false;
+            if content.len() > cap {
+                content.truncate(utf8_cut(content.as_bytes(), cap));
+                truncated = true;
+            }
+            let fp = rc_native::xxh64(content.as_bytes(), 0);
+            let sh = rc_native::simhash64(content.as_bytes());
+            let chunks = if include_chunks {
+                chunk_markdown(&content, 512, 64)
+            } else {
+                Vec::new()
+            };
+            return Ok(Document {
+                url: url.to_string(),
+                content,
+                raw: None,
+                meta: Meta {
+                    title: (!out.title.is_empty()).then_some(out.title),
+                    author: (!out.author.is_empty()).then_some(out.author),
+                    content_type: Some("application/pdf".into()),
+                    ..Default::default()
+                },
+                links: Vec::new(),
+                follow_links: Vec::new(),
+                json_ld: Vec::new(),
+                chunks,
+                xxh64: format!("{fp:016x}"),
+                simhash64: format!("{sh:016x}"),
+                sha256: sha256_hex(bytes),
+                spa_hint: false,
+                truncated,
+                parse_us: t0.elapsed().as_micros() as u64,
+                meta_refresh: None,
+            });
+        }
+        Err(crate::pdf_native::PdfError::UnsupportedEncoding(_)) => {}
+        Err(e) => return Err(Error::ParseLimit(e.to_string())),
+    }
+
     let mut command = Command::new("pdftotext");
     command.args(["-layout", "-enc", "UTF-8", "-", "-"]);
     let (read_res, status) = run_extractor(command, bytes, cap, PDF_TIMEOUT).await?;

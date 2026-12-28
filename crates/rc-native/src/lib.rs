@@ -199,9 +199,13 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        pub(crate) fn rc_asm_scan_marks(buf: *const u8, len: usize) -> u32;
+        pub(crate) fn rc_asm_weigh_utf8(buf: *const u8, len: usize, chars: *mut usize) -> u64;
+        pub(crate) fn rc_asm_word_count(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_find_byte(buf: *const u8, len: usize, needle: u8) -> usize;
         pub(crate) fn rc_asm_find_html_delim(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_find_text_break(buf: *const u8, len: usize) -> usize;
+        pub(crate) fn rc_asm_find_json_escape(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_find_prose_special(buf: *const u8, len: usize) -> usize;
         pub(crate) fn rc_asm_ascii_lower(src: *const u8, len: usize, dst: *mut u8);
         pub(crate) fn rc_asm_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
@@ -280,13 +284,12 @@ fn parse_document(
         }
         let d = &guard.0;
         let links_raw = ffi::buf_as_str(&d.links);
-        let links = links_raw
-            .lines()
-            .filter_map(|line| {
-                let (nf, href) = line.split_once('\t')?;
-                Some((nf == "1", href.to_string()))
-            })
-            .collect();
+        let mut links = Vec::with_capacity(links_raw.bytes().filter(|&b| b == b'\n').count());
+        for line in links_raw.lines() {
+            if let Some((nf, href)) = line.split_once('\t') {
+                links.push((nf == "1", href.to_string()));
+            }
+        }
         let json_ld_raw = ffi::buf_as_str(&d.json_ld);
         let json_ld = json_ld_raw
             .split('\x1e')
@@ -399,6 +402,16 @@ pub fn strip_html_fast(html: &str, max_bytes: usize) -> (String, bool) {
     scalar_strip_html(html, max_bytes)
 }
 
+/// Converts `bytes` into a `String` using SIMD UTF-8 validation.
+pub fn vec_into_utf8(bytes: Vec<u8>) -> Result<String, Vec<u8>> {
+    if simdutf8::basic::from_utf8(&bytes).is_ok() {
+        // SAFETY: `simdutf8::basic::from_utf8` verified valid UTF-8 across the full slice.
+        Ok(unsafe { String::from_utf8_unchecked(bytes) })
+    } else {
+        Err(bytes)
+    }
+}
+
 #[inline]
 pub fn find_byte(buf: &[u8], needle: u8) -> usize {
     #[cfg(rc_has_native_kernels)]
@@ -431,6 +444,17 @@ pub fn find_text_break(buf: &[u8]) -> usize {
     buf.iter()
         .position(|&b| matches!(b, b'<' | b'&' | 0))
         .unwrap_or(buf.len())
+}
+
+/// Returns the index of the first byte in `buf` that requires JSON escaping.
+#[inline]
+pub fn find_json_escape(buf: &[u8]) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        return unsafe { ffi::rc_asm_find_json_escape(buf.as_ptr(), buf.len()) };
+    }
+    fallback::find_json_escape(buf)
 }
 
 #[inline]
@@ -481,13 +505,19 @@ pub fn hamming64(a: u64, b: u64) -> u32 {
 }
 
 #[inline]
-pub fn xxh64(buf: &[u8], seed: u64) -> u64 {
+pub(crate) fn xxh64_with(buf: &[u8], seed: u64, native: bool) -> u64 {
     #[cfg(rc_has_native_kernels)]
-    if native_active() {
+    if native {
         // SAFETY: `buf` is valid for `buf.len()` bytes.
         return unsafe { ffi::rc_c_xxh64(buf.as_ptr(), buf.len(), seed) };
     }
+    let _ = native;
     scalar_xxh64(buf, seed)
+}
+
+#[inline]
+pub fn xxh64(buf: &[u8], seed: u64) -> u64 {
+    xxh64_with(buf, seed, native_active())
 }
 
 #[inline]
@@ -532,6 +562,9 @@ pub mod scalar {
         buf.iter()
             .position(|&b| matches!(b, b'<' | b'&' | 0))
             .unwrap_or(buf.len())
+    }
+    pub fn find_json_escape(buf: &[u8]) -> usize {
+        fallback::find_json_escape(buf)
     }
     pub fn find_prose_special(buf: &[u8]) -> usize {
         buf.iter()
@@ -1601,6 +1634,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn find_json_escape_matches_scalar_all_bytes_and_offsets() {
+        for len in 0usize..=288 {
+            let clean = vec![b'a'; len];
+            assert_eq!(find_json_escape(&clean), len, "clean len={len}");
+            assert_eq!(scalar::find_json_escape(&clean), len);
+        }
+
+        // Verify all 256 byte values at every boundary/unrolled offset and length up to 288.
+        let mut buf = vec![b'x'; 288];
+        for len in 1usize..=288 {
+            for pos in 0..len {
+                for byte in 0u8..=255 {
+                    buf[pos] = byte;
+                    let got = find_json_escape(&buf[..len]);
+                    let want = scalar::find_json_escape(&buf[..len]);
+                    assert_eq!(got, want, "len={len} pos={pos} byte={byte:#04x}");
+                    buf[pos] = b'x';
+                }
+            }
+        }
+    }
+
     #[cfg(rc_has_native_kernels)]
     #[test]
     fn news_article_keeps_main_content_and_drops_boilerplate() {
@@ -2055,3 +2111,468 @@ mod tests {
         assert_eq!(skipped.markdown, "abc");
     }
 }
+
+/// Returns flags for non-ASCII, NUL, CR, `$R`, and ESC in bits 0 through 4.
+pub fn scan_marks(buf: &[u8]) -> u32 {
+    #[cfg(rc_has_native_kernels)]
+    if native_active() {
+        // SAFETY: The kernel reads only the supplied slice.
+        return unsafe { ffi::rc_asm_scan_marks(buf.as_ptr(), buf.len()) };
+    }
+    fallback::scan_marks(buf)
+}
+
+#[inline]
+pub(crate) fn weigh_utf8_with(buf: &[u8], native: bool) -> (usize, usize) {
+    #[cfg(rc_has_native_kernels)]
+    if native {
+        let mut chars = 0;
+        // SAFETY: The slice and writable count remain alive throughout the call.
+        let weight = unsafe { ffi::rc_asm_weigh_utf8(buf.as_ptr(), buf.len(), &mut chars) };
+        return (weight as usize, chars);
+    }
+    let _ = native;
+    fallback::weigh_utf8(buf)
+}
+
+/// Returns byte-based visual weight and visible UTF-8 character count.
+pub fn weigh_utf8(buf: &[u8]) -> (usize, usize) {
+    weigh_utf8_with(buf, native_active())
+}
+
+#[inline]
+pub(crate) fn word_count_with(buf: &[u8], native: bool) -> usize {
+    #[cfg(rc_has_native_kernels)]
+    if native {
+        // SAFETY: The kernel reads only the supplied slice.
+        return unsafe { ffi::rc_asm_word_count(buf.as_ptr(), buf.len()) };
+    }
+    let _ = native;
+    fallback::word_count(buf)
+}
+
+/// Counts alphanumeric runs and one word per pair of wide lead bytes.
+pub fn word_count(buf: &[u8]) -> usize {
+    word_count_with(buf, native_active())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn native_and_portable_dom_distill_parity_across_tags_and_vocab() {
+        let mut pages: Vec<(&str, String)> = Vec::new();
+        // Exercise 1..10 byte tags, mixed case, custom tags, void/raw tags, and vocab edge cases.
+        pages.push((
+            "news/vocab-edges",
+            concat!(
+                "<html><head><title>T &amp; V</title><style>.x{}</style>",
+                "<script>if(a<b && c>d) { var s='</style>'; }</script></head>",
+                "<body><nav class='navbar sr-only'><a href='/nav'>Nav</a></nav>",
+                "<main><ARTICLE class='article 123 body post-content'><h1>Main Title</h1>",
+                "<div class='has-sidebar no-banner with-comments js-modal hide-footer'>",
+                "<p class='articleBody storyText'>Primary prose paragraph with enough words ",
+                "to exceed thresholds and test vocabulary camelCase and numeric tokens like ",
+                "post123 item2card foo42bar.</p></div>",
+                "<div class='MyCustomAddToCartBtn'>Buy</div>",
+                "<div class='visually-hidden-text'>Hidden note</div>",
+                "<BLOCKQUOTE class='quote'><p>Quoted wisdom inside blockquote.</p></BLOCKQUOTE>",
+                "<FIGURE><IMG src='/x.png' alt='pic'><FIGCAPTION>Caption</FIGCAPTION></FIGURE>",
+                "<annotation>Math note</annotation>",
+                "<svg><svg><path d='M0 0'/></svg><g></g></svg>",
+                "<textarea><a href='/bad'>ignored</a></textarea>",
+                "<iframe src='/f'>fallback</iframe>",
+                "<my-widget class='promo_banner'>Widget</my-widget>",
+                "<div id='author-bio' class='authorbox'>Bio links <a href='/a'>A</a> <a href='/b'>B</a></div>",
+                "</ARTICLE></main></body></html>"
+            )
+            .to_string(),
+        ));
+
+        // Repeat >32B and <=32B class lists across pages to exercise both caches and generation++.
+        let long_classes = "flex items-center justify-between px-4 py-2 bg-white text-gray-900 shadow-sm rounded-lg";
+        let short_classes = [
+            "btn",
+            "card",
+            "nav",
+            "footer",
+            "sidebar",
+            "comments",
+            "promo",
+            "buynow",
+            "article body",
+            "post content",
+            "article --- body",
+            "ARTICLE 123 BODY",
+            "add-to-cart",
+            "AddToCart",
+            "sronly",
+            "print-only",
+            "authorbox",
+            "main-content",
+            "entry-content",
+            "has-sidebar",
+            "no-comments",
+            "without-footer",
+        ];
+        for idx in 0..24 {
+            let cls = short_classes[idx % short_classes.len()];
+            pages.push((
+                "articles/cache-test",
+                format!(
+                    "<html><body><main><h1>Page {idx}</h1>\
+                     <div class='{long_classes}'>\
+                     <p class='{cls}' id='{cls}'>Paragraph {idx} with substantive content for distillation testing across pages.</p>\
+                     </div></main></body></html>"
+                ),
+            ));
+        }
+        // Exercise every known HTML tag name in lowercase and uppercase.
+        let mut all_tags = String::from("<html><body><main>");
+        for t in [
+            "a",
+            "address",
+            "annotation",
+            "area",
+            "article",
+            "aside",
+            "audio",
+            "b",
+            "base",
+            "blockquote",
+            "body",
+            "br",
+            "button",
+            "canvas",
+            "cite",
+            "code",
+            "col",
+            "datalist",
+            "dd",
+            "del",
+            "details",
+            "dialog",
+            "div",
+            "dl",
+            "dt",
+            "em",
+            "embed",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "head",
+            "header",
+            "hr",
+            "html",
+            "i",
+            "iframe",
+            "img",
+            "input",
+            "keygen",
+            "label",
+            "li",
+            "link",
+            "main",
+            "math",
+            "menu",
+            "meta",
+            "nav",
+            "noscript",
+            "object",
+            "ol",
+            "option",
+            "p",
+            "param",
+            "pre",
+            "rp",
+            "s",
+            "script",
+            "search",
+            "section",
+            "select",
+            "small",
+            "source",
+            "span",
+            "strong",
+            "style",
+            "sup",
+            "svg",
+            "table",
+            "td",
+            "template",
+            "textarea",
+            "th",
+            "time",
+            "title",
+            "tr",
+            "track",
+            "ul",
+            "video",
+            "wbr",
+        ] {
+            let up = t.to_ascii_uppercase();
+            all_tags.push_str(&format!("<{t} class='c-{t}'></{t}><{up}>x</{up}>"));
+        }
+        all_tags.push_str("</main></body></html>");
+        pages.push(("articles/all-tags", all_tags));
+
+        for (path, html) in &pages {
+            #[allow(unused_variables, unused_mut)]
+            let url = format!("https://example.org/{path}");
+            #[allow(unused_variables, unused_mut)]
+            let (mut p_nodes, p_attrs) = fallback::dom::parse(html);
+            #[cfg(rc_has_native_kernels)]
+            if native_active() {
+                #[repr(C)]
+                struct Arena {
+                    nodes: *mut dom::Node,
+                    attrs: *mut dom::Attr,
+                    len: usize,
+                    cap: usize,
+                    nattrs: usize,
+                    acap: usize,
+                }
+                unsafe extern "C" {
+                    fn rc_dom_parse(src: *const u8, len: usize, out: *mut Arena) -> i32;
+                    fn rc_dom_free(arena: *mut Arena);
+                    fn rc_dom_distill(
+                        src: *const u8,
+                        decoded: *const u8,
+                        split: usize,
+                        attrs: *const dom::Attr,
+                        nodes: *mut dom::Node,
+                        len: usize,
+                        facts: *const dom::Fact,
+                        signals: *const dom::Signals,
+                        keep_all: i32,
+                        root: *mut u32,
+                        whole: *mut u8,
+                    ) -> i32;
+                }
+                let mut arena = std::mem::MaybeUninit::<Arena>::uninit();
+                let rc = unsafe { rc_dom_parse(html.as_ptr(), html.len(), arena.as_mut_ptr()) };
+                assert_eq!(rc, 0);
+                let mut arena = unsafe { arena.assume_init() };
+                let n_nodes = unsafe { std::slice::from_raw_parts_mut(arena.nodes, arena.len) };
+                let n_attrs = if arena.nattrs == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(arena.attrs, arena.nattrs) }
+                };
+                assert_eq!(n_nodes.len(), p_nodes.len(), "node len mismatch on {path}");
+                assert_eq!(n_attrs.len(), p_attrs.len(), "attr len mismatch on {path}");
+                assert_eq!(
+                    n_nodes[0].traits & 1,
+                    1,
+                    "missing pre-scanned marker on {path}"
+                );
+                for (idx, (nn, pn)) in n_nodes.iter().zip(p_nodes.iter()).enumerate() {
+                    assert_eq!(nn.tag_id, pn.tag_id, "tag_id mismatch at {idx} on {path}");
+                    assert_eq!(nn.bits, pn.bits, "bits mismatch at {idx} on {path}");
+                    assert_eq!(nn.kind, pn.kind, "kind mismatch at {idx} on {path}");
+                    assert_eq!(nn.parent, pn.parent, "parent mismatch at {idx} on {path}");
+                    assert_eq!(nn.end, pn.end, "end mismatch at {idx} on {path}");
+                    assert_eq!(nn.first, pn.first, "first mismatch at {idx} on {path}");
+                    assert_eq!(nn.count, pn.count, "count mismatch at {idx} on {path}");
+                    assert_eq!(nn.rank, pn.rank, "rank mismatch at {idx} on {path}");
+                }
+                // Verify rc_dom_distill parity against fallback::dom::distill on identical facts.
+                let facts: Vec<dom::Fact> = n_nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, node)| {
+                        let mut flags = 0u32;
+                        if node.tag_id == dom::table::TAG_NAV {
+                            flags |= dom::table::F_NAV;
+                        }
+                        if node.tag_id == dom::table::TAG_MAIN {
+                            flags |= dom::table::F_MAIN | dom::table::F_IN_CONTENT;
+                        }
+                        if node.tag_id == dom::table::TAG_ARTICLE {
+                            flags |= dom::table::F_ARTICLE | dom::table::F_IN_CONTENT;
+                        }
+                        if node.tag_id == dom::table::TAG_H1 {
+                            flags |= dom::table::F_H1 | dom::table::F_HEADING;
+                        }
+                        if node.tag_id == dom::table::TAG_P || node.tag_id == dom::table::TAG_DIV {
+                            flags |= dom::table::F_BLOCK;
+                        }
+                        if node.tag_id == dom::table::TAG_A {
+                            flags |= dom::table::F_LINK;
+                        }
+                        let weight = if node.kind != 0 {
+                            node.data.len.saturating_add((idx as u32) & 31)
+                        } else {
+                            0
+                        };
+                        dom::Fact { flags, weight }
+                    })
+                    .collect();
+                let sig = dom::Signals {
+                    path: if path.starts_with("news/") { 0 } else { -1 },
+                    ..Default::default()
+                };
+                let mut n_root = 0u32;
+                let mut n_whole = 0u8;
+                let n_kind = unsafe {
+                    rc_dom_distill(
+                        html.as_ptr(),
+                        std::ptr::null(),
+                        html.len(),
+                        n_attrs.as_ptr(),
+                        n_nodes.as_mut_ptr(),
+                        n_nodes.len(),
+                        facts.as_ptr(),
+                        &sig,
+                        0,
+                        &mut n_root,
+                        &mut n_whole,
+                    )
+                };
+                let (p_kind, p_root, p_whole) = fallback::dom::distill(
+                    dom::Source::from(html.as_str()),
+                    &p_attrs,
+                    &mut p_nodes,
+                    &facts,
+                    &sig,
+                    false,
+                );
+                assert_eq!(n_kind, p_kind, "distill kind mismatch on {path}");
+                assert_eq!(n_root as usize, p_root, "distill root mismatch on {path}");
+                assert_eq!(n_whole != 0, p_whole, "distill whole mismatch on {path}");
+                for (idx, (nn, pn)) in n_nodes.iter().zip(p_nodes.iter()).enumerate() {
+                    assert_eq!(nn.drop, pn.drop, "drop mismatch at {idx} on {path}");
+                }
+                unsafe { rc_dom_free(&mut arena) };
+            }
+            let d = distill_html(
+                html,
+                &DistillOpts {
+                    url,
+                    keep_title: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(d.parsed.tag_count > 0);
+        }
+    }
+
+    #[test]
+    fn vec_into_utf8_validates_ascii_multibyte_and_invalid_bytes() {
+        let ascii = b"hello world ".repeat(8);
+        assert_eq!(
+            vec_into_utf8(ascii.clone()).unwrap(),
+            String::from_utf8(ascii).unwrap()
+        );
+
+        let multibyte = "大阪の天気 速報 🚀 café ".repeat(6).into_bytes();
+        assert_eq!(
+            vec_into_utf8(multibyte.clone()).unwrap(),
+            String::from_utf8(multibyte).unwrap()
+        );
+
+        let mut invalid = b"prefix valid ascii ".repeat(5);
+        invalid.extend_from_slice(&[0xff, 0xfe, 0x80]);
+        invalid.extend_from_slice(b" suffix");
+        let err = vec_into_utf8(invalid.clone()).unwrap_err();
+        assert_eq!(err, invalid);
+
+        let truncated = vec![0xe3, 0x81];
+        assert_eq!(vec_into_utf8(truncated.clone()).unwrap_err(), truncated);
+    }
+
+    #[test]
+    fn scan_boundaries() {
+        assert_eq!(scan_marks(b"\x80\0\r$R\x1b"), 31);
+        assert_eq!(weigh_utf8("A 日　".as_bytes()), (9, 3));
+        assert_eq!(word_count("one-two 緑茶の話です".as_bytes()), 5);
+        let mut bytes = [0u8; 288];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = i.wrapping_mul(53) as u8;
+        }
+        for start in 0..32 {
+            for len in 0..=256 {
+                let input = &bytes[start..start + len];
+                assert_eq!(scan_marks(input), fallback::scan_marks(input));
+                assert_eq!(weigh_utf8(input), fallback::weigh_utf8(input));
+                assert_eq!(word_count(input), fallback::word_count(input));
+            }
+        }
+        for i in 0..96 {
+            let mut bytes = [b'a'; 99];
+            bytes[i..i + 3].copy_from_slice("　".as_bytes());
+            assert_eq!(weigh_utf8(&bytes), (99, 97));
+            bytes[i..i + 2].copy_from_slice(b"$R");
+            assert_eq!(scan_marks(&bytes), 9);
+        }
+    }
+}
+
+mod dom;
+pub use dom::{distill_html, select_html};
+pub mod js_sandbox;
+pub use js_sandbox::{
+    JsFetchOutcome, JsRunOpts, JsRunResult, JsSandboxError, JsSubResponse, js_sandbox_available,
+    run_js_sandbox,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PageType {
+    #[default]
+    Article,
+    Documentation,
+    Service,
+    Forum,
+    Collection,
+    Listing,
+    Product,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DistillDefect {
+    #[default]
+    None,
+    Empty,
+    Thin,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DistillOpts {
+    /// Omits collected links while preserving rendered destinations.
+    pub skip_links: bool,
+    pub url: String,
+    pub plain_text: bool,
+    pub keep_title: bool,
+    pub keep_all: bool,
+    /// Limits output bytes. Zero uses the 4 MiB default.
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DistilledHtml {
+    pub parsed: ParsedHtml,
+    pub page_type: PageType,
+    pub defect: DistillDefect,
+    pub visible_chars: usize,
+    pub visible_weight: usize,
+    pub heading_count: usize,
+    pub repeated_words: usize,
+    pub is_remnant: bool,
+    pub is_whole: bool,
+}
+
+#[cfg(test)]
+mod distill_tests;

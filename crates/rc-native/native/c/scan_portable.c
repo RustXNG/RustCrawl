@@ -70,6 +70,30 @@ size_t rc_asm_find_text_break(const uint8_t *buf, size_t len) {
     return i;
 }
 
+size_t rc_asm_find_json_escape(const uint8_t *buf, size_t len) {
+    size_t i = 0;
+#ifdef __aarch64__
+    if (len >= 16) {
+        uint8x16_t c_ctl = vdupq_n_u8(0x1f);
+        uint8x16_t c_qt = vdupq_n_u8('"');
+        uint8x16_t c_bs = vdupq_n_u8('\\');
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t v = vld1q_u8(buf + i);
+            uint8x16_t m = vorrq_u8(
+                vcleq_u8(v, c_ctl),
+                vorrq_u8(vceqq_u8(v, c_qt), vceqq_u8(v, c_bs)));
+            if (vmaxvq_u8(m) != 0) {
+                return i + neon_first_nonzero_byte(m);
+            }
+        }
+    }
+#endif
+    while (i < len && buf[i] >= 0x20 && buf[i] != '"' && buf[i] != '\\') {
+        ++i;
+    }
+    return i;
+}
+
 size_t rc_asm_find_prose_special(const uint8_t *buf, size_t len) {
     size_t i = 0;
 #ifdef __aarch64__
@@ -285,4 +309,40 @@ void rc_asm_simhash_acc64(int32_t acc[64], uint64_t h) {
         acc[b] += ((h >> b) & 1ULL) ? 1 : -1;
     }
 #endif
+}
+
+uint32_t rc_asm_scan_marks(const uint8_t *buf, size_t len) {
+    uint32_t flags = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = buf[i];
+        flags |= (b >= 128) | ((b == 0) << 1) | ((b == 13) << 2) |
+                 ((b == '$' && i + 1 < len && buf[i + 1] == 'R') << 3) | ((b == 27) << 4);
+    }
+    return flags;
+}
+
+uint64_t rc_asm_weigh_utf8(const uint8_t *buf, size_t len, size_t *out_chars) {
+    uint64_t weight = 0;
+    size_t chars = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = buf[i];
+        chars += (b > 32 && b < 128) || b >= 192;
+        weight += (b > 32) + (b >= 192) + (b >= 227);
+        if (b == 227 && len - i >= 3 && buf[i + 1] == 128 && buf[i + 2] == 128) weight -= 2;
+    }
+    *out_chars = chars;
+    return weight;
+}
+
+size_t rc_asm_word_count(const uint8_t *buf, size_t len) {
+    size_t words = 0, wide = 0;
+    int prev = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = buf[i];
+        int letter = b >= 128 || (b >= '0' && b <= '9') || ((b | 32) >= 'a' && (b | 32) <= 'z');
+        words += letter && !prev && b < 227;
+        wide += b >= 227;
+        prev = letter;
+    }
+    return words + wide / 2;
 }
