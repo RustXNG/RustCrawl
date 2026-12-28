@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026.12.29
+
+### Native Engine & Embedded JS Sandbox (`rustcrawl-native`)
+- Added a flat-arena C11/SWAR/AVX2 DOM distillation engine (`distill_html`) with 7-way page classification, restore-on-regression pruning, native CSS selector engine, persistent thread-local small-string vocabulary cache, 512-slot SWAR tag lookup, O(1) close-tag rejection with depth bounds (512), and byte-identical pure-Rust portable fallback (`portable_dom.rs`)
+- Added 4×32-byte AVX2 `find_html_delim`, `find_text_break`, and `find_json_escape` kernels alongside `scan_marks`, `weigh_utf8`, `word_count`, and AVX2 `simdutf8` UTF-8 validation (`vec_into_utf8`)
+- Embedded QuickJS-NG (`js-sandbox` feature, enabled by default) with a self-contained C11 micro-DOM, virtual clock, ES module loader, ad/tracker skip list, `pthread_once` bytecode-cached prelude, and strict memory, DOM depth, CSS selector depth/step/length, and wall-clock timeout caps
+
+### Adaptive 5-Tier Pipeline, Documents & Security (`rustcrawl-engine`)
+- Added the unified 5-tier adaptive extraction pipeline (`pipeline.rs`): public site readers (X, Reddit, GitHub, YouTube, Wikipedia, Stack Exchange, Bluesky, HN, npm, JMA, NHK, e-Gov), HTTP with browser identity rotation and embedded SPA/JSON-LD/RSC/Next/Nuxt/frameset/feed recovery, embedded QuickJS-NG sandbox, pure-Rust Chrome CDP + shared Linux daemon, and archive/open-copy fallback
+- Added pure-Rust PDF extraction (`pdf_native.rs`, including table reconstruction, empty-password RC4/AES-128 decryption, CJK/ToUnicode CMap, and scanned-page detection) and pure-Rust Office extraction (`office.rs` for DOCX with footnotes/endnotes, XLSX with GFM/TSV, and PPTX with speaker notes)
+- Added LLM-oriented Markdown slicing (`slice.rs`: `--outline`, `--section`, BM25+phrase `--query`, `--tables` with structured JSON records, `--max-chars`, `--token-budget`, `--wrap-untrusted`, `--fields`) and bundled SQLite WAL caching (`cache.rs`) with `public_only` read/write isolation and symlink-safe `0700`/`0600` paths
+- Added loopback DNS-pinning HTTP/`CONNECT` `EgressProxy` (`egress_proxy.rs`) for Chrome CDP and external SPA rendering (`--disable-quic` / non-proxied UDP disabled), plus strict origin scoping for custom headers, cookies, tokens, and 307/308 POST bodies across redirects
+- Replaced regex hot paths in `embedded.rs` and `judge.rs` with linear `memchr`/`memmem` scanners, optimized `filter.rs`, `doc.rs` chunking, `crawl.rs` cancellation/redirect handling, and shutdown-safe `persist.rs` writes
+- Hardened HTML sanitization, PDF/Office/CSS parsers, WebSocket frame limits, daemon protocol bounds, and cache/profile permissions
+
+### CLI, Server, Firecrawl & MCP (`rustcrawl`)
+- Added `rustcrawl auto`, `rustcrawl map`, and `rustcrawl daemon status|stop` subcommands with streaming NDJSON batch mode, checkpoint resume, atomic writes, typed exit codes (0–6), and AVX2-escaped JSON output
+- Extended `/fetch`, `/health`, and MCP `fetch_page` / `watch_page` with adaptive tier/slicing options, strict remote-URL validation, conditional `304` handling, and cross-site Origin/Referer checks in no-auth loopback API mode
+- Converted `main()` to synchronous startup (building a Tokio runtime only for async subcommands, using `current_thread` on single-core hosts), added `find_json_escape`/`scan_marks`/`weigh_utf8`/`word_count`/`distill_html` to `rustcrawl bench`, and updated `README.md`, `README.ja.md`, and `README.ko.md`
+
 ## 2026.12.28
 
 ### Native Engine & Performance (`rustcrawl-native`)
