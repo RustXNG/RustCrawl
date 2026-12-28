@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.1228.0
+
+### Performance (`rustcrawl`, `rustcrawl-engine`)
+- Lazily initialize `AutoContext` HTTP clients, proxy clients, and SQLite cache so local-file `rustcrawl auto` invocations skip `/etc/ssl/certs` loading and database initialization
+- Right-size Tokio runtimes for CLI subcommands (`current_thread` for single-target/local `auto` and one-shot commands; bounded worker threads for concurrent batches) and reduce tracing initialization overhead
+- Defer native TLS root loading on plain HTTP direct requests, reuse browser header templates, move JSONL serialization outside the output sink lock, and overlap batch HTTP fetching with HTML-to-Markdown extraction
+
+### Release Tooling
+- Adopted `YYYY.MMDD.PATCH` CalVer format (`v2026.1228.0`) for same-day releases in `release.yml`, `docker.yml`, and `rustcrawl update`
+
 ## 2026.12.29
 
 ### Native Engine & Embedded JS Sandbox (`rustcrawl-native`)
