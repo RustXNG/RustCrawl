@@ -63,10 +63,33 @@ jobs:
             echo "tag input is required when dry_run is false" >&2
             exit 1
           fi
-          if ! [[ "$tag" =~ ^v20[0-9]{2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "invalid CalVer tag: $tag" >&2
-            exit 1
-          fi
+          # Enforce YYYY.MMDD.PATCH (M without leading zero for SemVer) on new releases,
+          # while still permitting dry-run validation of legacy vYYYY.M.D workspace versions.
+          TAG="$tag" EVENT_NAME="$EVENT_NAME" DRY_RUN="$DRY_RUN" python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TAG"]
+          dry_run = os.environ["EVENT_NAME"] != "push" and os.environ["DRY_RUN"] == "true"
+          new_re = re.compile(r"^v(20\d{2})\.(1[0-2]|[1-9])(0[1-9]|[12]\d|3[01])\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
+          legacy_re = re.compile(r"^v20\d{2}\.(1[0-2]|[1-9])\.(3[01]|[12]\d|[1-9])(?:-[0-9A-Za-z.-]+)?$")
+
+          m = new_re.match(tag)
+          if m:
+              year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              try:
+                  datetime.date(year, month, day)
+              except ValueError as err:
+                  sys.exit(f"invalid CalVer calendar date in {tag}: {err}")
+          elif dry_run and legacy_re.match(tag):
+              pass
+          else:
+              sys.exit(
+                  f"invalid CalVer tag: {tag} (expected vYYYY.MMDD.PATCH, e.g. v2026.1228.0 or v2027.105.0)"
+              )
+          PY
           expected="v${crate_version}"
           if [ "$tag" != "$expected" ]; then
             echo "tag $tag != Cargo.toml $expected" >&2
