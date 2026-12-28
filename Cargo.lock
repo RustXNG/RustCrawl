@@ -1209,7 +1209,7 @@ checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustcrawl"
-version = "2026.12.28"
+version = "2026.12.29"
 dependencies = [
  "axum",
  "chrono",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "rustcrawl-engine"
-version = "2026.12.28"
+version = "2026.12.29"
 dependencies = [
  "axum",
  "chrono",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "rustcrawl-native"
-version = "2026.12.28"
+version = "2026.12.29"
 dependencies = [
  "simdutf8",
 ]
