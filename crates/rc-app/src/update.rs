@@ -1,5 +1,5 @@
 //! Self-update command (`rustcrawl update [--check] [--from DIR]`).
-//! Uses CalVer tags (`vYYYY.M.D`), SHA-256 verification, or source rebuilds.
+//! Uses CalVer tags (`vYYYY.MMDD.PATCH`, plus legacy `vYYYY.M.D`), SHA-256 verification, or source rebuilds.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -537,6 +537,10 @@ mod tests {
         assert_eq!(cmp("v2026.9.1", "2026.12.1"), Some(Ordering::Less));
         assert_eq!(cmp("2026.12.24.1", "2026.12.24"), Some(Ordering::Greater));
         assert_eq!(cmp("2026.12.24.0", "2026.12.24"), Some(Ordering::Equal));
+        assert_eq!(cmp("2026.1228.0", "2026.12.29"), Some(Ordering::Greater));
+        assert_eq!(cmp("2026.1228.1", "2026.1228.0"), Some(Ordering::Greater));
+        assert_eq!(cmp("2027.105.0", "2026.1231.9"), Some(Ordering::Greater));
+        assert_eq!(cmp("2027.105.0", "2027.105.1"), Some(Ordering::Less));
         assert_eq!(cmp("nightly", "2026.12.24"), None);
     }
 
