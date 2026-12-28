@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Single-pass web crawler and Markdown extractor in Rust, C11, and x86_64 AVX2 assembly. HTTP API, NDJSON/SSE streaming, Firecrawl <code>/v1/*</code> endpoints, and MCP in one binary.
+  Adaptive 5-tier web crawler and content extractor in Rust, C11, and x86_64 AVX2 assembly. CLI (<code>auto</code>, <code>map</code>, <code>daemon</code>), embedded QuickJS-NG sandbox, native PDF/Office parsing, pure-Rust Chrome CDP, HTTP API, NDJSON/SSE streaming, Firecrawl <code>/v1/*</code> endpoints, and MCP in one binary.
 </p>
 
 <p align="center">
@@ -15,10 +15,11 @@
 
 ```bash
 cargo install rustcrawl --locked
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
 rustcrawl serve
 ```
 
-No Redis, Node.js, or headless browser required for static pages. Binds to `http://127.0.0.1:8080` by default.
+Static pages, SPAs (via embedded QuickJS-NG), PDFs, and Office documents (`docx`/`xlsx`/`pptx`) work out of the box with no Redis or Node.js required; Chrome CDP is used only when a page requires a full browser. `rustcrawl serve` binds to `http://127.0.0.1:8080` by default.
 
 <p align="center">
   <picture>
@@ -29,7 +30,26 @@ No Redis, Node.js, or headless browser required for static pages. Binds to `http
 
 ## Examples
 
-### Fetch
+### Adaptive CLI (`auto`, `map`, `daemon`)
+
+```bash
+# 5-tier adaptive extraction: site readers -> HTTP/embedded/PDF/Office -> QuickJS-NG -> Chrome CDP -> archive
+rustcrawl auto https://tokio.rs/tokio/tutorial
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
+rustcrawl auto https://tokio.rs/tokio/tutorial --section "Spawning" --wrap-untrusted
+rustcrawl auto https://tokio.rs/tokio/tutorial --query "spawn join handle" --token-budget 1000
+rustcrawl auto ./report.pdf --tables --json
+rustcrawl auto ./spec.docx --md
+
+# High-throughput streaming NDJSON batch with checkpoint resume
+cat urls.txt | rustcrawl auto --stdin --concurrency 8 --checkpoint done.jsonl
+
+# Discover site URLs and manage the shared Linux Chrome daemon
+rustcrawl map https://tokio.rs --limit 100 --json
+rustcrawl daemon status
+```
+
+### Fetch (HTTP API)
 
 ```bash
 curl -s http://127.0.0.1:8080/fetch \
@@ -134,10 +154,10 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
 
 | Tool | Behavior |
 | --- | --- |
-| `fetch_page` | Markdown, text, or full HTML with metadata, links, and JSON-LD |
+| `fetch_page` | Adaptive extraction (`tier`, `outline`, `section`, `query`, `tables`, `select`, `max_chars`, `token_budget`, `wrap_untrusted`, `archive_fallback`) with metadata, links, and JSON-LD |
 | `discover_site` | Sitemap and seed-link URL enumeration |
 | `crawl_site` | Priority crawl obeying `robots.txt`, `Crawl-delay`, and SimHash64 dedup |
-| `watch_page` | Snapshot comparison with LCS line diff keyed by URL, `only_main`, mode, custom headers, tag filters, and optional `watch_id` |
+| `watch_page` | Snapshot comparison with LCS line diff and `ETag`/`Last-Modified` 304 revalidation |
 | `search_and_read` | RustXNG metasearch with full RustXNG search options, rich response fields, and parallel Markdown extraction |
 
 ## Install
@@ -164,7 +184,7 @@ Point an existing Firecrawl client at `http://127.0.0.1:8080`. All `/v1/*` route
   cargo build --release --locked
   ```
 
-CLI subcommands: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
+CLI subcommands: `auto`, `map`, `daemon`, `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
 
 Update an existing installation with `rustcrawl update` (GitHub Release with mandatory `SHA256SUMS` verification) or `rustcrawl update --from <repo-dir>`.
 
@@ -186,24 +206,22 @@ Update an existing installation with `rustcrawl update` (GitHub Release with man
 <details>
 <summary>Environment variables and security limits</summary>
 
-- `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: optional single or comma-separated Bearer API keys (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header to block DNS rebinding.
+- `RUSTCRAWL_TOKEN` / `RUSTCRAWL_KEYS`: optional single or comma-separated Bearer API keys (SHA-256 constant-time check). When unset, requests must carry a loopback or bind-address `Host` header and must not carry a cross-site `Origin`/`Referer` to block DNS rebinding and blind GET CSRF.
 - `RUSTCRAWL_RATE_LIMIT`: optional per-key / per-IP limit (requests per minute; returns `429` + `Retry-After`).
 - `RUSTCRAWL_TRUST_PROXY_HEADERS` / `--trust-proxy-headers`: opt-in `X-Forwarded-For` rate-limit bucketing (enable only behind a trusted reverse proxy).
 - `RUSTCRAWL_PROXY` / `--proxy`, `RUSTCRAWL_ALLOW_PRIVATE_PROXY` / `--allow-private-proxy`, `RUSTCRAWL_ALLOWED_CIDRS` / `--allow-cidr`: opt-in egress proxy and target CIDR allowlist controls.
 - `RUSTCRAWL_RUNS_FILE`: optional path for atomic `0600` persistence of completed async runs (`/crawl`, `/batch`, `/v1/crawl`, `/v1/batch/scrape` also accept a `webhook` field with `x-rustcrawl-sig: sha256=…` HMAC signing).
-- `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: optional OpenAI-compatible endpoint for `/v1/extract` prompt/schema mode.
+- `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: optional OpenAI-compatible endpoint for `/v1/extract` prompt/schema mode (non-local redirects use DNS-pinned public resolution).
 - `RUSTXNG_URL`: base URL for `/search`, `/v1/search`, and MCP `search_and_read` (uses a dedicated client so loopback/internal hostnames resolve; fetched hit URLs still use the SSRF-pinned client).
 - `RUSTXNG_TOKEN`: optional Bearer token forwarded to `RUSTXNG_URL`.
-- `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) to re-render pages flagged `spa_hint = true` before zero-DOM extraction (bundled script: `tools/renderer.mjs`).
-- PDF responses (`application/pdf` or `%PDF-`) are extracted via `pdftotext` when installed across `/fetch`, `rustcrawl fetch`, `rustcrawl watch`, and `/crawl` / `rustcrawl crawl` (15 s timeout, 4 MiB cap).
-- `chunks: true` applies to HTML (`markdown` and `text`), plain text/JSON/CSV, and PDF responses.
-- `/watch` snapshots key by URL + `only_main` + extraction mode, custom headers, tag filters, and optional `watch_id` so distinct watch configurations stay independent; `/watch` and `/v1/scrape` with `changeTracking` store `ETag` / `Last-Modified` validators for conditional `304` revalidation.
-- Pure-Rust fallback builds (`--no-default-features`) support main-content filtering, metadata, and link extraction, reporting `engine: "zero-dom-rust-fallback"` on `/health`.
-- SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, ORCHIDv2, `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.
-- Redirects are re-validated per hop (max 5). Custom and conditional headers apply on hop 0 only; hop-by-hop headers are stripped.
-- `robots.txt` follows up to 5 validated redirects, caps rule count/pattern/steps, and fails closed on 5xx/unreachable responses.
-- CSV rendering (128 cols), JSON pretty-printing (64 KiB threshold), gzip sitemaps (16 MiB), MCP input lines (4 MiB), runs (16 MiB/run, 128 MiB total), watches (1,024 entries), attributes (256), and parser stack depth (512) are bounded.
-- All `unsafe` FFI is confined to `crates/rc-native` behind runtime CPU checks on x86_64 (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). See [SECURITY.md](SECURITY.md).
+- `RUSTCRAWL_RENDERER_CMD`: optional executable invoked directly (no shell, URL as `argv[1]`) routed through a loopback DNS-pinning egress proxy with `NO_PROXY` cleared (bundled script: `tools/renderer.mjs`).
+- Native pure-Rust PDF (with table reconstruction, CJK/ToUnicode, and empty-password RC4/AES-128 decryption; optional `pdftotext` fallback only for unsupported encodings) and Office (`docx` with footnotes/endnotes, `xlsx` Markdown/TSV, `pptx` with speaker notes) extraction work without external tools.
+- Embedded QuickJS-NG C11 micro-DOM sandbox enforces strict memory, stack, CSS selector, DOM depth, subrequest (`GET`/`HEAD`), and wall-clock limits.
+- Chrome CDP fetches under `--public-only` route browser traffic through an embedded loopback DNS-pinning HTTP/`CONNECT` egress proxy (`--disable-quic`, non-proxied WebRTC UDP disabled, `0700` private profile dir, and same-origin `Fetch.requestPaused` header scoping).
+- SQLite WAL cache (`0700` dir, `0600` files, `O_NOFOLLOW`) isolates `public_only` vs private entries across all 5 tables.
+- SSRF guard pins DNS and blocks non-HTTP(S), credentials, `localhost`, loopback, RFC 1918, CGNAT, link-local, ULA, documentation, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT, 6to4, benchmarking (`2001:2::/48`), ORCHID (`2001:10::/28`, `2001:20::/28`), `3fff::/20`, `5f00::/16`, IPv4-compatible, and IPv4-mapped ranges.
+- Redirects are re-validated per hop (max 5). Custom headers, cookies, `--token-file` credentials, and `307`/`308` POST bodies stay scoped to the exact initial origin.
+- All `unsafe` FFI is confined to `crates/rc-native` behind runtime CPU checks on x86_64 (`AVX2 + FMA + POPCNT + BMI1 + BMI2`). Pure-Rust fallback builds (`--no-default-features`) produce byte-identical DOM distillation output. See [SECURITY.md](SECURITY.md).
 
 </details>
 

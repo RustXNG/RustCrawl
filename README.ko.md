@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Rust, C11, x86_64 AVX2 어셈블리 기반 단일 패스 웹 크롤러 및 Markdown 추출기. 단일 바이너리로 HTTP API, NDJSON/SSE 스트리밍, Firecrawl <code>/v1/*</code> 호환, MCP를 제공합니다.
+  Rust, C11, x86_64 AVX2 어셈블리 기반 5계층 적응형 웹 크롤러 및 콘텐츠 추출기. 단일 바이너리로 <code>auto</code>/<code>map</code>/<code>daemon</code> CLI, 내장 QuickJS-NG 샌드박스, 네이티브 PDF/Office 파싱, 순수 Rust Chrome CDP, HTTP API, NDJSON/SSE 스트리밍, Firecrawl <code>/v1/*</code> 호환, MCP를 제공합니다.
 </p>
 
 <p align="center">
@@ -15,10 +15,11 @@
 
 ```bash
 cargo install rustcrawl --locked
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
 rustcrawl serve
 ```
 
-정적 페이지라면 Redis, Node.js, 헤드리스 브라우저가 필요하지 않습니다. 기본 바인드 주소는 `http://127.0.0.1:8080`입니다.
+정적 페이지, SPA(내장 QuickJS-NG), PDF, Office 문서(`docx`/`xlsx`/`pptx`)를 Redis나 Node.js 없이 바로 처리하며, 전체 브라우저가 필요한 경우에만 Chrome CDP로 에스컬레이션합니다. `rustcrawl serve`의 기본 바인드 주소는 `http://127.0.0.1:8080`입니다.
 
 <p align="center">
   <picture>
@@ -29,7 +30,26 @@ rustcrawl serve
 
 ## 사용 예
 
-### 단일 페이지 가져오기
+### 적응형 CLI (`auto`, `map`, `daemon`)
+
+```bash
+# 5계층 적응 추출: 사이트 리더 -> HTTP/임베디드/PDF/Office -> QuickJS-NG -> Chrome CDP -> 아카이브
+rustcrawl auto https://tokio.rs/tokio/tutorial
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
+rustcrawl auto https://tokio.rs/tokio/tutorial --section "Spawning" --wrap-untrusted
+rustcrawl auto https://tokio.rs/tokio/tutorial --query "spawn join handle" --token-budget 1000
+rustcrawl auto ./report.pdf --tables --json
+rustcrawl auto ./spec.docx --md
+
+# 체크포인트 재개 지원 병렬 NDJSON 배치 수집
+cat urls.txt | rustcrawl auto --stdin --concurrency 8 --checkpoint done.jsonl
+
+# 사이트 URL 열거 및 Linux 공유 Chrome 데몬 관리
+rustcrawl map https://tokio.rs --limit 100 --json
+rustcrawl daemon status
+```
+
+### 단일 페이지 가져오기 (HTTP API)
 
 ```bash
 curl -s http://127.0.0.1:8080/fetch \
@@ -142,7 +162,7 @@ curl -sN http://127.0.0.1:8080/search \
 
 ## 설치
 
-- **crates.io** (Rust 1.89+, Linux x86_64/aarch64 및 Apple silicon은 `clang` 필요; 그 외 환경은 일반 텍스트 추출만 지원):
+- **crates.io** (Rust 1.89+, Linux x86_64/aarch64 및 Apple silicon은 `clang` 필요; 그 외 환경이나 `--no-default-features`는 바이트 일치 순수 Rust 폴백을 사용):
 
   ```bash
   cargo install rustcrawl --locked
@@ -164,7 +184,7 @@ curl -sN http://127.0.0.1:8080/search \
   cargo build --release --locked
   ```
 
-CLI 서브커맨드: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
+CLI 서브커맨드: `auto`, `map`, `daemon`, `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`.
 
 업데이트: `rustcrawl update` (GitHub Release + `SHA256SUMS` 검증 필수) 또는 `rustcrawl update --from <repo-dir>`.
 

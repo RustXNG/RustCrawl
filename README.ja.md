@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Rust・C11・x86_64 AVX2 アセンブリによるシングルパス Web クローラー / Markdown 抽出器。単一バイナリで HTTP API・NDJSON/SSE 配信・Firecrawl <code>/v1/*</code> 互換・MCP を提供します。
+  Rust・C11・x86_64 AVX2 アセンブリによる 5 層適応型 Web クローラー / コンテンツ抽出器。単一バイナリで <code>auto</code>/<code>map</code>/<code>daemon</code> CLI、組込 QuickJS-NG サンドボックス、ネイティブ PDF/Office 解析、純 Rust Chrome CDP、HTTP API、NDJSON/SSE 配信、Firecrawl <code>/v1/*</code> 互換、MCP を提供します。
 </p>
 
 <p align="center">
@@ -15,10 +15,11 @@
 
 ```bash
 cargo install rustcrawl --locked
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
 rustcrawl serve
 ```
 
-静的ページなら Redis・Node.js・ヘッドレスブラウザは不要です。既定で `http://127.0.0.1:8080` にバインドします。
+静的ページ・SPA（組込 QuickJS-NG）・PDF・Office 文書（`docx`/`xlsx`/`pptx`）を Redis や Node.js なしで処理でき、フルブラウザが必要な場合のみ Chrome CDP へ昇格します。`rustcrawl serve` は既定で `http://127.0.0.1:8080` にバインドします。
 
 <p align="center">
   <picture>
@@ -29,7 +30,26 @@ rustcrawl serve
 
 ## 使用例
 
-### 単一ページ取得
+### 適応型 CLI（`auto`, `map`, `daemon`）
+
+```bash
+# 5 層適応抽出: サイトリーダー -> HTTP/埋込/PDF/Office -> QuickJS-NG -> Chrome CDP -> アーカイブ
+rustcrawl auto https://tokio.rs/tokio/tutorial
+rustcrawl auto https://tokio.rs/tokio/tutorial --outline
+rustcrawl auto https://tokio.rs/tokio/tutorial --section "Spawning" --wrap-untrusted
+rustcrawl auto https://tokio.rs/tokio/tutorial --query "spawn join handle" --token-budget 1000
+rustcrawl auto ./report.pdf --tables --json
+rustcrawl auto ./spec.docx --md
+
+# チェックポイント再開対応の並列 NDJSON バッチ取得
+cat urls.txt | rustcrawl auto --stdin --concurrency 8 --checkpoint done.jsonl
+
+# サイト URL 列挙と Linux 共有 Chrome デーモン管理
+rustcrawl map https://tokio.rs --limit 100 --json
+rustcrawl daemon status
+```
+
+### 単一ページ取得（HTTP API）
 
 ```bash
 curl -s http://127.0.0.1:8080/fetch \
@@ -142,7 +162,7 @@ curl -sN http://127.0.0.1:8080/search \
 
 ## インストール
 
-- **crates.io**（Rust 1.89+、Linux x86_64/aarch64 と Apple silicon は `clang` が必要。他環境はプレーンテキスト抽出のみ）:
+- **crates.io**（Rust 1.89+、Linux x86_64/aarch64 と Apple silicon は `clang` が必要。他環境や `--no-default-features` はバイト一致の純 Rust フォールバックを使用）:
 
   ```bash
   cargo install rustcrawl --locked
@@ -164,7 +184,7 @@ curl -sN http://127.0.0.1:8080/search \
   cargo build --release --locked
   ```
 
-CLI サブコマンド: `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`。
+CLI サブコマンド: `auto`, `map`, `daemon`, `serve`, `mcp`, `fetch`, `crawl`, `discover`, `watch`, `update`, `bench`。
 
 アップデートは `rustcrawl update`（GitHub Release + `SHA256SUMS` 検証必須）または `rustcrawl update --from <repo-dir>`。
 

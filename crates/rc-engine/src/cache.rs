@@ -150,7 +150,7 @@ impl Cache {
     /// Opens (creating if needed) the database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let path = if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -177,7 +177,17 @@ impl Cache {
                     return Err("unsafe cache directory".into());
                 }
             }
-        }
+            // Canonicalize parent so OS ancestor symlinks (e.g. macOS /var -> /private/var)
+            // do not cause SQLITE_OPEN_NOFOLLOW to reject a valid database file.
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|err| format!("cache dir {}: {err}", parent.display()))?;
+            match path.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => path,
+            }
+        } else {
+            path
+        };
         #[cfg(unix)]
         secure_cache_files(&path).map_err(|err| format!("cache files: {err}"))?;
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -853,6 +863,15 @@ mod tests {
             assert!(Cache::open(dir.join("other.db")).is_err());
             std::fs::remove_file(link).unwrap();
         }
+        // OS ancestor symlinks (such as macOS /var -> /private/var) must succeed,
+        // while a symlinked immediate parent directory is still rejected.
+        let alias = std::env::temp_dir().join(format!("rc-alias-{}", u64::from_ne_bytes(nonce)));
+        symlink(&dir, &alias).unwrap();
+        assert!(Cache::open(alias.join("direct.db")).is_err());
+        let nested = alias.join("sub").join("nested.db");
+        let nested_cache = Cache::open(&nested).unwrap();
+        drop(nested_cache);
+        std::fs::remove_file(&alias).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
