@@ -24,7 +24,7 @@ rustcrawl serve
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.png">
-    <img src="assets/bench-light.png" alt="64 KiB HTML → Markdown スループット比較: RustCrawl 4,903 pages/sec vs Firecrawl 公式イメージ 27〜103 pages/sec" width="740">
+    <img src="assets/bench-light.png" alt="64 KiB HTML → Markdown スループット比較: RustCrawl 4,391 pages/sec vs Firecrawl 公式イメージ 27〜103 pages/sec" width="740">
   </picture>
 </p>
 
@@ -154,11 +154,11 @@ curl -sN http://127.0.0.1:8080/search \
 
 | ツール | 内容 |
 | --- | --- |
-| `fetch_page` | メタデータ・リンク・JSON-LD を含む Markdown / テキスト / HTML 抽出 |
+| `fetch_page` | 適応抽出（`tier`・`outline`・`section`・`query`・`tables`・`select`・`max_chars`・`token_budget`・`wrap_untrusted`・`archive_fallback`）とメタデータ・リンク・JSON-LD 取得 |
 | `discover_site` | サイトマップとシードリンクからの URL 列挙 |
 | `crawl_site` | `robots.txt`・`Crawl-delay`・SimHash64 重複除去に従うクロール |
-| `watch_page` | URL・抽出設定・カスタムヘッダー単位の LCS 行差分 |
-| `search_and_read` | RustXNG メタ検索と並列 Markdown 抽出 |
+| `watch_page` | LCS 行差分と `ETag` / `Last-Modified` による 304 再検証 |
+| `search_and_read` | RustXNG メタ検索（全検索オプション・拡張レスポンス対応）と並列 Markdown 抽出 |
 
 ## インストール
 
@@ -214,41 +214,50 @@ CLI サブコマンド: `auto`, `map`, `daemon`, `serve`, `mcp`, `fetch`, `crawl
 - `RUSTCRAWL_LLM_URL` / `RUSTCRAWL_LLM_KEY` / `RUSTCRAWL_LLM_MODEL`: `/v1/extract` 用の任意 OpenAI 互換エンドポイント。
 - `RUSTXNG_URL`: `/search`・`/v1/search`・MCP `search_and_read` 用の接続先（専用クライアントで内部ホスト名を解決し、各結果 URL の取得は SSRF 固定クライアント経由）。
 - `RUSTXNG_TOKEN`: `RUSTXNG_URL` に送る任意 Bearer トークン。
-- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` のページを再描画する任意コマンド（シェル不使用、`argv[1]` に URL を渡す。同梱スクリプト: `tools/renderer.mjs`）。
-- PDF 応答（`application/pdf` / `%PDF-`）は `pdftotext` があれば自動抽出（15 秒・4 MiB 上限）。
-- `/watch` と `changeTracking` 付き `/v1/scrape` は `ETag` / `Last-Modified` を保存し `304` 再検証を行います。
-- DNS ピン留め SSRF 防御により非 HTTP(S)・認証情報付き URL・`localhost`・ループバック・RFC 1918・CGNAT・リンクローカル・ULA・文書用・NAT64（`64:ff9b::/96`, `64:ff9b:1::/48`）・SIIT・6to4・ORCHIDv2・`3fff::/20`・`5f00::/16`・IPv4 互換/射影を拒否します。
-- リダイレクトは最大 5 回・各ホップ再検証。カスタム/条件ヘッダーはホップ 0 のみ、hop-by-hop ヘッダーは除去します。
-- `robots.txt` は最大 5 回の検証付きリダイレクトに追従し、ルール数/パターン長/ステップ数を制限、5xx・到達不能時は fail-closed にします。
-- CSV（128 列）、JSON 整形（64 KiB 閾値）、gzip サイトマップ（16 MiB）、MCP 行長（4 MiB）、ジョブ（16 MiB/件・全体 128 MiB）、watch（1,024 件）、属性数（256）、パーサー深度（512）に上限があります。
-- `unsafe` FFI は `crates/rc-native` に隔離し、x86_64 では実行時 CPU 判定（`AVX2 + FMA + POPCNT + BMI1 + BMI2`）で保護しています。詳細は [SECURITY.md](SECURITY.md)。
+- `RUSTCRAWL_RENDERER_CMD`: `spa_hint = true` のページを再描画する任意コマンド（シェル不使用、`argv[1]` に URL を渡し、`NO_PROXY` をクリアしたループバック DNS ピン留め送信プロキシ経由で実行。同梱スクリプト: `tools/renderer.mjs`）。
+- ネイティブ純 Rust PDF（表再構成・CJK/ToUnicode・空パスワード RC4/AES-128 復号に対応、未対応エンコーディングのみ任意 `pdftotext` フォールバック）および Office（脚注/文末脚注付き `docx`、Markdown/TSV `xlsx`、発表者ノート付き `pptx`）抽出を外部ツールなしで実行します。
+- 組込 QuickJS-NG C11 マイクロ DOM サンドボックスはメモリ・スタック・CSS セレクタ・DOM 深度・サブリクエスト（`GET`/`HEAD`）・実行時間を厳格に制限します。
+- `--public-only` 時の Chrome CDP 取得は組込ループバック DNS ピン留め HTTP/`CONNECT` 送信プロキシを経由します（`--disable-quic`・非プロキシ WebRTC UDP 無効化・`0700` 専用プロファイル・同一オリジン `Fetch.requestPaused` ヘッダー制限）。
+- SQLite WAL キャッシュ（`0700` ディレクトリ・`0600` ファイル・`O_NOFOLLOW`）は全 5 テーブルで `public_only` とプライベート領域を分離します。
+- DNS ピン留め SSRF 防御により非 HTTP(S)・認証情報付き URL・`localhost`・ループバック・RFC 1918・CGNAT・リンクローカル・ULA・文書用・NAT64（`64:ff9b::/96`, `64:ff9b:1::/48`）・SIIT・6to4・ベンチマーク（`2001:2::/48`）・ORCHID（`2001:10::/28`, `2001:20::/28`）・`3fff::/20`・`5f00::/16`・IPv4 互換/射影を拒否します。
+- リダイレクトは最大 5 回・各ホップ再検証。カスタムヘッダー・Cookie・`--token-file` 認証情報・`307`/`308` POST ボディは初期オリジンのみに限定します。
+- `unsafe` FFI は `crates/rc-native` に隔離し、x86_64 では実行時 CPU 判定（`AVX2 + FMA + POPCNT + BMI1 + BMI2`）で保護しています。純 Rust フォールバック（`--no-default-features`）はバイト一致の DOM 蒸留出力を生成します。詳細は [SECURITY.md](SECURITY.md)。
 
 </details>
 
 ## ベンチマーク
 
-AMD Ryzen 7 5700X・シングルスレッド・同一 66,010 バイト日英混在 HTML で、公式 `ghcr.io/firecrawl/firecrawl:latest`（`16d94e5b`）と実測比較:
+`cargo run --release -- bench` で同梱の 64 KiB 日英混在合成 HTML マイクロベンチマークを AB/BA 交互順で実行できます（`--trials N` で試行回数変更、`--json` で生サンプル・中央値・IQR・バックエンド・CPU 機能を出力）。
+
+### 外部比較スナップショット（リポジトリ未同梱）
+
+AMD Ryzen 7 5700X・シングルスレッド・同一 66,010 バイト日英混在 HTML で、外部イメージ `ghcr.io/firecrawl/firecrawl:latest`（`16d94e5b`）と比較した結果です。外部 Docker イメージと比較ハーネスは本リポジトリに含まれておらず、`rustcrawl bench` で直接再現できるのは RustCrawl のマイクロベンチマークのみです。
 
 | エンジン / 指標 | レイテンシ | スループット | サイズ / RSS |
 | --- | ---: | ---: | ---: |
-| **RustCrawl** `HTML → MD + Meta + Links + JSON-LD` | **0.20 ms** | **4,903 /s** | **10.6 MiB** バイナリ / **13.4 MiB** RSS |
-| **RustCrawl** `Full Doc + Chunks + Hashes` | **0.63 ms** | **1,593 /s** | — |
+| **RustCrawl** `HTML → MD + Meta + Links + JSON-LD` | **0.23 ms** | **4,391 /s** | **11.7 MiB** バイナリ / **16.8 MiB** アイドル RSS |
+| **RustCrawl** `Full Doc + Chunks + Hashes` | **0.27 ms** | **3,727 /s** | — |
+| **RustCrawl** `DOM Distillation (distill_html)` | **0.21 ms** | **4,703 /s** | — |
 | **Firecrawl** Go（`libhtml-to-markdown.so` + `postProcess`） | 9.68 ms | 103 /s | 1.16 GB API イメージ |
 | **Firecrawl** Turndown（`turndown@7.2.5` + `joplin-gfm`） | 22.87 ms | 44 /s | 300 MiB RSS |
 | **Firecrawl** Full（`transformHtml` + meta + links + Go + post） | 36.45 ms | 27 /s | 78 MiB RSS（DB/キュー別） |
 
-RustCrawl の `/health` 起動時間は **6.6 ms**（`p50 = 0.19 ms`, `p99 = 0.30 ms`）。`cargo run --release -- bench` で再現できます。
+RustCrawl の `/health` 起動時間は **6.3 ms**（`p50 = 0.40 ms`, `p99 = 0.49 ms`）。`cargo run --release -- bench`（または `--json`）で再現できます。
 
 <details>
-<summary>低レイヤーカーネル計測（64 KiB）</summary>
+<summary>低レイヤーカーネル計測（合成 64 KiB）</summary>
+
+AMD Ryzen 7 5700X（v2026.12.29・9 試行・AB/BA 交互順）での計測例です。`cargo run --release -- bench --json` で実行環境ごとの値を取得できます。
 
 | カーネル | Rust スカラー | C11 / AVX2+FMA ASM | 倍率 |
 | --- | ---: | ---: | ---: |
-| `find_byte` | 4.05 GB/s (16.16 µs) | 68.10 GB/s (0.96 µs) | 16.8× |
-| `text_break` (`<`, `&`, `\0`) | 3.87 GB/s (16.95 µs) | 50.77 GB/s (1.29 µs) | 13.1× |
-| `xxh64` | 12.15 GB/s (5.43 µs) | 16.89 GB/s (3.91 µs) | 1.4× |
-| `strip_html` | 10,481 /s (95.4 µs) | 13,206 /s (75.7 µs) | 1.3× |
-| `dot_f32` (768-dim) | 12.07 GB/s (0.509 µs) | 214.05 GB/s (0.029 µs) | 17.7× |
+| `find_byte` | 3.38 GB/s (19.40 µs) | 65.05 GB/s (1.01 µs) | 19.3× |
+| `text_break` (`<`, `&`, `\0`) | 3.37 GB/s (19.43 µs) | 96.45 GB/s (0.68 µs) | 28.6× |
+| `json_escape` | 1.69 GB/s (38.77 µs) | 61.99 GB/s (1.06 µs) | 36.7× |
+| `xxh64` | 9.36 GB/s (7.05 µs) | 13.46 GB/s (4.90 µs) | 1.4× |
+| `simhash64` | 0.09 GB/s (695.7 µs) | 0.77 GB/s (85.8 µs) | 8.1× |
+| `strip_html` | 5,399 /s (185.2 µs) | 16,324 /s (61.3 µs) | 3.0× |
+| `dot_f32` (768-dim) | 9.42 GB/s (0.652 µs) | 178.59 GB/s (0.034 µs) | 19.0× |
 
 </details>
 
