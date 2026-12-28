@@ -24,7 +24,7 @@ Static pages, SPAs (via embedded QuickJS-NG), PDFs, and Office documents (`docx`
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.png">
-    <img src="assets/bench-light.png" alt="64 KiB HTML to Markdown throughput: RustCrawl 4,903 pages/sec vs Firecrawl official image 27 to 103 pages/sec." width="740">
+    <img src="assets/bench-light.png" alt="64 KiB HTML to Markdown throughput: RustCrawl 4,391 pages/sec vs Firecrawl official image 27 to 103 pages/sec." width="740">
   </picture>
 </p>
 
@@ -235,26 +235,29 @@ Historical comparison measured on AMD Ryzen 7 5700X (single thread, identical 66
 
 | Engine / Metric | Latency | Throughput | Footprint |
 | --- | ---: | ---: | ---: |
-| **RustCrawl** `HTML → MD + Meta + Links + JSON-LD` | **0.20 ms** | **4,903 /s** | **10.6 MiB** binary / **13.4 MiB** idle RSS |
-| **RustCrawl** `Full Doc + Chunks + Hashes` | **0.63 ms** | **1,593 /s** | — |
+| **RustCrawl** `HTML → MD + Meta + Links + JSON-LD` | **0.23 ms** | **4,391 /s** | **11.7 MiB** binary / **16.8 MiB** idle RSS |
+| **RustCrawl** `Full Doc + Chunks + Hashes` | **0.27 ms** | **3,727 /s** | — |
+| **RustCrawl** `DOM Distillation (distill_html)` | **0.21 ms** | **4,703 /s** | — |
 | **Firecrawl** Go (`libhtml-to-markdown.so` + `postProcess`) | 9.68 ms | 103 /s | 1.16 GB API image |
 | **Firecrawl** Turndown (`turndown@7.2.5` + `joplin-gfm`) | 22.87 ms | 44 /s | 300 MiB worker RSS |
 | **Firecrawl** Full (`transformHtml` + meta + links + Go + post) | 36.45 ms | 27 /s | 78 MiB worker RSS (no DB/queue) |
 
-RustCrawl cold-starts to `/health` in **6.6 ms** (`p50 = 0.19 ms`, `p99 = 0.30 ms`). Reproduce RustCrawl's synthetic micro-benchmark with `cargo run --release -- bench` (or `cargo run --release -- bench --json`).
+RustCrawl cold-starts to `/health` in **6.3 ms** (`p50 = 0.40 ms`, `p99 = 0.49 ms`). Reproduce RustCrawl's synthetic micro-benchmark with `cargo run --release -- bench` (or `cargo run --release -- bench --json`).
 
 <details>
 <summary>Low-level kernel micro-benchmark snapshot (synthetic 64 KiB)</summary>
 
-Example output captured on AMD Ryzen 7 5700X; reproduce on your host with `cargo run --release -- bench --json`. Results vary with CPU, compiler flags, and whether native kernels are active.
+Example output captured on AMD Ryzen 7 5700X (v2026.12.29, 9 trials, alternating AB/BA); reproduce on your host with `cargo run --release -- bench --json`. Results vary with CPU, compiler flags, and whether native kernels are active.
 
 | Kernel | Rust scalar | C11 / AVX2+FMA ASM | Speedup |
 | --- | ---: | ---: | ---: |
-| `find_byte` | 4.05 GB/s (16.16 µs) | 68.10 GB/s (0.96 µs) | 16.8× |
-| `text_break` (`<`, `&`, `\0`) | 3.87 GB/s (16.95 µs) | 50.77 GB/s (1.29 µs) | 13.1× |
-| `xxh64` | 12.15 GB/s (5.43 µs) | 16.89 GB/s (3.91 µs) | 1.4× |
-| `strip_html` | 10,481 /s (95.4 µs) | 13,206 /s (75.7 µs) | 1.3× |
-| `dot_f32` (768-dim) | 12.07 GB/s (0.509 µs) | 214.05 GB/s (0.029 µs) | 17.7× |
+| `find_byte` | 3.38 GB/s (19.40 µs) | 65.05 GB/s (1.01 µs) | 19.3× |
+| `text_break` (`<`, `&`, `\0`) | 3.37 GB/s (19.43 µs) | 96.45 GB/s (0.68 µs) | 28.6× |
+| `json_escape` | 1.69 GB/s (38.77 µs) | 61.99 GB/s (1.06 µs) | 36.7× |
+| `xxh64` | 9.36 GB/s (7.05 µs) | 13.46 GB/s (4.90 µs) | 1.4× |
+| `simhash64` | 0.09 GB/s (695.7 µs) | 0.77 GB/s (85.8 µs) | 8.1× |
+| `strip_html` | 5,399 /s (185.2 µs) | 16,324 /s (61.3 µs) | 3.0× |
+| `dot_f32` (768-dim) | 9.42 GB/s (0.652 µs) | 178.59 GB/s (0.034 µs) | 19.0× |
 
 </details>
 

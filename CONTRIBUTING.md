@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Rust 1.89+ (edition 2024)
-- `clang` on Linux x86_64/aarch64 and Apple silicon for the C11 engine in `crates/rc-native` (x86_64 adds AVX2/FMA assembly; other targets fall back to plain-text extraction in safe Rust)
+- `clang` on Linux x86_64/aarch64 and Apple silicon for the C11 engine in `crates/rc-native` (x86_64 adds AVX2/FMA assembly; other targets or `--no-default-features` use the pure-Rust fallback with byte-identical DOM distillation, metadata, and link extraction)
 
 ## Checks
 
