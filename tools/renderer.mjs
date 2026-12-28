@@ -7,7 +7,7 @@ import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 
-const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_HTML_BYTES = 8 * 1024 * 1024;
 const TIMEOUT_MS = 12_000;
 
 function isPrivateV4(ip) {
@@ -127,8 +127,13 @@ async function main() {
     process.env.http_proxy ||
     process.env.ALL_PROXY ||
     process.env.all_proxy;
+  // Pin all browser traffic inside the egress proxy: no QUIC bypass, no raw-UDP WebRTC leak.
+  const launchArgs = proxyServer
+    ? ['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
+    : [];
   const browser = await playwright.chromium.launch({
     headless: true,
+    args: launchArgs,
     ...(proxyServer ? { proxy: { server: proxyServer } } : {}),
   });
   try {
@@ -144,14 +149,21 @@ async function main() {
       }
     });
     const page = await ctx.newPage();
+    // routeWebSocket blocks handshakes before any connection; the event
+    // listener is a fallback for Playwright versions without the API.
+    if (typeof page.routeWebSocket === 'function') {
+      await page.routeWebSocket('**/*', (route) => route.close());
+    }
     page.on('websocket', (ws) => ws.close());
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS });
     await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
     const html = await page.content();
     const buf = Buffer.from(html, 'utf8');
-    if (buf.length > MAX_BYTES) {
+    if (buf.length > MAX_HTML_BYTES) {
       process.stderr.write('rendered HTML exceeds 8 MiB\n');
-      process.exit(4);
+      // Return instead of exiting so `finally` still closes the browser.
+      process.exitCode = 4;
+      return;
     }
     process.stdout.write(buf);
   } finally {

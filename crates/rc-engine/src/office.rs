@@ -1,6 +1,11 @@
 //! Native Office Open XML extraction (DOCX/XLSX/PPTX) via a built-in ZIP reader.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+const MAX_XML_DEPTH: usize = 1024;
+const MAX_XLSX_CELLS: usize = 500_000;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TARGETS: usize = 1000;
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
@@ -271,21 +276,22 @@ fn read_zip(data: &[u8]) -> Result<HashMap<String, Vec<u8>>, OfficeError> {
             continue;
         }
         let raw = &data[data_start..data_end];
+        let limit = MAX_ENTRY_BYTES.min(MAX_TOTAL_BYTES - total);
         let bytes = match entry.method {
+            0 if raw.len() > limit => return Err(OfficeError::TooLarge),
             0 => raw.to_vec(),
             8 => {
                 let mut decoder = DeflateDecoder::new(raw);
-                let mut buf = Vec::with_capacity(raw.len() * 2);
+                let mut buf = Vec::with_capacity(raw.len().saturating_mul(2).min(limit + 1));
                 let mut chunk = [0u8; 65_536];
                 loop {
                     match decoder.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.len() > MAX_ENTRY_BYTES {
-                                buf.truncate(MAX_ENTRY_BYTES);
-                                break;
+                            if n > limit - buf.len() {
+                                return Err(OfficeError::TooLarge);
                             }
+                            buf.extend_from_slice(&chunk[..n]);
                         }
                         Err(_) => break,
                     }
@@ -319,10 +325,32 @@ fn read_zip(data: &[u8]) -> Result<HashMap<String, Vec<u8>>, OfficeError> {
 
 type Files = HashMap<String, Vec<u8>>;
 
-fn xml_file(files: &Files, name: &str) -> Option<Vec<u8>> {
-    files.get(name).cloned()
+fn xml_file<'a>(files: &'a Files, name: &str) -> Option<&'a [u8]> {
+    files.get(name).map(Vec::as_slice)
 }
 
+struct XmlReader<'a> {
+    inner: Reader<&'a [u8]>,
+    depth: usize,
+}
+impl<'a> XmlReader<'a> {
+    fn new(xml: &'a [u8]) -> Self {
+        Self {
+            inner: Reader::from_reader(xml),
+            depth: 0,
+        }
+    }
+    fn read_event(&mut self) -> quick_xml::Result<Event<'a>> {
+        let event = self.inner.read_event()?;
+        match event {
+            Event::Start(_) if self.depth >= MAX_XML_DEPTH => return Ok(Event::Eof),
+            Event::Start(_) => self.depth += 1,
+            Event::End(_) => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+        Ok(event)
+    }
+}
 fn local_name(e: &BytesStart) -> String {
     e.local_name().as_ref().to_string()
 }
@@ -375,7 +403,7 @@ fn push_xml_text(out: &mut String, event: &Event) {
     }
 }
 
-fn file_or_corrupted(files: &Files, name: &str) -> Result<Vec<u8>, OfficeError> {
+fn file_or_corrupted<'a>(files: &'a Files, name: &str) -> Result<&'a [u8], OfficeError> {
     xml_file(files, name).ok_or_else(|| OfficeError::Corrupted(format!("missing {name}")))
 }
 
@@ -384,7 +412,7 @@ fn core_properties(files: &Files) -> (String, String) {
     let Some(xml) = xml_file(files, "docProps/core.xml") else {
         return (String::new(), String::new());
     };
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut reader = XmlReader::new(xml);
     let mut current = String::new();
     let mut title = String::new();
     let mut author = String::new();
@@ -429,7 +457,7 @@ fn parse_rels(files: &Files, name: &str, base_dir: &str) -> HashMap<String, Stri
     let Some(xml) = xml_file(files, name) else {
         return out;
     };
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut reader = XmlReader::new(xml);
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -482,7 +510,7 @@ fn extract_docx(files: &Files) -> Result<OfficeOutput, OfficeError> {
     let xml = file_or_corrupted(files, "word/document.xml")?;
     let rels = parse_rels(files, "word/_rels/document.xml.rels", "word");
     let mut state = DocxState::default();
-    parse_docx_body(&xml, &rels, &mut state);
+    parse_docx_body(xml, &rels, &mut state);
 
     for (name, marker) in [
         ("word/footnotes.xml", "Footnotes"),
@@ -491,7 +519,7 @@ fn extract_docx(files: &Files) -> Result<OfficeOutput, OfficeError> {
         let Some(notes_xml) = xml_file(files, name) else {
             continue;
         };
-        let notes = parse_docx_notes(&notes_xml, name.contains("footnotes"));
+        let notes = parse_docx_notes(notes_xml, name.contains("footnotes"));
         let section = render_notes_section(marker, &notes);
         if !section.is_empty() {
             state.markdown.push_str("\n\n");
@@ -529,7 +557,7 @@ fn render_notes_section(title: &str, notes: &[(String, String)]) -> String {
 /// Returns (marker, text) pairs; endnote markers get an `e` prefix so the
 /// GFM footnote ids cannot collide with footnote ids.
 fn parse_docx_notes(xml: &[u8], footnotes: bool) -> Vec<(String, String)> {
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = XmlReader::new(xml);
     let mut notes = Vec::new();
     let mut in_note: Option<String> = None;
     let mut body = String::new();
@@ -570,8 +598,10 @@ fn parse_docx_notes(xml: &[u8], footnotes: bool) -> Vec<(String, String)> {
 }
 
 fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxState) {
-    let mut reader = Reader::from_reader(xml);
-    let mut stack: Vec<String> = Vec::new();
+    let mut reader = XmlReader::new(xml);
+    let mut in_t = 0usize;
+    let mut in_tbl = 0usize;
+    let mut in_tc = 0usize;
     let mut style = String::new();
     let mut in_list = false;
     let mut ilvl = 0usize;
@@ -588,7 +618,7 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
             Ok(Event::Start(e)) => {
                 let name = local_name(&e);
                 match name.as_str() {
-                    "p" if !stack.iter().any(|s| s == "tbl") => {
+                    "p" if in_tbl == 0 => {
                         style.clear();
                         in_list = false;
                         ilvl = 0;
@@ -599,7 +629,8 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                     "ilvl" => {
                         ilvl = attr_by_local(&e, "val")
                             .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .min(16);
                     }
                     "r" => {
                         run = Some(RunState {
@@ -674,7 +705,9 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                     }
                     _ => {}
                 }
-                stack.push(name);
+                in_t += usize::from(name == "t");
+                in_tbl += usize::from(name == "tbl");
+                in_tc += usize::from(name == "tc");
             }
             Ok(Event::Empty(e)) => {
                 let name = local_name(&e);
@@ -684,7 +717,8 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                     "ilvl" => {
                         ilvl = attr_by_local(&e, "val")
                             .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .min(16);
                     }
                     "b" => {
                         if let Some(r) = run.as_mut() {
@@ -746,9 +780,9 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                 }
             }
             Ok(event @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
-                let in_cell = stack.iter().any(|s| s == "tc");
+                let in_cell = in_tc > 0;
                 if in_cell {
-                    if stack.iter().any(|s| s == "t") {
+                    if in_t > 0 {
                         push_xml_text(&mut cell_text, &event);
                     }
                 } else if let Some(r) = run.as_mut() {
@@ -765,10 +799,10 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                     }
                     "hyperlink" => pending_link = None,
                     "p" => {
-                        if stack.iter().any(|s| s == "tc") {
+                        if in_tc > 0 {
                             cell_paras.push(cell_text.trim().to_string());
                             cell_text.clear();
-                        } else if !stack.iter().any(|s| s == "tbl") {
+                        } else if in_tbl == 0 {
                             let line = render_docx_paragraph(&para_runs, &style, in_list, ilvl);
                             if !line.trim().is_empty() {
                                 state.markdown.push_str(&line);
@@ -812,7 +846,9 @@ fn parse_docx_body(xml: &[u8], rels: &HashMap<String, String>, state: &mut DocxS
                     }
                     _ => {}
                 }
-                stack.pop();
+                in_t -= usize::from(name == "t");
+                in_tbl -= usize::from(name == "tbl");
+                in_tc -= usize::from(name == "tc");
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -924,16 +960,22 @@ fn extract_xlsx(files: &Files) -> Result<OfficeOutput, OfficeError> {
     let rels = parse_rels(files, "xl/_rels/workbook.xml.rels", "xl");
     let shared = shared_strings(files);
 
-    let mut sheets: Vec<(String, String)> = Vec::new();
-    let mut reader = Reader::from_reader(workbook.as_slice());
+    let mut seen = HashSet::new();
+    let mut sheets = Vec::new();
+    let mut reader = XmlReader::new(workbook);
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 if local_name(&e) == "sheet" {
                     let name = attr_by_local(&e, "name").unwrap_or_else(|| "Sheet".into());
                     let rid = rel_id(&e).unwrap_or_default();
-                    if let Some(target) = rels.get(&rid) {
-                        sheets.push((name, target.clone()));
+                    if let Some(target) = rels.get(&rid)
+                        && seen.insert(target)
+                    {
+                        sheets.push((name, target));
+                        if sheets.len() >= MAX_TARGETS {
+                            break;
+                        }
                     }
                 }
             }
@@ -945,61 +987,88 @@ fn extract_xlsx(files: &Files) -> Result<OfficeOutput, OfficeError> {
 
     let mut markdown = String::new();
     let mut text = String::new();
-    let mut tsv_parts: Vec<String> = Vec::new();
+    let mut tsv = String::new();
+    let mut cells_left = MAX_XLSX_CELLS;
     let mut count = 0usize;
     for (name, path) in &sheets {
         let Some(xml) = xml_file(files, path) else {
             continue;
         };
         count += 1;
-        let rows = parse_sheet_rows(&xml, &shared);
+        let rows = parse_sheet_rows(xml, &shared, &mut cells_left)?;
         if rows.is_empty() {
             continue;
         }
+        let cols = rows
+            .iter()
+            .flatten()
+            .map(|(col, _)| col + 1)
+            .max()
+            .unwrap_or(1);
+        let pad = cols.saturating_mul(rows.len()) <= MAX_XLSX_CELLS;
         markdown.push_str(&format!("### {name}\n\n"));
         text.push_str(&format!("Sheet: {name}\n"));
-        let (md, txt) = render_gfm_table(&rows);
-        markdown.push_str(&md);
-        markdown.push_str("\n\n");
-        text.push_str(&txt);
-        text.push('\n');
-        let mut tsv = String::new();
-        for row in &rows {
-            let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
-            let mut padded = row.clone();
-            padded.resize(cols, String::new());
-            tsv.push_str(
-                &padded
-                    .iter()
-                    .map(|c| c.replace(['\t', '\n', '\r'], " "))
-                    .collect::<Vec<_>>()
-                    .join("\t"),
-            );
+        if !tsv.is_empty() {
             tsv.push('\n');
         }
-        tsv_parts.push(tsv);
+        for (ri, row) in rows.iter().enumerate() {
+            let width = if pad {
+                cols
+            } else {
+                row.last().map_or(0, |(col, _)| col + 1)
+            };
+            let mut cells = row.iter().peekable();
+            markdown.push('|');
+            for col in 0..width {
+                let value = if cells.peek().is_some_and(|(c, _)| *c == col) {
+                    cells.next().map_or("", |(_, v)| v.as_ref())
+                } else {
+                    ""
+                };
+                if markdown.len() + text.len() + tsv.len() + value.len() * 3 + 6 > MAX_OUTPUT_BYTES
+                {
+                    return Err(OfficeError::TooLarge);
+                }
+                if col != 0 {
+                    text.push('\t');
+                    tsv.push('\t');
+                }
+                text.push_str(value);
+                tsv.push_str(&value.replace(['\t', '\n', '\r'], " "));
+                markdown.push(' ');
+                markdown.push_str(&value.replace('|', "\\|").replace(['\n', '\r'], " "));
+                markdown.push_str(" |");
+            }
+            markdown.push('\n');
+            text.push('\n');
+            tsv.push('\n');
+            if ri == 0 {
+                markdown.push('|');
+                markdown.push_str(&" --- |".repeat(width));
+                markdown.push('\n');
+            }
+            if markdown.len() + text.len() + tsv.len() > MAX_OUTPUT_BYTES {
+                return Err(OfficeError::TooLarge);
+            }
+        }
+        markdown.push('\n');
     }
-
     Ok(OfficeOutput {
         kind: OfficeKind::Xlsx,
         markdown: markdown.trim().to_string(),
         text: text.trim().to_string(),
-        tsv: if tsv_parts.is_empty() {
-            None
-        } else {
-            Some(tsv_parts.join("\n"))
-        },
+        tsv: (!tsv.is_empty()).then_some(tsv),
         sheets_or_slides: count,
         ..Default::default()
     })
 }
 
-fn shared_strings(files: &Files) -> Vec<String> {
+fn shared_strings(files: &Files) -> Vec<Arc<str>> {
     let Some(xml) = xml_file(files, "xl/sharedStrings.xml") else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut reader = XmlReader::new(xml);
     let mut current = String::new();
     let mut in_si = false;
     loop {
@@ -1019,7 +1088,10 @@ fn shared_strings(files: &Files) -> Vec<String> {
             Ok(Event::End(e)) => {
                 if end_name(&e) == "si" {
                     in_si = false;
-                    out.push(current.trim().to_string());
+                    out.push(Arc::from(current.trim()));
+                    if out.len() >= MAX_XLSX_CELLS {
+                        break;
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -1030,10 +1102,15 @@ fn shared_strings(files: &Files) -> Vec<String> {
     out
 }
 
-fn parse_sheet_rows(xml: &[u8], shared: &[String]) -> Vec<Vec<String>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut rows: Vec<Vec<(usize, String)>> = Vec::new();
-    let mut row: Vec<(usize, String)> = Vec::new();
+type SparseRow = Vec<(usize, Arc<str>)>;
+fn parse_sheet_rows(
+    xml: &[u8],
+    shared: &[Arc<str>],
+    cells_left: &mut usize,
+) -> Result<Vec<SparseRow>, OfficeError> {
+    let mut reader = XmlReader::new(xml);
+    let mut rows = Vec::new();
+    let mut row = SparseRow::new();
     let mut cell_ref_col: Option<usize> = None;
     let mut cell_type = String::new();
     let mut cell_value = String::new();
@@ -1051,7 +1128,7 @@ fn parse_sheet_rows(xml: &[u8], shared: &[String]) -> Vec<Vec<String>> {
                         cell_type = attr_by_local(&e, "t").unwrap_or_default();
                         cell_ref_col = match attr_by_local(&e, "r") {
                             Some(reference) => col_index(&reference),
-                            None => Some(row.len()),
+                            None => (row.len() < MAX_XLSX_COLUMNS).then_some(row.len()),
                         };
                     }
                     "v" | "t" if in_cell => in_value = true,
@@ -1073,7 +1150,7 @@ fn parse_sheet_rows(xml: &[u8], shared: &[String]) -> Vec<Vec<String>> {
                         let Some(col) = cell_ref_col else {
                             continue;
                         };
-                        let value = cell_value.trim().to_string();
+                        let value = cell_value.trim();
                         let value = match cell_type.as_str() {
                             "s" => shared
                                 .get(value.parse::<usize>().unwrap_or(usize::MAX))
@@ -1086,15 +1163,18 @@ fn parse_sheet_rows(xml: &[u8], shared: &[String]) -> Vec<Vec<String>> {
                                     "FALSE".into()
                                 }
                             }
-                            _ => value,
+                            _ => Arc::from(value),
                         };
                         if !value.is_empty() {
+                            *cells_left = cells_left.checked_sub(1).ok_or(OfficeError::TooLarge)?;
                             row.push((col, value));
                         }
                     }
                     "row" => {
                         if !row.is_empty() {
-                            rows.push(row.clone());
+                            row.sort_by_key(|(col, _)| *col);
+                            row.dedup_by_key(|(col, _)| *col);
+                            rows.push(std::mem::take(&mut row));
                         }
                         row.clear();
                     }
@@ -1106,17 +1186,7 @@ fn parse_sheet_rows(xml: &[u8], shared: &[String]) -> Vec<Vec<String>> {
             _ => {}
         }
     }
-    // Convert sparse (col, value) pairs into dense rows.
-    rows.iter()
-        .map(|sparse| {
-            let width = sparse.iter().map(|(c, _)| c + 1).max().unwrap_or(0);
-            let mut dense = vec![String::new(); width];
-            for (col, value) in sparse {
-                dense[*col] = value.clone();
-            }
-            dense
-        })
-        .collect()
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,8 +1197,10 @@ fn extract_pptx(files: &Files) -> Result<OfficeOutput, OfficeError> {
     let presentation = file_or_corrupted(files, "ppt/presentation.xml")?;
     let pres_rels = parse_rels(files, "ppt/_rels/presentation.xml.rels", "ppt");
 
-    let mut slide_order: Vec<String> = Vec::new();
-    let mut reader = Reader::from_reader(presentation.as_slice());
+    let mut slide_order = Vec::new();
+    let mut seen = HashSet::new();
+    let mut seen_notes = HashSet::new();
+    let mut reader = XmlReader::new(presentation);
     let mut in_sld_list = false;
     loop {
         match reader.read_event() {
@@ -1143,8 +1215,12 @@ fn extract_pptx(files: &Files) -> Result<OfficeOutput, OfficeError> {
                     && local_name(&e) == "sldId"
                     && let Some(rid) = rel_id(&e)
                     && let Some(target) = pres_rels.get(&rid)
+                    && seen.insert(target)
                 {
-                    slide_order.push(target.clone());
+                    slide_order.push(target);
+                    if slide_order.len() >= MAX_TARGETS {
+                        break;
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -1165,7 +1241,7 @@ fn extract_pptx(files: &Files) -> Result<OfficeOutput, OfficeError> {
         let Some(slide_xml) = xml_file(files, path) else {
             continue;
         };
-        let (title, body_md, body_text, table_md, table_text) = parse_slide(&slide_xml);
+        let (title, body_md, body_text, table_md, table_text) = parse_slide(slide_xml);
         let heading = if title.trim().is_empty() {
             format!("## Slide {number}")
         } else {
@@ -1192,11 +1268,14 @@ fn extract_pptx(files: &Files) -> Result<OfficeOutput, OfficeError> {
         let slide_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("ppt");
         let rels = parse_rels(files, &rels_name, slide_dir);
         for target in rels.values() {
-            if !target.contains("notesSlide") {
+            if seen_notes.len() >= MAX_TARGETS {
+                break;
+            }
+            if !target.contains("notesSlide") || !seen_notes.insert(target.clone()) {
                 continue;
             }
             if let Some(notes_xml) = xml_file(files, target) {
-                let notes = collect_slide_text(&notes_xml, "notes");
+                let notes = collect_slide_text(notes_xml, "notes");
                 if !notes.trim().is_empty() {
                     markdown.push_str(&format!("**Speaker notes:** {}\n\n", notes.trim()));
                     text.push_str(&format!("Notes: {}\n", notes.trim()));
@@ -1223,7 +1302,7 @@ fn slide_rels_path(slide_path: &str) -> String {
 
 /// Collects concatenated text of all `kind` txBody paragraphs on a slide.
 fn collect_slide_text(xml: &[u8], kind: &str) -> String {
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = XmlReader::new(xml);
     let mut out = String::new();
     let mut in_txbody = false;
     loop {
@@ -1259,12 +1338,13 @@ fn collect_slide_text(xml: &[u8], kind: &str) -> String {
 
 /// Returns (title, body markdown, body text, table md, table text) for a slide.
 fn parse_slide(xml: &[u8]) -> (String, String, String, String, String) {
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = XmlReader::new(xml);
     let mut title = String::new();
     let mut bullets_md = String::new();
     let mut bullets_text = String::new();
     let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut in_tbl = 0usize;
+    let mut in_tc = 0usize;
     let mut para_text = String::new();
     let mut para_level = 0usize;
     let mut is_title_shape = false;
@@ -1283,15 +1363,17 @@ fn parse_slide(xml: &[u8]) -> (String, String, String, String, String) {
                     "pPr" => {
                         para_level = attr_by_local(&e, "lvl")
                             .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .min(16);
                     }
-                    "tr" if stack.iter().any(|s| s == "tbl") => {
+                    "tr" if in_tbl > 0 => {
                         table_rows.push(Vec::new());
                     }
                     "tc" => cell_text.clear(),
                     _ => {}
                 }
-                stack.push(name);
+                in_tbl += usize::from(name == "tbl");
+                in_tc += usize::from(name == "tc");
             }
             Ok(Event::Empty(e)) => {
                 let name = local_name(&e);
@@ -1303,11 +1385,12 @@ fn parse_slide(xml: &[u8]) -> (String, String, String, String, String) {
                 } else if name == "pPr" {
                     para_level = attr_by_local(&e, "lvl")
                         .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                        .min(16);
                 }
             }
             Ok(event @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
-                if stack.iter().any(|s| s == "tc") {
+                if in_tc > 0 {
                     push_xml_text(&mut cell_text, &event);
                 }
                 push_xml_text(&mut para_text, &event);
@@ -1318,7 +1401,7 @@ fn parse_slide(xml: &[u8]) -> (String, String, String, String, String) {
                     "p" => {
                         let trimmed = para_text.split_whitespace().collect::<Vec<_>>().join(" ");
                         if !trimmed.is_empty() {
-                            let in_table = stack.iter().any(|s| s == "tbl");
+                            let in_table = in_tbl > 0;
                             if is_title_shape && title.is_empty() {
                                 title.push_str(&trimmed);
                             } else if !in_table {
@@ -1341,7 +1424,8 @@ fn parse_slide(xml: &[u8]) -> (String, String, String, String, String) {
                     }
                     _ => {}
                 }
-                stack.pop();
+                in_tbl -= usize::from(name == "tbl");
+                in_tc -= usize::from(name == "tc");
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -1780,10 +1864,56 @@ mod tests {
 <row r="1"><c r="ZZZZZZ1"><v>hostile</v></c><c r="A1"><v>kept</v></c></row>
 </sheetData>
 </worksheet>"#;
-        let rows = parse_sheet_rows(sheet.as_bytes(), &[]);
+        let rows = parse_sheet_rows(sheet.as_bytes(), &[], &mut 10).unwrap();
         assert_eq!(rows.len(), 1, "the good cell keeps its row: {rows:?}");
         // The hostile ZZZZZZ1 reference is rejected instead of remapping the
         // cell into column A or materializing a giant sparse row.
-        assert_eq!(rows[0], vec!["kept"]);
+        assert_eq!(rows[0], vec![(0, Arc::from("kept"))]);
+    }
+
+    #[test]
+    fn sparse_rows_share_strings_and_obey_budget() {
+        let xml = r#"<row><c r="XFD1" t="s"><v>0</v></c></row>"#.repeat(1000);
+        let shared = [Arc::<str>::from("a".repeat(1000))];
+        let rows = parse_sheet_rows(xml.as_bytes(), &shared, &mut 1000).unwrap();
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].0, 16383);
+        assert!(Arc::ptr_eq(&rows[999][0].1, &shared[0]));
+        assert!(parse_sheet_rows(xml.as_bytes(), &shared, &mut 999).is_err());
+    }
+    #[test]
+    fn huge_indent_and_depth_are_bounded() {
+        let mut state = DocxState::default();
+        parse_docx_body(
+            br#"<p><numPr/><ilvl val="18446744073709551615"/><r><t>word</t></r></p>"#,
+            &HashMap::new(),
+            &mut state,
+        );
+        assert!(state.markdown.contains("word") && state.markdown.len() < 100);
+        let xml = format!("{}<p>hidden</p>", "<sp>".repeat(MAX_XML_DEPTH + 1));
+        assert!(parse_slide(xml.as_bytes()).1.is_empty());
+        assert!(
+            parse_slide(br#"<p><pPr lvl="18446744073709551615"/>word</p>"#)
+                .1
+                .len()
+                < 100
+        );
+    }
+    #[test]
+    fn duplicate_slide_targets_are_rendered_once() {
+        let files = Files::from([
+            (
+                "ppt/presentation.xml".into(),
+                br#"<sldIdLst><sldId r:id="a"/><sldId r:id="a"/></sldIdLst>"#.to_vec(),
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                br#"<Relationship Id="a" Target="slide.xml"/>"#.to_vec(),
+            ),
+            ("ppt/slide.xml".into(), b"<p>body</p>".to_vec()),
+        ]);
+        let out = extract_pptx(&files).unwrap();
+        assert_eq!(out.sheets_or_slides, 1);
+        assert_eq!(out.text.matches("body").count(), 1);
     }
 }

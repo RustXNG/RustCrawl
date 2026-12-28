@@ -104,6 +104,7 @@ typedef struct {
     JSContext *ctx;
     JSClassID node_class;
     JSValue protos[RC_PROTO_COUNT];
+    uint8_t protos_installed;
     JSValue step;
     JSValue resolve_module;
     RcJsNode *doc;
@@ -1332,6 +1333,7 @@ static bool serialize_node(const RcJsNode *node, bool with_self, RcStrBuf *out, 
 
 static bool engine_expired(RcJsEngine *e);
 
+#define RC_MAX_CSS_SEL_LEN 65536u
 #define RC_MAX_CSS_STEPS 65536u
 
 typedef enum {
@@ -1361,6 +1363,7 @@ typedef struct {
     const RcJsNode *scope;
     int depth;
     CssBudget *budget;
+    bool timed_out;
 } CssCursor;
 
 static void css_ws(CssCursor *c) {
@@ -1374,7 +1377,15 @@ static bool css_ident_char(unsigned char ch) {
 static bool css_parse_ident(CssCursor *c, RcStrBuf *out) {
     out->len = 0;
     size_t start = c->pos;
+    size_t checkpoint = start;
     while (c->pos < c->len) {
+        if (c->pos - checkpoint >= 256) {
+            if (css_budget_tick(c->budget)) {
+                c->timed_out = true;
+                return false;
+            }
+            checkpoint = c->pos;
+        }
         unsigned char ch = (unsigned char)c->s[c->pos];
         if (ch == '\\') {
             c->pos++;
@@ -1536,6 +1547,7 @@ static bool attr_contains_word(const char *hay, size_t hlen, const char *word, s
 }
 
 static SelRes css_match_simple(const RcJsNode *el, CssCursor *c) {
+    if (css_budget_tick(c->budget)) return SEL_TIMEOUT;
     if (c->pos >= c->len) return SEL_ERR;
     char ch = c->s[c->pos];
     RcStrBuf tmp = {0};
@@ -1784,7 +1796,7 @@ done:
 err:
     sb_free(&tmp);
     sb_free(&val);
-    return SEL_ERR;
+    return c->timed_out ? SEL_TIMEOUT : SEL_ERR;
 }
 
 typedef struct {
@@ -1796,7 +1808,7 @@ typedef struct {
 static SelRes css_match_compound(const RcJsNode *el, const RcJsNode *scope, const char *s, size_t len,
                                  int depth, CssBudget *budget) {
     if (depth >= RC_MAX_CSS_DEPTH) return SEL_NO;
-    CssCursor c = {s, len, 0, scope, depth, budget};
+    CssCursor c = {s, len, 0, scope, depth, budget, false};
     if (len == 0) return SEL_ERR;
     SelRes all = SEL_YES;
     while (c.pos < c.len) {
@@ -2379,8 +2391,9 @@ static JSValue nat_protos(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     (void)this_val;
     (void)argc;
     RcJsEngine *e = (RcJsEngine *)JS_GetContextOpaque(ctx);
+    if (e->protos_installed) return JS_UNDEFINED;
+    e->protos_installed = 1;
     for (uint32_t i = 0; i < RC_PROTO_COUNT; i++) {
-        JS_FreeValue(ctx, e->protos[i]);
         e->protos[i] = JS_GetPropertyUint32(ctx, argv[0], i);
         if (JS_IsException(e->protos[i])) {
             e->protos[i] = JS_UNDEFINED;
@@ -2808,6 +2821,10 @@ static JSValue nat_find(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     size_t slen = 0;
     const char *sel = JS_ToCStringLen2(ctx, &slen, argv[1], false);
     if (!sel) return JS_EXCEPTION;
+    if (slen > RC_MAX_CSS_SEL_LEN) {
+        JS_FreeCString(ctx, sel);
+        return JS_ThrowDOMException(ctx, "SyntaxError", "selector too long");
+    }
     int32_t mode = 0;
     if (JS_ToInt32(ctx, &mode, argv[2]) != 0) {
         JS_FreeCString(ctx, sel);

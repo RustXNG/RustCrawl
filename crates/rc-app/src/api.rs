@@ -117,19 +117,46 @@ fn host_is_allowed_no_auth(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let bare = if let Some(rest) = host.strip_prefix('[') {
+    let bare = bare_authority_host(host);
+    host_is_loopback_or_bind(state, &bare)
+}
+
+/// Lowercased host of a Host/Origin/Referer authority, brackets stripped.
+fn bare_authority_host(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
-        host.split(':').next().unwrap_or("")
+        authority.split(':').next().unwrap_or("")
     }
-    .to_ascii_lowercase();
-    if matches!(bare.as_str(), "127.0.0.1" | "::1" | "localhost") {
-        return true;
-    }
-    state
-        .bind_host
-        .as_deref()
-        .is_some_and(|bh| bh.eq_ignore_ascii_case(&bare))
+    .to_ascii_lowercase()
+}
+
+fn host_is_loopback_or_bind(state: &AppState, host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "::1" | "localhost")
+        || state
+            .bind_host
+            .as_deref()
+            .is_some_and(|bh| bh.eq_ignore_ascii_case(host))
+}
+
+/// Host of an Origin/Referer URL; None when opaque ("null") or unparseable.
+fn cross_site_url_host(raw: &str) -> Option<String> {
+    let authority = raw.split_once("://")?.1;
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    (!authority.is_empty()).then(|| bare_authority_host(authority))
+}
+
+/// Browsers always attach Origin/Referer on cross-site requests; any such
+/// host outside loopback/bind is a browser page and must not pass in no-auth mode.
+fn cross_site_headers_rejected(state: &AppState, headers: &HeaderMap) -> bool {
+    [header::ORIGIN, header::REFERER].iter().any(|name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                cross_site_url_host(raw).is_none_or(|h| !host_is_loopback_or_bind(state, &h))
+            })
+    })
 }
 
 pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
@@ -140,6 +167,14 @@ pub(crate) fn auth_guard(state: &AppState, headers: &HeaderMap) -> Option<Respon
                 StatusCode::FORBIDDEN,
                 "forbidden_host",
                 "Host header rejected (set RUSTCRAWL_TOKEN or RUSTCRAWL_KEYS for remote access)",
+            ));
+        }
+        // Reject cross-site browser GETs; curl/CLI requests carry neither header.
+        if cross_site_headers_rejected(state, headers) {
+            return Some(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "cross-site Origin or Referer rejected (set RUSTCRAWL_TOKEN or RUSTCRAWL_KEYS for remote access)",
             ));
         }
         if !state.limiter.is_enabled() {
@@ -1642,6 +1677,84 @@ mod tests {
             assert_eq!(got, StatusCode::TOO_MANY_REQUESTS);
         }
         assert_eq!(status(&app, Some("good"), b, "x").await, StatusCode::OK);
+    }
+
+    fn no_auth_state() -> AppState {
+        let client = FetchClient::new(FetchConfig::default()).unwrap();
+        AppState::new(client, WatchStore::default(), None, None)
+    }
+
+    async fn no_auth_status(
+        app: &Router,
+        origin: Option<&str>,
+        referer: Option<&str>,
+    ) -> StatusCode {
+        let mut req = Request::get("/runs");
+        if let Some(o) = origin {
+            req = req.header(header::ORIGIN, o);
+        }
+        if let Some(r) = referer {
+            req = req.header(header::REFERER, r);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn no_auth_mode_rejects_cross_site_origin_and_referer() {
+        let app = router(no_auth_state());
+        // curl/CLI/SDK requests carry neither header and keep working.
+        assert_eq!(no_auth_status(&app, None, None).await, StatusCode::OK);
+        // Same-host browser origins and referers are allowed.
+        assert_eq!(
+            no_auth_status(&app, Some("http://127.0.0.1:8080"), None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            no_auth_status(&app, Some("http://[::1]:8080"), None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            no_auth_status(&app, None, Some("https://localhost:8080/page")).await,
+            StatusCode::OK
+        );
+        // Cross-site origins and referers are rejected with 403.
+        assert_eq!(
+            no_auth_status(&app, Some("https://evil.example"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            no_auth_status(&app, None, Some("https://evil.example/page")).await,
+            StatusCode::FORBIDDEN
+        );
+        // Opaque "null" origins (sandboxed frames) are rejected too.
+        assert_eq!(
+            no_auth_status(&app, Some("null"), None).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn no_auth_mode_allows_bind_host_origin() {
+        let app = router(no_auth_state().with_bind_host("192.0.2.10".into()));
+        let req = Request::get("/runs")
+            .header(header::HOST, "192.0.2.10:8080")
+            .header(header::ORIGIN, "http://192.0.2.10:8080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let req = Request::get("/runs")
+            .header(header::HOST, "192.0.2.10:8080")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

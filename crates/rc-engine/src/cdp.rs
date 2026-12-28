@@ -21,6 +21,8 @@ use crate::egress_proxy::EgressProxy;
 
 /// Largest accepted WebSocket message; keeps a runaway page from exhausting RAM.
 const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024;
+const DEVTOOLS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DEVTOOLS_RESPONSE: u64 = 4 * 1024 * 1024;
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_OBSERVED_BODY_CHARS: usize = 256 * 1024;
@@ -456,18 +458,31 @@ impl ChromeInstance {
         };
         let binary = discover_chrome(chrome_path)
             .ok_or_else(|| "no Chrome binary found; set RUSTCRAWL_CHROME_PATH".to_string())?;
-        let profile = std::env::temp_dir().join(format!(
+        #[cfg(unix)]
+        let root = crate::daemon::private_runtime_dir().unwrap_or_else(std::env::temp_dir);
+        #[cfg(not(unix))]
+        let root = std::env::temp_dir();
+        let profile = root.join(format!(
             "rustcrawl-chrome-{}-{}",
             std::process::id(),
             random_hex(6)
         ));
-        std::fs::create_dir_all(&profile)
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&profile)
             .map_err(|err| format!("profile {}: {err}", profile.display()))?;
 
         let mut command = Command::new(&binary);
         command
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--disable-quic")
+            .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-blink-features=AutomationControlled")
@@ -495,6 +510,7 @@ impl ChromeInstance {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         if let Some(proxy) = &egress {
+            command.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
             command.arg(format!("--proxy-server={}", proxy.url()));
             // `<-loopback>` keeps even loopback destinations inside the proxy.
             command.arg("--proxy-bypass-list=<-loopback>");
@@ -603,11 +619,8 @@ impl ChromeInstance {
     /// A browser launched without `--proxy-server` (the shared daemon) still
     /// gets pinned egress, so a public fetch is never resolved twice.
     async fn egress_url(&self, opts: &CdpFetchOpts) -> Result<Option<String>, String> {
-        let user_proxy = opts
-            .proxy
-            .as_deref()
-            .is_some_and(|proxy| !proxy.trim().is_empty());
-        if !opts.public_only || user_proxy {
+        // Explicit upstreams need a separate proxy for the lifetime of this context.
+        if !opts.public_only || configured_proxy(opts)?.is_some() {
             return Ok(None);
         }
         let mut guard = self.egress.lock().await;
@@ -655,6 +668,12 @@ async fn browser_ws_url(port: u16) -> Result<String, String> {
 }
 
 async fn http_get_json(port: u16, path: &str) -> Result<Value, String> {
+    tokio::time::timeout(DEVTOOLS_TIMEOUT, read_devtools_json(port, path))
+        .await
+        .map_err(|_| "devtools response timed out".to_string())?
+}
+
+async fn read_devtools_json(port: u16, path: &str) -> Result<Value, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|err| format!("devtools connect: {err}"))?;
@@ -667,9 +686,13 @@ async fn http_get_json(port: u16, path: &str) -> Result<Value, String> {
         .map_err(|err| format!("devtools request: {err}"))?;
     let mut body = Vec::new();
     stream
+        .take(MAX_DEVTOOLS_RESPONSE + 1)
         .read_to_end(&mut body)
         .await
         .map_err(|err| format!("devtools response: {err}"))?;
+    if body.len() as u64 > MAX_DEVTOOLS_RESPONSE {
+        return Err("devtools response too large".into());
+    }
     let split = body
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -998,6 +1021,22 @@ impl CdpClient {
     }
 }
 
+fn configured_proxy(opts: &CdpFetchOpts) -> Result<Option<&str>, String> {
+    let proxy = opts
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(raw) = proxy
+        && !Url::parse(raw).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "socks5" | "socks5h") && url.host().is_some()
+        })
+    {
+        return Err("invalid browser proxy: expected http, socks5, or socks5h".into());
+    }
+    Ok(proxy)
+}
+
 async fn fetch_with_client(
     client: &mut CdpClient,
     opts: &CdpFetchOpts,
@@ -1017,15 +1056,24 @@ async fn fetch_with_client(
     client.events.clear();
 
     let mut context_params = json!({ "disposeOnDetach": true });
-    if let Some(proxy) = opts
-        .proxy
-        .as_deref()
-        .filter(|proxy| !proxy.trim().is_empty())
-    {
+    let upstream = configured_proxy(opts)?;
+    let pinned = if opts.public_only && (upstream.is_some() || egress.is_none()) {
+        Some(
+            EgressProxy::start(true, upstream)
+                .await
+                .map_err(|err| format!("egress proxy: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let pinned_url = pinned.as_ref().map(|proxy| proxy.url());
+    let proxy = if opts.public_only {
+        pinned_url.as_deref().or(egress)
+    } else {
+        upstream
+    };
+    if let Some(proxy) = proxy {
         context_params["proxyServer"] = Value::String(proxy.to_string());
-    } else if let Some(egress) = egress {
-        context_params["proxyServer"] = Value::String(egress.to_string());
-        // Never bypass the pinning proxy, including for loopback destinations.
         context_params["proxyBypassList"] = Value::String("<-loopback>".to_string());
     }
     let context = client
@@ -1140,7 +1188,7 @@ async fn run_navigation(
                 .call(
                     Some(session),
                     "Page.addScriptToEvaluateOnNewDocument",
-                    json!({ "source": local_storage_seed(state), "runImmediately": true }),
+                    json!({ "source": local_storage_seed(state, &opts.url), "runImmediately": true }),
                     setup,
                 )
                 .await?;
@@ -1377,20 +1425,20 @@ fn storage_cookie_param(cookie: &StorageCookie) -> Value {
     params
 }
 
-fn local_storage_seed(state: &StorageState) -> String {
-    let mut seed = Map::new();
-    for origin in &state.origins {
-        let mut items = Map::new();
-        for (name, value) in &origin.local_storage {
-            items.insert(name.clone(), Value::String(value.clone()));
-        }
-        seed.insert(origin.origin.clone(), Value::Object(items));
+fn local_storage_seed(state: &StorageState, target_url: &str) -> String {
+    let Ok(target) = Url::parse(target_url) else {
+        return String::new();
+    };
+    let target_origin = target.origin().ascii_serialization();
+    let items = state.local_storage_for(&target_origin);
+    if items.is_empty() {
+        return String::new();
     }
-    let seed = serde_json::to_string(&Value::Object(seed)).unwrap_or_else(|_| "{}".to_string());
+    let origin = json!(target_origin);
+    let entries = json!(items);
     format!(
-        "(() => {{ try {{ const seed = {seed}; \
-         const items = seed[location.origin]; \
-         if (items) {{ for (const [key, value] of Object.entries(items)) {{ localStorage.setItem(key, value); }} }} \
+        "(() => {{ try {{ if (location.origin !== {origin}) return; \
+         for (const [key, value] of {entries}) {{ localStorage.setItem(key, value); }} \
          }} catch (error) {{ console.debug('rustcrawl localStorage seed failed', error); }} }})();"
     )
 }
@@ -1573,26 +1621,7 @@ async fn observe_apis(
 }
 
 fn is_public_api_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    match parsed.host() {
-        Some(url::Host::Domain(domain)) => {
-            let domain = domain.to_ascii_lowercase();
-            !(domain == "localhost"
-                || domain.ends_with(".localhost")
-                || domain.ends_with(".local")
-                || domain.ends_with(".internal"))
-        }
-        Some(url::Host::Ipv4(ip)) => {
-            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
-        }
-        Some(url::Host::Ipv6(ip)) => !(ip.is_loopback() || ip.is_unspecified()),
-        None => false,
-    }
+    crate::net::validate_public_url(url).is_ok()
 }
 
 async fn eval_string(
@@ -1665,11 +1694,17 @@ async fn eval_bool(
 /// Minimal RFC 6455 client: no extensions, no TLS, no server-side framing.
 struct WsClient {
     stream: TcpStream,
-    fragments: Vec<u8>,
+    fragments: Option<Vec<u8>>,
 }
 
 impl WsClient {
     async fn connect(ws_url: &str) -> Result<Self, String> {
+        tokio::time::timeout(DEVTOOLS_TIMEOUT, Self::handshake(ws_url))
+            .await
+            .map_err(|_| "websocket handshake timed out".to_string())?
+    }
+
+    async fn handshake(ws_url: &str) -> Result<Self, String> {
         let (host, port, path) = parse_ws_url(ws_url)?;
         let mut stream = TcpStream::connect((host.as_str(), port))
             .await
@@ -1716,7 +1751,7 @@ impl WsClient {
         }
         Ok(Self {
             stream,
-            fragments: Vec::new(),
+            fragments: None,
         })
     }
 
@@ -1735,21 +1770,25 @@ impl WsClient {
     /// Reads one full text message, answering pings and close frames.
     async fn recv(&mut self) -> Result<String, String> {
         loop {
-            let frame = read_frame(&mut self.stream).await?;
+            let frame = read_frame(&mut self.stream, self.fragments.as_ref().map(Vec::len)).await?;
             match frame.opcode {
                 0x1 | 0x2 => {
                     if frame.fin {
-                        self.fragments.clear();
                         return String::from_utf8(frame.payload)
                             .map_err(|err| format!("websocket text: {err}"));
                     }
-                    self.fragments = frame.payload;
+                    self.fragments = Some(frame.payload);
                 }
                 0x0 => {
-                    self.fragments.extend_from_slice(&frame.payload);
+                    self.fragments
+                        .as_mut()
+                        .expect("validated continuation")
+                        .extend_from_slice(&frame.payload);
                     if frame.fin {
-                        let text = String::from_utf8(std::mem::take(&mut self.fragments))
-                            .map_err(|err| format!("websocket text: {err}"))?;
+                        let text = String::from_utf8(
+                            self.fragments.take().expect("validated continuation"),
+                        )
+                        .map_err(|err| format!("websocket text: {err}"))?;
                         return Ok(text);
                     }
                 }
@@ -1855,7 +1894,7 @@ fn decode_frame_header(bytes: &[u8]) -> Result<Option<FrameHeader>, String> {
     Ok(Some((fin, opcode, mask, length, offset)))
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<WsFrame, String> {
+async fn read_frame(stream: &mut TcpStream, fragmented: Option<usize>) -> Result<WsFrame, String> {
     let mut header = Vec::with_capacity(14);
     let (fin, opcode, mask, length, _) = loop {
         if let Some(parsed) = decode_frame_header(&header)? {
@@ -1871,11 +1910,24 @@ async fn read_frame(stream: &mut TcpStream) -> Result<WsFrame, String> {
             return Err("websocket: header too large".to_string());
         }
     };
-    let mut payload = vec![0u8; length as usize];
-    stream
-        .read_exact(&mut payload)
-        .await
-        .map_err(|err| format!("websocket read: {err}"))?;
+    match (opcode, fragmented) {
+        (0, None) => return Err("websocket: unexpected continuation".into()),
+        (0, Some(n)) if n.saturating_add(length as usize) > MAX_MESSAGE_BYTES as usize => {
+            return Err("websocket: message too large".into());
+        }
+        (1 | 2, Some(_)) => return Err("websocket: interrupted fragmented message".into()),
+        _ => {}
+    }
+    let mut payload = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while payload.len() < length as usize {
+        let n = chunk.len().min(length as usize - payload.len());
+        stream
+            .read_exact(&mut chunk[..n])
+            .await
+            .map_err(|err| format!("websocket read: {err}"))?;
+        payload.extend_from_slice(&chunk[..n]);
+    }
     if let Some(mask) = mask {
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % 4];
@@ -2041,6 +2093,39 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[tokio::test]
+    async fn websocket_rejects_invalid_continuations_before_reading_payload() {
+        for fragmented in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut client = WsClient {
+                stream,
+                fragments: None,
+            };
+            if fragmented {
+                peer.write_all(&[1, 1, b'x', 0x80, 127]).await.unwrap();
+                peer.write_all(&MAX_MESSAGE_BYTES.to_be_bytes())
+                    .await
+                    .unwrap();
+            } else {
+                peer.write_all(&[0x80, 0]).await.unwrap();
+            }
+            peer.shutdown().await.unwrap();
+            let err = client.recv().await.unwrap_err();
+            assert!(
+                err.contains(if fragmented {
+                    "too large"
+                } else {
+                    "unexpected continuation"
+                }),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -2286,6 +2371,8 @@ mod tests {
         assert!(is_public_api_url("https://api.example.com/v1/items"));
         assert!(!is_public_api_url("http://127.0.0.1:3000/api"));
         assert!(!is_public_api_url("http://localhost/api"));
+        assert!(!is_public_api_url("http://[::ffff:127.0.0.1]/api"));
+        assert!(!is_public_api_url("http://100.64.0.1/api"));
         assert!(!is_public_api_url("http://192.168.1.4/api"));
         assert!(!is_public_api_url("ftp://example.com/api"));
         assert!(!is_public_api_url("not a url"));
@@ -2394,7 +2481,13 @@ mod tests {
                 local_storage: vec![("token".into(), "v\"1".into())],
             }],
         };
-        let script = local_storage_seed(&state);
+        let mut state = state;
+        state.origins.push(StorageOrigin {
+            origin: "https://x.test:8443".into(),
+            local_storage: vec![("secret".into(), "unrelated".into())],
+        });
+        let script = local_storage_seed(&state, "https://x.test/path");
+        assert!(!script.contains("unrelated"));
         assert!(script.contains("location.origin"));
         assert!(script.contains("localStorage.setItem"));
         assert!(script.contains("v\\\"1"));
@@ -2495,7 +2588,7 @@ mod tests {
 
         let mut events: Vec<Value> = Vec::new();
         loop {
-            let frame = match read_frame(&mut stream).await {
+            let frame = match read_frame(&mut stream, None).await {
                 Ok(frame) => frame,
                 Err(_) => return,
             };
@@ -2522,7 +2615,16 @@ mod tests {
                 .unwrap_or("");
 
             let result = match method.as_str() {
-                "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+                "Target.createBrowserContext" => {
+                    assert_eq!(params["proxyBypassList"], "<-loopback>");
+                    assert!(
+                        params["proxyServer"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("http://127.0.0.1:")
+                    );
+                    json!({ "browserContextId": "ctx-1" })
+                }
                 "Target.createTarget" => json!({ "targetId": "target-1" }),
                 "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
                 "Page.navigate" => {
@@ -2677,6 +2779,7 @@ mod tests {
             }],
         };
         let mut opts = CdpFetchOpts::new("https://example.test/page", BrowserScreen::Headless);
+        opts.proxy = Some("socks5h://upstream.test:1080".into());
         opts.storage_state = Some(std::mem::take(&mut state));
         opts.wait_for = Some("h1".into());
         opts.observe_apis = true;

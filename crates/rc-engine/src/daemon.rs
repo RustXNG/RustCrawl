@@ -74,7 +74,17 @@ pub fn default_socket_path() -> PathBuf {
         if let Some(dir) = private_runtime_dir() {
             return dir.join(SOCKET_NAME);
         }
-        PathBuf::from(format!("/tmp/rustcrawl-chrome-{}.sock", current_uid()))
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let dir = PathBuf::from(format!("/tmp/rustcrawl-daemon-{}", current_uid()));
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        if dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == current_uid() && m.mode() & 0o7777 == 0o700)
+        {
+            return dir.join(SOCKET_NAME);
+        }
+        // Fail closed without changing the public path API.
+        PathBuf::from("/dev/null").join(SOCKET_NAME)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -82,18 +92,21 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
 
 /// Returns `$XDG_RUNTIME_DIR` only when nobody else can reach it.
-#[cfg(target_os = "linux")]
-fn private_runtime_dir() -> Option<PathBuf> {
+#[cfg(unix)]
+pub(crate) fn private_runtime_dir() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-    let meta = std::fs::metadata(&dir).ok()?;
+    if !dir.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
     if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
         return None;
     }
@@ -166,6 +179,7 @@ pub async fn run_daemon_worker(socket_path: PathBuf) -> Result<(), String> {
         .map_err(|err| format!("daemon bind {}: {err}", socket_path.display()))?;
     set_socket_mode(&socket_path)?;
 
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
     let state = Arc::new(DaemonState::new());
     let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<()>(4);
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -177,9 +191,11 @@ pub async fn run_daemon_worker(socket_path: PathBuf) -> Result<(), String> {
                         if !peer_is_owner(&stream) {
                             continue;
                         }
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
                         let state = Arc::clone(&state);
                         let stop = stop_tx.clone();
                         tasks.push(tokio::spawn(async move {
+                            let _permit = permit;
                             serve(stream, state, stop).await;
                         }));
                         tasks.retain(|task| !task.is_finished());
@@ -267,16 +283,22 @@ async fn serve(
     state: Arc<DaemonState>,
     stop: tokio::sync::mpsc::Sender<()>,
 ) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        let mut limited = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            limited.read_until(b'\n', &mut line),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => {}
+            _ => return,
         }
         if line.len() > MAX_LINE_BYTES {
             let reply = DaemonReply::FetchErr {
@@ -285,7 +307,7 @@ async fn serve(
             let _ = write_half.write_all(&encode_line(&reply)).await;
             return;
         }
-        let call: DaemonCall = match serde_json::from_str(line.trim_end()) {
+        let call: DaemonCall = match serde_json::from_slice(&line) {
             Ok(call) => call,
             Err(err) => {
                 let reply = DaemonReply::FetchErr {
@@ -390,7 +412,7 @@ async fn request_at(
     call: &DaemonCall,
     timeout: Duration,
 ) -> Result<DaemonReply, String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let mut stream = UnixStream::connect(socket)
         .await
@@ -404,16 +426,19 @@ async fn request_at(
         .write_all(&request)
         .await
         .map_err(|err| format!("daemon write: {err}"))?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let read = tokio::time::timeout(timeout, reader.read_line(&mut line))
+    let mut reader = BufReader::new(stream).take((MAX_LINE_BYTES + 1) as u64);
+    let mut line = Vec::new();
+    let read = tokio::time::timeout(timeout, reader.read_until(b'\n', &mut line))
         .await
         .map_err(|_| "daemon: reply timed out".to_string())?
         .map_err(|err| format!("daemon read: {err}"))?;
-    if read == 0 || line.len() > MAX_LINE_BYTES {
+    if line.len() > MAX_LINE_BYTES {
+        return Err("daemon: reply too large".into());
+    }
+    if read == 0 {
         return Err("daemon: empty reply".to_string());
     }
-    serde_json::from_str(line.trim_end()).map_err(|err| format!("daemon: bad reply: {err}"))
+    serde_json::from_slice(&line).map_err(|err| format!("daemon: bad reply: {err}"))
 }
 
 /// Verifies the peer of `stream` runs as the same user.
@@ -456,27 +481,24 @@ fn set_socket_mode(path: &Path) -> Result<(), String> {
 /// Takes the exclusive lock that guarantees a single daemon per socket.
 #[cfg(target_os = "linux")]
 fn take_lock(socket: &Path) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    let path = lock_path(socket);
-    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    // SAFETY: the path is a NUL-terminated string and mode is a valid creation mode.
-    let fd = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let owned = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path(socket))
+        .ok()?;
+    let meta = owned.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != current_uid() {
         return None;
     }
-    // SAFETY: `fd` is a fresh descriptor owned by this function.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    use std::os::fd::AsRawFd;
     // SAFETY: `owned` holds a valid descriptor for the lock file.
     let locked = unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    locked.then_some(owned)
+    locked.then(|| owned.into())
 }
 
 /// Recovers the lock descriptor inherited from the process that spawned us.
@@ -487,13 +509,28 @@ fn adopt_lock(socket: &Path) -> Result<std::os::fd::OwnedFd, String> {
     if let Some(fd) = std::env::var_os(LOCK_FD_ENV)
         .and_then(|value| value.to_str().and_then(|value| value.parse::<i32>().ok()))
     {
-        // SAFETY: the descriptor was inherited already locked; only CLOEXEC changes.
-        let valid = unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
-        if valid {
-            // SAFETY: as above; the descriptor belongs to this process now.
-            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-            // SAFETY: ownership of a validated inherited descriptor moves into `OwnedFd`.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        use std::os::unix::fs::MetadataExt;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat initializes the output on success.
+        if fd >= 3 && unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+            // SAFETY: fstat succeeded.
+            let stat = unsafe { stat.assume_init() };
+            let matches = lock_path(socket).symlink_metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta.uid() == current_uid()
+                    && meta.dev() == stat.st_dev
+                    && meta.ino() == stat.st_ino
+            });
+            // SAFETY: both operations use the checked inherited descriptor.
+            if matches
+                && unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                        && libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0
+                }
+            {
+                // SAFETY: the launcher transferred this lock descriptor to the worker.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
         }
     }
     take_lock(socket).ok_or_else(|| "daemon already running".to_string())
@@ -653,6 +690,19 @@ mod tests {
         let path = default_socket_path();
         assert!(path.to_string_lossy().ends_with(SOCKET_NAME));
         assert!(path.is_absolute());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_lock_refuses_symlinks() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let socket = std::env::temp_dir().join(format!("rc-lock-{}", u64::from_ne_bytes(nonce)));
+        let path = lock_path(&socket);
+        std::os::unix::fs::symlink(&socket, &path).unwrap();
+        assert!(take_lock(&socket).is_none());
+        assert!(!socket.exists());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! state, framesets, framework data URLs, and RSS/Atom feeds.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use memchr::{memchr, memchr_iter, memchr2, memmem};
 use quick_xml::Reader;
@@ -387,7 +388,7 @@ fn render_json_ld_product(
         let currency = str_field(offer, "priceCurrency");
         if !price.is_empty() {
             let url = str_field(offer, "url");
-            let link = if url.is_empty() {
+            let link = if url.is_empty() || !safe_url(&url) {
                 html_escape(&price)
             } else {
                 format!(
@@ -576,7 +577,7 @@ fn render_json_ld_itemlist(map: &serde_json::Map<String, Value>) -> Option<(Stri
             continue;
         }
         match url {
-            Some(u) if !u.is_empty() => html.push_str(&format!(
+            Some(u) if !u.is_empty() && safe_url(&u) => html.push_str(&format!(
                 "<li><a href=\"{}\">{}</a></li>",
                 html_escape(&u),
                 html_escape(name.trim())
@@ -861,10 +862,14 @@ fn render_flight_element(items: &[Value], out: &mut String, title: &mut String, 
     let attrs = props
         .map(|p| {
             let mut a = String::new();
-            if let Some(Value::String(href)) = p.get("href") {
+            if let Some(Value::String(href)) = p.get("href")
+                && safe_url(href)
+            {
                 a.push_str(&format!(" href=\"{}\"", html_escape(href)));
             }
-            if let Some(Value::String(src)) = p.get("src") {
+            if let Some(Value::String(src)) = p.get("src")
+                && safe_url(src)
+            {
                 a.push_str(&format!(" src=\"{}\"", html_escape(src)));
             }
             if let Some(Value::String(alt)) = p.get("alt") {
@@ -1216,7 +1221,10 @@ fn has_real_html_tag(text: &str) -> bool {
     })
 }
 
-const BLOCKED_TAGS: [&str; 3] = ["script", "style", "iframe"];
+const BLOCKED_TAGS: [&str; 12] = [
+    "script", "style", "iframe", "object", "embed", "meta", "base", "link", "form", "template",
+    "svg", "math",
+];
 
 struct BlockedTag {
     start: usize,
@@ -1225,7 +1233,7 @@ struct BlockedTag {
     closing: bool,
 }
 
-/// Finds the next `<script|style|iframe ...>` tag, opening or closing.
+/// Finds the next opening or closing tag on the blocklist.
 ///
 /// `gt` carries the last `>` found between calls with a rising `pos`.
 fn next_blocked_tag(html: &str, mut pos: usize, gt: &mut usize) -> Option<BlockedTag> {
@@ -1244,14 +1252,13 @@ fn next_blocked_tag(html: &str, mut pos: usize, gt: &mut usize) -> Option<Blocke
         else {
             continue;
         };
-        // Every tag needs a `>`; without one here there is none later either.
         let after = at + name.len();
         if *gt < after {
-            *gt = after + memchr(b'>', &bytes[after..])?;
+            *gt = memchr(b'>', &bytes[after..]).map_or(bytes.len(), |i| after + i);
         }
         return Some(BlockedTag {
             start,
-            end: *gt + 1,
+            end: (*gt + 1).min(bytes.len()),
             name,
             closing,
         });
@@ -1275,13 +1282,16 @@ fn cut_tags(html: &str, end_of: impl Fn(&BlockedTag) -> Option<usize>) -> Option
     kept.finish()
 }
 
-/// Removes script/style/iframe elements (to EOF when unclosed) and stray tags.
+/// Removes blocked elements (to EOF when unclosed) and stray tags.
 fn strip_blocked_tags(html: &str) -> Option<String> {
     // Clean markup costs this one scan.
     next_blocked_tag(html, 0, &mut 0)?;
     let mut current = Cow::Borrowed(html);
     // Whole elements go first, one kind at a time, so a stray tag cannot hide an opener.
     for name in BLOCKED_TAGS {
+        if matches!(name, "embed" | "meta" | "base" | "link") {
+            continue;
+        }
         let next = cut_tags(&current, |tag| {
             (!tag.closing && tag.name == name).then(|| {
                 closing_tag(&current, tag.end, current.len(), &[name], true)
@@ -1315,15 +1325,108 @@ fn handler_value_end(s: &str, name_end: usize) -> Option<usize> {
     (len > 0).then_some(at + len)
 }
 
-/// Removes `on*=` handlers and `javascript:` schemes.
+fn safe_url(value: &str) -> bool {
+    let mut scheme = String::new();
+    let mut rest = value;
+    while let Some(mut ch) = rest.chars().next() {
+        rest = &rest[ch.len_utf8()..];
+        if ch == '&' {
+            if let Some(number) = rest.strip_prefix('#') {
+                let (digits, radix) = number
+                    .strip_prefix(['x', 'X'])
+                    .map_or((number, 10), |s| (s, 16));
+                let len = digits
+                    .bytes()
+                    .take_while(|b| {
+                        if radix == 16 {
+                            b.is_ascii_hexdigit()
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                    .count();
+                if len != 0 {
+                    ch = u32::from_str_radix(&digits[..len], radix)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    rest = digits[len..].strip_prefix(';').unwrap_or(&digits[len..]);
+                }
+            } else {
+                for (entity, decoded) in [
+                    ("colon;", ':'),
+                    ("Tab;", '\t'),
+                    ("NewLine;", '\n'),
+                    ("sol;", '/'),
+                    ("quest;", '?'),
+                    ("num;", '#'),
+                ] {
+                    if let Some(tail) = rest.strip_prefix(entity) {
+                        ch = decoded;
+                        rest = tail;
+                        break;
+                    }
+                }
+            }
+        }
+        match ch {
+            '/' | '?' | '#' => return true,
+            ':' => return matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel"),
+            '\0'..=' ' => (),
+            _ if scheme.len() < 7 => scheme.push(ch.to_ascii_lowercase()),
+            _ => (),
+        }
+    }
+    true
+}
+
+fn unsafe_attribute_end(html: &str, at: usize, budget: &mut usize) -> Option<usize> {
+    let name = [
+        "href",
+        "src",
+        "action",
+        "formaction",
+        "xlink:href",
+        "data",
+        "poster",
+    ]
+    .into_iter()
+    .find(|n| starts_ci(html, at, n))?;
+    let start = skip_ws(html, eat(html, at + name.len(), b'=')?);
+    let rest = &html[start..];
+    let (value, end) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+        let len = rest[1..].find(quote).unwrap_or(rest.len() - 1);
+        (&rest[1..1 + len], (start + len + 2).min(html.len()))
+    } else {
+        let len = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        (&rest[..len], start + len)
+    };
+    // Malformed attributes can overlap and repeatedly scan the same suffix.
+    if value.len() > *budget {
+        return Some(html.len());
+    }
+    *budget -= value.len();
+    (!safe_url(value)).then_some(end)
+}
+
 fn strip_active_text(html: &str) -> Option<String> {
     let bytes = html.as_bytes();
     let mut kept = Kept::new(html);
     let mut at = 0;
     // Names ending before this offset are already known to carry no value.
     let mut no_handler_before = 0;
+    let mut url_budget = html.len().saturating_mul(4);
     while at < bytes.len() {
         let end = match bytes[at] {
+            b if matches!(
+                b.to_ascii_lowercase(),
+                b'h' | b's' | b'a' | b'f' | b'x' | b'd' | b'p'
+            ) && !word_before(html, at) =>
+            {
+                unsafe_attribute_end(html, at, &mut url_budget)
+            }
             b'o' | b'O'
                 if at >= no_handler_before
                     && starts_ci(html, at, "on")
@@ -1357,7 +1460,7 @@ fn strip_active_text(html: &str) -> Option<String> {
     kept.finish()
 }
 
-/// Strips script/style/iframe elements and active-content attributes.
+/// Strips blocked elements and active-content attributes.
 ///
 /// Markup that keeps re-forming active content is dropped.
 fn sanitize_html(html: &str) -> Cow<'_, str> {
@@ -1381,17 +1484,22 @@ fn render_nuxt_data(data: &[Value]) -> (String, String) {
 
     // Key/value pairs sit interleaved in the flat array.
     let mut i = 0usize;
+    let mut emitted = HashSet::new();
+    let mut titles = HashSet::new();
     while i + 1 < data.len() {
+        if html.len() >= MAX_HTML_CHARS {
+            break;
+        }
         if let Some(key) = data[i].as_str() {
             if TITLE_KEYS.contains(&key) && title.is_empty() {
-                if let Some(value) = nuxt_resolve(data, i + 1, 0)
-                    && let Some(s) = value.as_str()
+                if let Some((idx, s)) = nuxt_resolve(data, i + 1, 0)
+                    && titles.insert(idx)
                 {
                     title.push_str(s.trim());
                 }
             } else if PROSE_KEYS.contains(&key)
-                && let Some(value) = nuxt_resolve(data, i + 1, 0)
-                && let Some(s) = value.as_str()
+                && let Some((idx, s)) = nuxt_resolve(data, i + 1, 0)
+                && emitted.insert(idx)
             {
                 let clean = trim_newlines(s.trim());
                 if clean.chars().count() >= PROSE_MIN_CHARS {
@@ -1408,17 +1516,18 @@ fn render_nuxt_data(data: &[Value]) -> (String, String) {
                 let clean = trim_newlines(s.trim());
                 if clean.chars().count() >= 256 && !clean.starts_with('/') && !clean.contains(';') {
                     emit_prose(&clean, &mut html);
-                    if html.len() > MAX_HTML_CHARS {
+                    if html.len() >= MAX_HTML_CHARS {
                         break;
                     }
                 }
             }
         }
     }
+    html.truncate(crate::slice::utf8_prefix(&html, MAX_HTML_CHARS).len());
     (title, html)
 }
 
-fn nuxt_resolve(data: &[Value], index: usize, depth: usize) -> Option<Value> {
+fn nuxt_resolve(data: &[Value], index: usize, depth: usize) -> Option<(usize, &str)> {
     if depth > 8 {
         return None;
     }
@@ -1427,10 +1536,7 @@ fn nuxt_resolve(data: &[Value], index: usize, depth: usize) -> Option<Value> {
             let idx = n.as_u64()? as usize;
             nuxt_resolve(data, idx, depth + 1)
         }
-        Value::String(s) => {
-            // Markers wrap referenced values in ["Reactive", ref] arrays.
-            Some(Value::String(s.clone()))
-        }
+        Value::String(s) => Some((index, s)),
         Value::Array(items) => {
             if let Some(marker) = items.first().and_then(|v| v.as_str())
                 && matches!(marker, "Reactive" | "ShallowReactive" | "Proxy")
@@ -1439,9 +1545,9 @@ fn nuxt_resolve(data: &[Value], index: usize, depth: usize) -> Option<Value> {
                 let idx = n.as_u64()? as usize;
                 return nuxt_resolve(data, idx, depth + 1);
             }
-            Some(Value::Array(items.clone()))
+            None
         }
-        other => Some(other.clone()),
+        _ => None,
     }
 }
 
@@ -1703,7 +1809,7 @@ pub fn extract_feed_to_html(xml: &str) -> Option<EmbeddedExtraction> {
                     }
                     "item" | "entry" => {
                         if !item_title.is_empty() || !item_description.is_empty() {
-                            let heading = if item_link.is_empty() {
+                            let heading = if item_link.is_empty() || !safe_url(&item_link) {
                                 format!("<h2>{}</h2>", html_escape(&item_title))
                             } else {
                                 format!(
@@ -2054,7 +2160,7 @@ mod tests {
             (r#"<p>a</p><on=""script>alert(1)"#, "<p>a</p>"),
             ("javajavascript:script:x", "x"),
             ("<a on-click = go() data-x>", "<a  data-x>"),
-            ("<p>keep <script", "<p>keep <script"),
+            ("<p>keep <script", "<p>keep "),
         ] {
             assert_eq!(sanitize_html(input), expected, "{input}");
         }
@@ -2073,6 +2179,7 @@ mod tests {
             "<script id=x ",
             "<script id=\"x\">",
             "on-",
+            "href=",
             "<link ",
             "<frame ",
         ] {
@@ -2109,5 +2216,74 @@ mod tests {
             hostile = Value::Array(vec![hostile]);
         }
         assert!(instruction_texts(&hostile).is_empty());
+    }
+
+    #[test]
+    fn strips_obfuscated_attributes_and_blocked_tags() {
+        for url in [
+            "jav&#x61;script:x",
+            "javascript&#58;x",
+            "java\tscript:x",
+            "java\nscript:x",
+            "vbscript:x",
+            "data:text/html,x",
+            "data&colon;x",
+            "java&Tab;script:x",
+            "file:x",
+        ] {
+            assert_eq!(
+                sanitize_html(&format!("<a href=\"{url}\">ok</a>")),
+                "<a >ok</a>"
+            );
+        }
+        for attr in [
+            "href",
+            "src",
+            "action",
+            "formaction",
+            "xlink:href",
+            "data",
+            "poster",
+        ] {
+            assert_eq!(
+                sanitize_html(&format!("<a {attr}=data:evil>ok</a>")),
+                "<a >ok</a>"
+            );
+        }
+        for name in BLOCKED_TAGS {
+            assert_eq!(sanitize_html(&format!("ok<{name}")), "ok");
+        }
+        assert_eq!(
+            sanitize_html("<meta><base><embed><link>ok<svg>bad</svg>"),
+            "ok"
+        );
+        for url in ["/x:y", "?a:b", "#x:y", "HTTPS://x", "tel:1", "mailto:a"] {
+            assert!(safe_url(url));
+        }
+    }
+    #[test]
+    fn nuxt_emits_shared_text_once() {
+        let mut data = vec![Value::String("word ".repeat(2000))];
+        for _ in 0..100_000 {
+            data.extend([Value::from("content"), Value::from(0)]);
+        }
+        assert_eq!(render_nuxt_data(&data).1.matches("word").count(), 2000);
+    }
+
+    #[test]
+    fn generated_links_require_permitted_schemes() {
+        for json in [
+            r#"{"@type":"Product","name":"Widget","offers":{"price":"10","url":"data:text/html,evil"}}"#,
+            r#"{"@type":"ItemList","itemListElement":[{"item":{"name":"One","url":"javascript:evil"}},{"name":"Two"}]}"#,
+        ] {
+            let out = extract_json_ld_to_html(&[json.into()], false).unwrap();
+            assert!(!out.html.contains("href="));
+        }
+        let out=extract_feed_to_html(r#"<feed><title>News</title><entry><title>Item</title><link href="vbscript:evil"/></entry></feed>"#).unwrap();
+        assert!(!out.html.contains("href="));
+        let mut out = String::new();
+        let v = serde_json::json!(["$","a",{"href":"javascript:evil","src":"data:evil"},"ok"]);
+        render_flight_element(v.as_array().unwrap(), &mut out, &mut String::new(), 0);
+        assert!(!out.contains("href=") && !out.contains("src="));
     }
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::doc::ExtractMode;
+use crate::slice::utf8_prefix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -311,7 +312,7 @@ impl WatchStore {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                match serde_json::to_vec(&snapshot) {
+                match serialize_watch(&snapshot, MAX_WATCH_FILE_BYTES as usize) {
                     Ok(data) => {
                         if let Err(e) = save_atomic_bytes(&path, &data) {
                             tracing::warn!("watch persist failed: {e}");
@@ -395,10 +396,34 @@ fn watch_key(url: &str, only_main: bool, scope: &str) -> String {
     }
 }
 
+fn serialize_watch(
+    snapshot: &BTreeMap<String, Arc<StoredSnapshot>>,
+    limit: usize,
+) -> serde_json::Result<Vec<u8>> {
+    let mut entries: Vec<_> = snapshot.iter().collect();
+    entries.sort_by(|a, b| b.1.recorded_at.cmp(&a.1.recorded_at));
+    let mut data = vec![b'{'];
+    for (key, value) in entries {
+        let start = data.len();
+        if start > 1 {
+            data.push(b',');
+        }
+        serde_json::to_writer(&mut data, key)?;
+        data.push(b':');
+        serde_json::to_writer(&mut data, value)?;
+        if data.len() >= limit {
+            data.truncate(start);
+            break;
+        }
+    }
+    data.push(b'}');
+    Ok(data)
+}
+
 fn save_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
     let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let file_name = path
         .file_name()
@@ -413,25 +438,13 @@ fn save_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let result = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
-}
-
-fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 /// Computes a compact unified diff using LCS over trimmed-window lines.
@@ -703,5 +716,18 @@ mod tests {
             "an ignored file must not be rewritten"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serialized_watch_keeps_newest_within_reload_limit() {
+        let mut entries = BTreeMap::from([("new".into(), snapshot("new", "2"))]);
+        let limit = serde_json::to_vec(&entries).unwrap().len();
+        entries.insert("old".into(), snapshot("old", "1"));
+        let data = serialize_watch(&entries, limit).unwrap();
+        assert_eq!(data.len(), limit);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap()["new"]["url"],
+            "new"
+        );
     }
 }

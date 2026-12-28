@@ -4,10 +4,17 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 use memchr::memmem;
 
+const MAX_PAGE_TREE_NODES: usize = 16_384;
+const MAX_FORM_INVOCATIONS: usize = 4096;
+const MAX_FILTER_CHAIN: usize = 8;
+const MAX_CMAP_ENTRIES: usize = 65_536;
+const MAX_EXTRACTED_CHARS: usize = 16 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OBJECTS: usize = 200_000;
@@ -88,7 +95,6 @@ pub fn extract_pdf_native(bytes: &[u8]) -> Result<PdfOutput, PdfError> {
     };
     let pages_obj = doc
         .dict_ref(root_dict, "Pages")
-        .and_then(|o| doc.resolve(&o))
         .ok_or_else(|| PdfError::Corrupted("catalog has no /Pages".into()))?;
 
     let mut pages = Vec::new();
@@ -169,6 +175,9 @@ pub fn extract_pdf_native(bytes: &[u8]) -> Result<PdfOutput, PdfError> {
         .collect::<Vec<_>>()
         .join("\n");
 
+    if text.len() > MAX_EXTRACTED_CHARS || markdown.len() > MAX_EXTRACTED_CHARS {
+        return Err(PdfError::TooLarge);
+    }
     Ok(PdfOutput {
         title,
         author,
@@ -669,10 +678,7 @@ fn scan_endstream(buf: &[u8], from: usize) -> usize {
         return buf.len();
     };
     let mut end = from + rel;
-    if end > 0 && buf[end - 1] == b'\n' {
-        end -= 1;
-    }
-    if end > 0 && buf[end - 1] == b'\r' {
+    while end > from && matches!(buf[end - 1], b'\r' | b'\n') {
         end -= 1;
     }
     end
@@ -690,6 +696,13 @@ enum XrefEntry {
 }
 
 pub(crate) struct Document {
+    decoded_streams: HashMap<(u32, u16), Arc<[u8]>>,
+    decoded_bytes: usize,
+    visited_pages: HashSet<(u32, u16)>,
+    page_nodes: usize,
+    active_forms: HashSet<(u32, u16)>,
+    form_calls: usize,
+    text_left: usize,
     data: Vec<u8>,
     xref: Vec<XrefEntry>,
     trailer: Dict,
@@ -715,6 +728,13 @@ impl Document {
         };
 
         let mut doc = Self {
+            decoded_streams: HashMap::new(),
+            decoded_bytes: 0,
+            visited_pages: HashSet::new(),
+            page_nodes: 0,
+            active_forms: HashSet::new(),
+            form_calls: 0,
+            text_left: MAX_EXTRACTED_CHARS,
             data,
             xref: Vec::new(),
             trailer: Vec::new(),
@@ -814,7 +834,11 @@ impl Document {
             let Obj::Stream(stream) = obj else {
                 return Err(PdfError::Corrupted("xref pointer is not a stream".into()));
             };
-            let raw = self.data[stream.start..stream.end].to_vec();
+            let raw = self
+                .data
+                .get(stream.start..stream.end)
+                .ok_or(PdfError::TooLarge)?
+                .to_vec();
             let filter = dict_get(&stream.dict, "Filter")
                 .cloned()
                 .unwrap_or(Obj::Null);
@@ -1073,20 +1097,39 @@ impl Document {
     }
 
     /// Returns decoded stream data, applying filters and object-key decryption.
-    fn get_stream_decoded(&mut self, num: u32, generation: u16) -> Result<Vec<u8>, PdfError> {
+    fn get_stream_decoded(&mut self, num: u32, generation: u16) -> Result<Arc<[u8]>, PdfError> {
+        let key = (num, generation);
+        if let Some(bytes) = self.decoded_streams.get(&key) {
+            return Ok(Arc::clone(bytes));
+        }
+        if self.decoded_bytes >= MAX_DECODED_BYTES {
+            return Err(PdfError::TooLarge);
+        }
         let obj = self
             .get(num, generation)
             .ok_or_else(|| PdfError::Corrupted(format!("object {num} is not a stream")))?;
         let Obj::Stream(s) = &obj else {
             return Err(PdfError::Corrupted(format!("object {num} is not a stream")));
         };
-        let mut data = self.data[s.start..s.end].to_vec();
+        let mut data = self
+            .data
+            .get(s.start..s.end)
+            .ok_or(PdfError::TooLarge)?
+            .to_vec();
         if let Some(crypt) = &self.crypt {
             crypt.decrypt_stream(&mut data, num, generation);
         }
         let filter = dict_get(&s.dict, "Filter").cloned().unwrap_or(Obj::Null);
         let parms = dict_get(&s.dict, "DecodeParms").cloned();
-        apply_filters(data, &filter, parms.as_ref())
+        let bytes = apply_filters(data, &filter, parms.as_ref())?;
+        if bytes.len() > MAX_DECODED_BYTES - self.decoded_bytes {
+            self.decoded_bytes = MAX_DECODED_BYTES;
+            return Err(PdfError::TooLarge);
+        }
+        self.decoded_bytes += bytes.len();
+        let bytes: Arc<[u8]> = bytes.into();
+        self.decoded_streams.insert(key, Arc::clone(&bytes));
+        Ok(bytes)
     }
 
     fn load_font(&mut self, num: u32, generation: u16) -> Option<Rc<Font>> {
@@ -1151,7 +1194,11 @@ fn apply_filters(
     filter: &Obj,
     parms: Option<&Obj>,
 ) -> Result<Vec<u8>, PdfError> {
+    if data.len() > MAX_STREAM_BYTES {
+        return Err(PdfError::TooLarge);
+    }
     let steps: Vec<(String, Option<Obj>)> = match filter {
+        Obj::Array(arr) if arr.len() > MAX_FILTER_CHAIN => return Err(PdfError::TooLarge),
         Obj::Name(n) => vec![(n.clone(), parms.cloned())],
         Obj::Array(arr) => {
             let parms_list: Vec<Obj> = match parms {
@@ -1317,7 +1364,10 @@ fn tiff_predict(
         }
         1 | 2 | 4 => {
             let mask = (1u16 << bpc) - 1;
-            let per_row = columns * colors;
+            let per_row = columns.saturating_mul(colors);
+            if per_row > MAX_STREAM_BYTES / 2 {
+                return Err(PdfError::TooLarge);
+            }
             for row in data.chunks_mut(rowlen) {
                 let mut samples = Vec::with_capacity(per_row);
                 for i in 0..per_row {
@@ -1425,7 +1475,7 @@ fn png_predict(
 }
 
 fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
-    let mut out = Vec::with_capacity(data.len() / 5 * 4);
+    let mut out = Vec::with_capacity((data.len() / 5 * 4).min(MAX_STREAM_BYTES));
     // Digits accumulate in u64: five maximal digits overflow u32 arithmetic.
     let mut group: [u64; 5] = [0; 5];
     let mut count = 0usize;
@@ -1439,6 +1489,9 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
         match b {
             b'~' => break,
             b'z' if count == 0 => {
+                if out.len() + 4 > MAX_STREAM_BYTES {
+                    return Err(PdfError::TooLarge);
+                }
                 out.extend_from_slice(&[0, 0, 0, 0]);
             }
             b'\n' | b'\r' | b'\t' | b' ' => continue,
@@ -1453,6 +1506,9 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
                         + group[4];
                     if value > u32::MAX as u64 {
                         return Err(PdfError::Corrupted("invalid ASCII85 group".into()));
+                    }
+                    if out.len() + 4 > MAX_STREAM_BYTES {
+                        return Err(PdfError::TooLarge);
                     }
                     out.extend_from_slice(&(value as u32).to_be_bytes());
                     count = 0;
@@ -1477,18 +1533,24 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
             return Err(PdfError::Corrupted("invalid ASCII85 group".into()));
         }
         let bytes = (value as u32).to_be_bytes();
+        if out.len() + (count - 1) > MAX_STREAM_BYTES {
+            return Err(PdfError::TooLarge);
+        }
         out.extend_from_slice(&bytes[..count - 1]);
     }
     Ok(out)
 }
 
 fn ascii_hex_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
-    let mut out = Vec::with_capacity(data.len() / 2);
+    let mut out = Vec::with_capacity((data.len() / 2).min(MAX_STREAM_BYTES));
     let mut hi: Option<u8> = None;
     for &b in data {
         match b {
             b'>' => break,
             b if (b as char).is_ascii_hexdigit() => {
+                if out.len() >= MAX_STREAM_BYTES {
+                    return Err(PdfError::TooLarge);
+                }
                 let nib = (b as char).to_digit(16).unwrap() as u8;
                 match hi.take() {
                     Some(h) => out.push((h << 4) | nib),
@@ -1505,7 +1567,7 @@ fn ascii_hex_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
 }
 
 fn run_length_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = Vec::with_capacity(data.len().min(MAX_STREAM_BYTES));
     let mut i = 0usize;
     while i < data.len() {
         let len = data[i] as usize;
@@ -1515,16 +1577,17 @@ fn run_length_decode(data: &[u8]) -> Result<Vec<u8>, PdfError> {
         }
         if len < 128 {
             let end = (i + len + 1).min(data.len());
+            if out.len() + (end - i) > MAX_STREAM_BYTES {
+                return Err(PdfError::TooLarge);
+            }
             out.extend_from_slice(&data[i..end]);
             i = end;
         } else if i < data.len() {
             let repeat = 257 - len;
-            for _ in 0..repeat {
-                out.push(data[i]);
-                if out.len() > MAX_STREAM_BYTES {
-                    return Ok(out);
-                }
+            if out.len() + repeat > MAX_STREAM_BYTES {
+                return Err(PdfError::TooLarge);
             }
+            out.resize(out.len() + repeat, data[i]);
             i += 1;
         }
     }
@@ -2477,7 +2540,7 @@ impl Font {
                 .ok()
                 .map(|data| parse_to_unicode(&data))
                 .unwrap_or_default(),
-            Some(Obj::Stream(s)) => parse_to_unicode(&doc.data[s.start..s.end]),
+            Some(Obj::Stream(s)) => parse_to_unicode(doc.data.get(s.start..s.end)?),
             _ => HashMap::new(),
         };
         let cid = subtype == "Type0";
@@ -2537,11 +2600,11 @@ impl Font {
     }
 
     /// Decodes encoded bytes to text, applying ligature expansion.
-    fn decode(&self, bytes: &[u8]) -> String {
+    fn decode(&self, bytes: &[u8], limit: usize) -> String {
         let mut out = String::new();
         if self.cid {
             let mut pos = 0;
-            while pos < bytes.len() {
+            while pos < bytes.len() && out.len() < limit {
                 let (code, adv) = self.read_code(bytes, pos);
                 if let Some(s) = self.to_unicode.get(&code) {
                     out.push_str(s);
@@ -2550,6 +2613,9 @@ impl Font {
             }
         } else {
             for &b in bytes {
+                if out.len() >= limit {
+                    break;
+                }
                 if let Some(s) = self.diffs.get(&b) {
                     out.push_str(s);
                     continue;
@@ -2606,7 +2672,7 @@ enum CMapTok {
 fn cmap_tokens(data: &[u8]) -> Vec<CMapTok> {
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < data.len() {
+    while i < data.len() && out.len() < MAX_CMAP_ENTRIES * 4 {
         let b = data[i];
         match b {
             b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' => i += 1,
@@ -2721,6 +2787,11 @@ fn hex_value(hex: &[u8]) -> Option<u32> {
 fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
     let tokens = cmap_tokens(data);
     let mut map: HashMap<u32, String> = HashMap::new();
+    let mut remaining = MAX_CMAP_ENTRIES;
+    fn insert(map: &mut HashMap<u32, String>, code: u32, mut value: String) {
+        value.truncate(crate::slice::utf8_prefix(&value, 64).len());
+        map.insert(code, value);
+    }
     let mut i = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
@@ -2736,7 +2807,11 @@ fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
                             if let (Some(code), Some(CMapTok::Hex(d) | CMapTok::Str(d))) =
                                 (hex_value(src), tokens.get(i + 1))
                             {
-                                map.insert(code, utf16be_to_string(d));
+                                if remaining == 0 {
+                                    return map;
+                                }
+                                remaining -= 1;
+                                insert(&mut map, code, utf16be_to_string(&d[..d.len().min(128)]));
                                 i += 2;
                                 continue;
                             }
@@ -2773,7 +2848,7 @@ fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
                             match dst {
                                 CMapTok::Hex(d) => {
                                     let count = hi_v.saturating_sub(lo_v).min(1024);
-                                    let base: Vec<u16> = d
+                                    let base: Vec<u16> = d[..d.len().min(128)]
                                         .chunks(2)
                                         .map(|c| {
                                             u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])
@@ -2784,7 +2859,12 @@ fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
                                         if let Some(last) = units.last_mut() {
                                             *last = last.wrapping_add(off as u16);
                                         }
-                                        map.insert(
+                                        if remaining == 0 {
+                                            return map;
+                                        }
+                                        remaining -= 1;
+                                        insert(
+                                            &mut map,
                                             lo_v.saturating_add(off),
                                             String::from_utf16_lossy(&units),
                                         );
@@ -2801,7 +2881,15 @@ fn parse_to_unicode(data: &[u8]) -> HashMap<u32, String> {
                                                     .checked_add(off)
                                                     .is_some_and(|code| code <= hi_v)
                                                 {
-                                                    map.insert(lo_v + off, utf16be_to_string(d));
+                                                    if remaining == 0 {
+                                                        return map;
+                                                    }
+                                                    remaining -= 1;
+                                                    insert(
+                                                        &mut map,
+                                                        lo_v + off,
+                                                        utf16be_to_string(&d[..d.len().min(128)]),
+                                                    );
                                                 }
                                                 off = off.saturating_add(1);
                                                 j += 1;
@@ -3063,12 +3151,12 @@ fn run_content(
     out: &mut PageState,
     depth: usize,
 ) {
-    if depth > MAX_FORM_DEPTH {
+    if depth > MAX_FORM_DEPTH || doc.text_left == 0 {
         return;
     }
     let mut pos = 0usize;
     let mut operands: Vec<CTok> = Vec::new();
-    while pos < data.len() {
+    while pos < data.len() && doc.text_left > 0 {
         let b = data[pos];
         match b {
             b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | b'\x00' => pos += 1,
@@ -3279,14 +3367,14 @@ fn dispatch_op(
         }
         "Tj" => {
             if let Some(CTok::Str(s)) = operands.first() {
-                show_text(gfx, out, s);
+                show_text(doc, gfx, out, s);
             }
         }
         "TJ" => {
             if let Some(CTok::Arr(items)) = operands.first() {
                 for item in items {
                     match item {
-                        CTok::Str(s) => show_text(gfx, out, s),
+                        CTok::Str(s) => show_text(doc, gfx, out, s),
                         CTok::Num(n) => {
                             // Kern/word adjustments displace by -n/1000 em.
                             let dx = -n * gfx.size * gfx.tz / 100_000.0;
@@ -3308,7 +3396,7 @@ fn dispatch_op(
             gfx.tlm = Mat::mul(t, gfx.tlm);
             gfx.tm = gfx.tlm;
             if let Some(CTok::Str(s)) = operands.first() {
-                show_text(gfx, out, s);
+                show_text(doc, gfx, out, s);
             }
         }
         "\"" => {
@@ -3318,7 +3406,7 @@ fn dispatch_op(
             gfx.tlm = Mat::mul(t, gfx.tlm);
             gfx.tm = gfx.tlm;
             if let Some(CTok::Str(s)) = operands.get(2) {
-                show_text(gfx, out, s);
+                show_text(doc, gfx, out, s);
             }
         }
         "Do" => {
@@ -3335,11 +3423,15 @@ fn dispatch_op(
     operands.clear();
 }
 
-fn show_text(gfx: &mut Gfx, out: &mut PageState, bytes: &[u8]) {
+fn show_text(doc: &mut Document, gfx: &mut Gfx, out: &mut PageState, bytes: &[u8]) {
     let Some(font) = gfx.font.clone() else {
         return;
     };
-    let mut text = font.decode(bytes);
+    if doc.text_left == 0 {
+        return;
+    }
+    let mut text = font.decode(bytes, doc.text_left);
+    text.truncate(crate::slice::utf8_prefix(&text, doc.text_left).len());
     if text.trim().is_empty() {
         return;
     }
@@ -3361,6 +3453,8 @@ fn show_text(gfx: &mut Gfx, out: &mut PageState, bytes: &[u8]) {
             text.insert(0, ' ');
         }
     }
+    text.truncate(crate::slice::utf8_prefix(&text, doc.text_left).len());
+    doc.text_left -= text.len();
     gfx.tm.e += est_width(&text, gfx.size) * gfx.tz / 100.0;
     out.spans.push(TextRun { text, x, y, size });
 }
@@ -3383,6 +3477,10 @@ fn do_xobject(
     out: &mut PageState,
     depth: usize,
 ) {
+    if doc.form_calls >= MAX_FORM_INVOCATIONS {
+        return;
+    }
+    doc.form_calls += 1;
     let Some(res) = resources else {
         return;
     };
@@ -3393,6 +3491,9 @@ fn do_xobject(
         return;
     };
     let (num, generation) = (*num, *generation);
+    if doc.active_forms.contains(&(num, generation)) {
+        return;
+    }
     let Some(obj) = doc.get(num, generation) else {
         return;
     };
@@ -3439,7 +3540,9 @@ fn do_xobject(
     gfx.stack.push(gfx.ctm);
     gfx.ctm = Mat::mul(matrix, gfx.ctm);
     let (save_tm, save_tlm) = (gfx.tm, gfx.tlm);
+    doc.active_forms.insert((num, generation));
     run_content(doc, &content, form_res.as_ref(), gfx, out, depth + 1);
+    doc.active_forms.remove(&(num, generation));
     gfx.ctm = gfx.stack.pop().unwrap_or(Mat::identity());
     gfx.tm = save_tm;
     gfx.tlm = save_tlm;
@@ -3479,7 +3582,13 @@ fn collect_pages(
     out: &mut Vec<PageEntry>,
     depth: usize,
 ) {
-    if depth > 64 || out.len() >= MAX_PAGES {
+    if depth > 64 || out.len() >= MAX_PAGES || doc.page_nodes >= MAX_PAGE_TREE_NODES {
+        return;
+    }
+    doc.page_nodes += 1;
+    if let Obj::Ref(n, g) = node
+        && !doc.visited_pages.insert((*n, *g))
+    {
         return;
     }
     // Kids arrays hand us references; resolve before inspecting the node.
@@ -3508,6 +3617,9 @@ fn collect_pages(
             && let Some(Obj::Array(list)) = doc.resolve(kids)
         {
             for kid in &list {
+                if doc.page_nodes >= MAX_PAGE_TREE_NODES || out.len() >= MAX_PAGES {
+                    break;
+                }
                 collect_pages(doc, kid, &res, out, depth + 1);
             }
         }
@@ -3540,8 +3652,7 @@ fn run_page(doc: &mut Document, page: &PageEntry) -> PageState {
         };
         for (n, g) in streams {
             if let Ok(data) = doc.get_stream_decoded(n, g) {
-                let res = page.resources.clone();
-                run_content(doc, &data, res.as_ref(), &mut gfx, &mut out, 0);
+                run_content(doc, &data, page.resources.as_ref(), &mut gfx, &mut out, 0);
             }
         }
     }
@@ -4692,5 +4803,74 @@ endcmap";
         assert!(ascii85_decode(b"uuuu").is_err());
         // '~~~~' is four end-of-data markers; decoding stops cleanly.
         assert_eq!(ascii85_decode(b"~~~~").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn empty_stream_bounds_and_cache() {
+        let mut doc = Document::parse(&simple_pdf("")).unwrap();
+        let a = doc.get_stream_decoded(4, 0).unwrap();
+        assert!(a.is_empty());
+        assert!(Arc::ptr_eq(&a, &doc.get_stream_decoded(4, 0).unwrap()));
+        assert_eq!(scan_endstream(b"\r\nendstream", 2), 2);
+    }
+    #[test]
+    fn cycles_stop_at_active_form_and_visited_page() {
+        let pdf=build_pdf(&[
+ (1,b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+ (2,b"<< /Type /Pages /Kids [2 0 R 2 0 R 3 0 R] >>".to_vec()),
+ (3,b"<< /Type /Page /Resources << /XObject << /X 5 0 R >> /Font << /F 6 0 R >> >> /Contents 4 0 R >>".to_vec()),
+ (4,content_stream("/X Do /X Do")),
+ (5,b"<< /Subtype /Form >>\nstream\n/X Do /X Do BT /F 10 Tf (once) Tj ET\nendstream".to_vec()),
+ (6,b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec())],"");
+        let out = extract_pdf_native(&pdf).unwrap();
+        assert_eq!(out.pages, 1);
+        assert_eq!(out.text.matches("once").count(), 2);
+    }
+    #[test]
+    fn filter_and_predictor_limits() {
+        assert!(matches!(
+            apply_filters(vec![], &Obj::Array(vec![Obj::Null; 9]), None),
+            Err(PdfError::TooLarge)
+        ));
+        assert!(tiff_predict(vec![], 1, 1, MAX_STREAM_BYTES, 1).is_err());
+        assert!(run_length_decode(&[129, 0].repeat(MAX_STREAM_BYTES / 128 + 1)).is_err());
+        assert!(ascii85_decode(&vec![b'z'; MAX_STREAM_BYTES / 4 + 1]).is_err());
+    }
+    #[test]
+    fn unicode_mapping_limits() {
+        let mut cmap = format!(
+            "beginbfchar <01> <{}> endbfchar beginbfrange ",
+            "0041".repeat(128)
+        );
+        for i in 1..=70 {
+            cmap.push_str(&format!(
+                "<{:08x}> <{:08x}> <0041> ",
+                i * 1024,
+                i * 1024 + 1023
+            ));
+        }
+        let map = parse_to_unicode(cmap.as_bytes());
+        assert_eq!(map.len(), MAX_CMAP_ENTRIES);
+        assert_eq!(map[&1].len(), 64);
+    }
+
+    #[test]
+    fn text_and_form_budgets_span_pages() {
+        let mut doc = Document::parse(&simple_pdf("BT /F1 12 Tf (hello) Tj ET")).unwrap();
+        let mut pages = Vec::new();
+        collect_pages(&mut doc, &Obj::Ref(2, 0), &Vec::new(), &mut pages, 0);
+        doc.text_left = 3;
+        assert_eq!(run_page(&mut doc, &pages[0]).spans[0].text, "hel");
+        assert!(run_page(&mut doc, &pages[0]).spans.is_empty());
+        doc.form_calls = MAX_FORM_INVOCATIONS;
+        do_xobject(
+            &mut doc,
+            "X",
+            None,
+            &mut Gfx::new(),
+            &mut PageState::default(),
+            0,
+        );
+        assert_eq!(doc.form_calls, MAX_FORM_INVOCATIONS);
     }
 }

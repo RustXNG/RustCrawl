@@ -674,6 +674,65 @@ mod tests {
 
     #[cfg(rc_has_js_sandbox)]
     #[test]
+    fn css_selector_length_limit_counts_utf8_bytes() {
+        let html = r#"<body><div id="out"></div><script>
+            const out = document.getElementById('out');
+            const limit = 'é'.repeat(32768);
+            out.matches(limit);
+            try {
+                document.querySelector(limit + 'x');
+            } catch (e) {
+                out.textContent = e.name + ': ' + e.message;
+            }
+        </script></body>"#;
+        let res = run_js_sandbox(
+            html,
+            "https://site.test/",
+            &JsRunOpts::default(),
+            |_, _, _| JsFetchOutcome::Skipped,
+        )
+        .unwrap();
+        assert_eq!(res.exceptions, 0);
+        assert!(res.html.contains(">SyntaxError: selector too long</div>"));
+    }
+
+    #[cfg(rc_has_js_sandbox)]
+    #[test]
+    fn compound_css_selector_exhausts_budget_before_deadline() {
+        let html = format!(
+            r#"<body>{}<span id="leaf"></span>{}<script>
+                const leaf = document.getElementById('leaf');
+                leaf.matches('.x'.repeat(16384) + ' span');
+            </script></body>"#,
+            "<div>".repeat(128),
+            "</div>".repeat(128),
+        );
+        let opts = JsRunOpts {
+            timeout_ms: 250,
+            ..JsRunOpts::default()
+        };
+        let start = Instant::now();
+        let res = run_js_sandbox(&html, "https://site.test/", &opts, |_, _, _| {
+            JsFetchOutcome::Skipped
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < u128::from(opts.timeout_ms),
+            "{elapsed:?}"
+        );
+        assert_eq!(res.exceptions, 1);
+        assert!(
+            res.first_error
+                .as_deref()
+                .is_some_and(|e| e.contains("interrupted")),
+            "{:?}",
+            res.first_error
+        );
+    }
+
+    #[cfg(rc_has_js_sandbox)]
+    #[test]
     fn deep_css_not_selector_does_not_overflow_stack() {
         let html = r#"<body><div id="out">ok</div><script>
             const sel = ':not('.repeat(500) + 'span' + ')'.repeat(500);

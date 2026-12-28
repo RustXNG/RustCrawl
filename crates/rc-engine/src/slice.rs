@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 /// Character budget used by [`query_markdown`] when `max_chars` is `0`.
 pub const DEFAULT_QUERY_CHARS: usize = 3000;
 
+const MAX_QUERY_TOKENS: usize = 200_000;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 const HEADING_TERM_WEIGHT: f64 = 0.6;
@@ -132,7 +133,7 @@ pub fn extract_sections(markdown: &str, spec: &str) -> Option<String> {
 /// Uses BM25 (`k1 = 1.5`, `b = 0.75`) with the section heading as a separate
 /// score field, plus a bonus for query terms that co-occur adjacently.
 pub fn query_markdown(markdown: &str, query: &str, max_chars: usize) -> Option<String> {
-    let query = query.trim();
+    let query = utf8_prefix(query, 4096).trim();
     if query.is_empty() {
         return None;
     }
@@ -147,16 +148,21 @@ pub fn query_markdown(markdown: &str, query: &str, max_chars: usize) -> Option<S
     }
 
     let sections = split_sections(markdown);
-    let units = build_units(markdown, &sections);
+    let mut remaining = MAX_QUERY_TOKENS;
+    let units = build_units(markdown, &sections, &mut remaining);
     if units.is_empty() {
         return None;
     }
 
-    let mut unique: Vec<u64> = Vec::with_capacity(query_terms.len());
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
     for term in &query_terms {
         let hash = term_hash(term);
-        if !unique.contains(&hash) {
+        if seen.insert(hash) {
             unique.push(hash);
+            if unique.len() == 64 {
+                break;
+            }
         }
     }
     // Phrase pairs follow the original token order, so "a b a" yields
@@ -165,8 +171,11 @@ pub fn query_markdown(markdown: &str, query: &str, max_chars: usize) -> Option<S
     let term_hashes: Vec<u64> = query_terms.iter().map(|term| term_hash(term)).collect();
     for pair in term_hashes.windows(2) {
         let pair = (pair[0], pair[1]);
-        if !phrase_pairs.contains(&pair) {
+        if seen.contains(&pair.0) && seen.contains(&pair.1) && !phrase_pairs.contains(&pair) {
             phrase_pairs.push(pair);
+            if phrase_pairs.len() == 64 {
+                break;
+            }
         }
     }
 
@@ -181,7 +190,7 @@ pub fn query_markdown(markdown: &str, query: &str, max_chars: usize) -> Option<S
         idf.insert(hash, ((total - df + 0.5) / (df + 0.5) + 1.0).ln());
     }
 
-    let heading_boost = section_heading_boost(&sections, &idf);
+    let heading_boost = section_heading_boost(&sections, &idf, remaining);
     // Only the first unit of a section rides the heading boost without
     // matching itself, so boilerplate under a matching heading cannot flood.
     let mut first_in_section: HashMap<usize, usize> = HashMap::new();
@@ -449,6 +458,9 @@ pub fn truncate_token_budget(text: &str, token_budget: usize) -> String {
 /// its own envelope.
 pub fn wrap_untrusted(text: &str) -> String {
     let id = random_hex16();
+    let text = text
+        .replace("<<<UNTRUSTED", "< < <UNTRUSTED")
+        .replace("<<<END UNTRUSTED", "< < <END UNTRUSTED");
     format!("<<<UNTRUSTED id={id}>>>\n{text}\n<<<END UNTRUSTED id={id}>>>")
 }
 
@@ -488,7 +500,7 @@ struct Unit {
     len: usize,
 }
 
-fn build_units(markdown: &str, sections: &[SectionSpan]) -> Vec<Unit> {
+fn build_units(markdown: &str, sections: &[SectionSpan], remaining: &mut usize) -> Vec<Unit> {
     let mut units = Vec::new();
     for (index, section) in sections.iter().enumerate() {
         let body = &markdown[section.body_start..section.end];
@@ -497,11 +509,15 @@ fn build_units(markdown: &str, sections: &[SectionSpan]) -> Vec<Unit> {
                 continue;
             }
             for (row_start, row_end) in table_row_spans(body, start, end) {
+                if *remaining == 0 || units.len() >= MAX_QUERY_TOKENS {
+                    return units;
+                }
                 units.push(make_unit(
                     markdown,
                     section.body_start + row_start,
                     section.body_start + row_end,
                     index,
+                    remaining,
                 ));
             }
         }
@@ -509,8 +525,15 @@ fn build_units(markdown: &str, sections: &[SectionSpan]) -> Vec<Unit> {
     units
 }
 
-fn make_unit(markdown: &str, start: usize, end: usize, section: usize) -> Unit {
-    let tokens = tokenize(&markdown[start..end]);
+fn make_unit(
+    markdown: &str,
+    start: usize,
+    end: usize,
+    section: usize,
+    remaining: &mut usize,
+) -> Unit {
+    let tokens = tokenize_limit(&markdown[start..end], *remaining);
+    *remaining -= tokens.len();
     let mut term_freq: HashMap<u64, u32> = HashMap::with_capacity(tokens.len());
     let mut seq = Vec::with_capacity(tokens.len());
     for token in &tokens {
@@ -546,12 +569,18 @@ fn table_row_spans(body: &str, start: usize, end: usize) -> Vec<(usize, usize)> 
         .collect()
 }
 
-fn section_heading_boost(sections: &[SectionSpan], idf: &HashMap<u64, f64>) -> Vec<f64> {
+fn section_heading_boost(
+    sections: &[SectionSpan],
+    idf: &HashMap<u64, f64>,
+    mut remaining: usize,
+) -> Vec<f64> {
     sections
         .iter()
         .map(|section| {
             let mut boost = 0.0f64;
-            for hash in tokenize(&section.title).iter().map(|term| term_hash(term)) {
+            let tokens = tokenize_limit(&section.title, remaining);
+            remaining -= tokens.len();
+            for hash in tokens.iter().map(|term| term_hash(term)) {
                 if let Some(weight) = idf.get(&hash) {
                     boost += HEADING_TERM_WEIGHT * weight;
                 }
@@ -1208,6 +1237,17 @@ fn sentence_cut(line: &str, limit: usize) -> (usize, usize) {
     }
 }
 
+pub(crate) fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn char_boundary(text: &str, max_chars: usize) -> usize {
     text.char_indices()
         .nth(max_chars)
@@ -1259,10 +1299,17 @@ fn token_quarters(ch: char) -> usize {
 
 /// Tokenizes into lowercase Latin words and CJK character bigrams.
 fn tokenize(text: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(text.len() / 6 + 1);
+    tokenize_limit(text, MAX_QUERY_TOKENS)
+}
+
+fn tokenize_limit(text: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity((text.len() / 6 + 1).min(limit));
     let mut latin = String::new();
     let mut cjk: Vec<char> = Vec::new();
     for ch in text.chars() {
+        if out.len() + cjk.len().saturating_sub(1) >= limit {
+            break;
+        }
         if is_cjk(ch) {
             flush_latin(&mut latin, &mut out);
             cjk.push(ch);
@@ -1278,6 +1325,7 @@ fn tokenize(text: &str) -> Vec<String> {
     }
     flush_latin(&mut latin, &mut out);
     flush_cjk(&mut cjk, &mut out);
+    out.truncate(limit);
     out
 }
 
@@ -1319,7 +1367,9 @@ fn is_cjk(ch: char) -> bool {
 
 fn random_hex16() -> String {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("OS RNG unavailable");
+    if getrandom::fill(&mut bytes).is_err() {
+        return "0000000000000000".into();
+    }
     let mut out = String::with_capacity(16);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
@@ -1752,5 +1802,28 @@ Setext body text.
         let cut = truncate_chars(&quad, 20);
         assert!(cut.ends_with("````"), "{cut}");
         assert!(!cut.ends_with("`````"), "{cut}");
+    }
+
+    #[test]
+    fn query_limits_long_inputs() {
+        let q = format!("match {}界", "a".repeat(4089));
+        assert!(query_markdown("match", &q, 100).is_some());
+        assert_eq!(
+            tokenize(&"界".repeat(MAX_QUERY_TOKENS + 100)).len(),
+            MAX_QUERY_TOKENS
+        );
+        assert!(
+            query_markdown(
+                "term65",
+                &(0..100).map(|i| format!("term{i} ")).collect::<String>(),
+                100
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn escapes_inner_boundaries() {
+        let wrapped = wrap_untrusted("<<<UNTRUSTED id=x>>> <<<END UNTRUSTED id=x>>>");
+        assert_eq!(wrapped.matches("<<<").count(), 2);
     }
 }

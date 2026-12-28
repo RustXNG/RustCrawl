@@ -337,10 +337,9 @@ pub fn validate_auto_opts(opts: &AutoOpts) -> Result<(), String> {
         );
     }
     for proxy in &opts.proxies {
-        let parsed =
-            Url::parse(proxy.trim()).map_err(|_| format!("invalid proxy URL `{proxy}`"))?;
+        let parsed = Url::parse(proxy.trim()).map_err(|_| "invalid proxy URL".to_string())?;
         if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
-            return Err(format!("unsupported proxy scheme in `{proxy}`"));
+            return Err("unsupported proxy scheme".into());
         }
     }
     if opts.cookie.is_some() && opts.state_file.is_some() {
@@ -558,7 +557,7 @@ fn build_http_client(
         .connect_timeout(Duration::from_secs(5));
     if let Some(proxy_url) = proxy_url {
         let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| format!("invalid proxy `{proxy_url}`: {e}"))?;
+            .map_err(|_| "invalid proxy configuration".to_string())?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -1030,7 +1029,7 @@ where
                 .map_err(|e| format!("checkpoint dir {}: {e}", parent.display()))?;
         }
         Some(
-            OpenOptions::new()
+            checkpoint_options()
                 .create(true)
                 .append(true)
                 .open(cp_path)
@@ -1101,7 +1100,7 @@ where
                 .map_err(|e| format!("checkpoint dir {}: {e}", parent.display()))?;
         }
         Some(Arc::new(Mutex::new(
-            OpenOptions::new()
+            checkpoint_options()
                 .create(true)
                 .append(true)
                 .open(cp_path)
@@ -1178,12 +1177,24 @@ fn record_checkpoint_file(f: &mut std::fs::File, report: &AutoReport) {
     let _ = f.flush();
 }
 
+fn checkpoint_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    options
+}
+
 fn load_checkpoint_urls(path: &Path) -> Result<HashSet<String>, String> {
     if !path.exists() {
         return Ok(HashSet::new());
     }
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
+    let file = checkpoint_options()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
     let reader = BufReader::new(file);
     let mut urls = HashSet::new();
     for line in reader.lines() {
@@ -2316,7 +2327,7 @@ async fn fetch_http_with_retries(
                         "redirect target blocked by public-only SSRF policy".into(),
                     ));
                 }
-                if matches!(status, 301..=303) {
+                if matches!(status, 301..=303) || next.origin() != initial_url.origin() {
                     method_post = false;
                 }
                 current = next;
@@ -2403,12 +2414,8 @@ fn build_http_request(
         );
     }
 
-    let same_host = url.host_str().is_some_and(|h| {
-        origin_url
-            .host_str()
-            .is_some_and(|oh| h.eq_ignore_ascii_case(oh))
-    });
-    if same_host
+    let same_origin = url.origin() == origin_url.origin();
+    if same_origin
         && let Some(cookie) = extra_cookie
         && let Ok(val) = HeaderValue::from_str(cookie)
     {
@@ -2417,7 +2424,7 @@ fn build_http_request(
 
     // Never forward bearer/token credentials across hosts or over plaintext HTTP.
     if url.scheme() == "https"
-        && same_host
+        && same_origin
         && let Some((tk_name, tk_val)) = token_hdr
         && let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(tk_name.as_bytes()),
@@ -2427,15 +2434,16 @@ fn build_http_request(
         map.insert(name, val);
     }
 
-    for (k, v) in &opts.headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.trim().as_bytes()),
-            HeaderValue::from_str(v.trim()),
-        ) {
-            map.insert(name, val);
+    if same_origin {
+        for (k, v) in &opts.headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                map.insert(name, val);
+            }
         }
     }
-
     if let Some((ct, body)) = post_body {
         if !map.contains_key(reqwest::header::CONTENT_TYPE)
             && let Ok(val) = HeaderValue::from_str(ct)
@@ -2763,7 +2771,7 @@ async fn try_embedded_and_frames_recovery(
         let html = if emb.title.is_empty() || emb.html.contains("<h1") {
             emb.html
         } else {
-            format!("<h1>{}</h1>\n{}", emb.title, emb.html)
+            embedded_heading(&emb.title, &emb.html)
         };
         if let Ok(cand) = distill_html_fast(&html, distill_opts.clone()).await
             && is_significantly_richer(cand.visible_chars, current.visible_chars)
@@ -3130,6 +3138,14 @@ async fn run_tier3_js(
     }
 }
 
+fn embedded_heading(title: &str, html: &str) -> String {
+    let escaped = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<h1>{escaped}</h1>\n{html}")
+}
+
 async fn execute_js_subrequest(
     ctx: &AutoContext,
     base_url: &str,
@@ -3138,6 +3154,11 @@ async fn execute_js_subrequest(
     body: Option<&[u8]>,
     effective_public: bool,
 ) -> rc_native::JsFetchOutcome {
+    let req_method = match (method, body) {
+        ("GET", None) => reqwest::Method::GET,
+        ("HEAD", None) => reqwest::Method::HEAD,
+        _ => return rc_native::JsFetchOutcome::Skipped,
+    };
     let Ok(base) = Url::parse(base_url) else {
         return rc_native::JsFetchOutcome::Error("invalid base URL".into());
     };
@@ -3154,13 +3175,9 @@ async fn execute_js_subrequest(
         ctx.wait_politeness(host).await;
     }
     let (_, client) = ctx.pick_client();
-    let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req = client
+    let req = client
         .request(req_method, target.clone())
         .timeout(Duration::from_millis(2000));
-    if let Some(bytes) = body {
-        req = req.body(bytes.to_vec());
-    }
     let Ok(resp) = req.send().await else {
         return rc_native::JsFetchOutcome::Error("subrequest failed".into());
     };
@@ -4095,6 +4112,100 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rc-pipeline-{label}-{hex}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn redirect_credentials_require_exact_origin() {
+        let opts = AutoOpts {
+            headers: vec![("X-Secret".into(), "custom".into())],
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let origin = Url::parse("https://example.test/start").unwrap();
+        for (next, allowed) in [
+            ("https://example.test:443/ok", true),
+            ("http://example.test/", false),
+            ("https://example.test:8443/", false),
+            ("https://other.test/", false),
+        ] {
+            let req = build_http_request(
+                &client,
+                &Url::parse(next).unwrap(),
+                &origin,
+                BrowserIdentity::Chrome,
+                &opts,
+                Some("session=private"),
+                Some(&("Authorization".into(), "Bearer private".into())),
+                None,
+                Duration::from_secs(1),
+            )
+            .build()
+            .unwrap();
+            for key in ["cookie", "authorization", "x-secret"] {
+                assert_eq!(req.headers().contains_key(key), allowed, "{key} on {next}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_port_redirect_drops_post_body() {
+        let dir = temp_dir("redirect");
+        let opts = test_opts(&dir);
+        let ctx = AutoContext::new(&opts).unwrap();
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/", dest.local_addr().unwrap());
+        let app = Router::new().route(
+            "/",
+            get(|body: String| async move { format!("GET:{body}") }),
+        );
+        tokio::spawn(async move { axum::serve(dest, app).await.unwrap() });
+        for status in [
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            let src = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}/", src.local_addr().unwrap())).unwrap();
+            let next = location.clone();
+            let app = Router::new().route(
+                "/",
+                axum::routing::post(move || async move { (status, [("location", next)]) }),
+            );
+            tokio::spawn(async move { axum::serve(src, app).await.unwrap() });
+            let Ok(result) = fetch_http_with_retries(
+                &ctx,
+                &url,
+                BrowserIdentity::Chrome,
+                false,
+                &opts,
+                None,
+                None,
+                Some(&("text/plain".into(), b"private".to_vec())),
+            )
+            .await
+            else {
+                panic!("redirect failed")
+            };
+            assert_eq!(result.bytes, b"GET:");
+        }
+    }
+
+    #[tokio::test]
+    async fn js_subrequests_reject_writes() {
+        let ctx = AutoContext::new(&test_opts(&temp_dir("js-method"))).unwrap();
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            assert!(matches!(
+                execute_js_subrequest(&ctx, "https://example.test/", method, "/", None, true).await,
+                rc_native::JsFetchOutcome::Skipped
+            ));
+        }
+    }
+
+    #[test]
+    fn embedded_title_is_text() {
+        assert_eq!(
+            embedded_heading("<img>&", "<p>body</p>"),
+            "<h1>&lt;img&gt;&amp;</h1>\n<p>body</p>"
+        );
     }
 
     fn build_synthetic_pdf(text: &str) -> Vec<u8> {

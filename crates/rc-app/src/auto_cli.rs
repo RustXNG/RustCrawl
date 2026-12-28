@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 
 const MAX_DATA_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDIN_TARGETS: usize = 100_000;
+const MAX_STDIN_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 const IO_BUF_CAPACITY: usize = 64 * 1024;
 const DEFAULT_MAP_LIMIT: usize = 100;
 
@@ -387,6 +389,19 @@ fn redact(msg: &str, secrets: &[String]) -> String {
     out
 }
 
+/// Strips secret flag values from report fields before JSON serialization.
+fn redact_report(report: &mut AutoReport, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    if let Some(msg) = report.error_message.take() {
+        report.error_message = Some(redact(&msg, secrets));
+    }
+    if let Some(excerpt) = report.body_excerpt.take() {
+        report.body_excerpt = Some(redact(&excerpt, secrets));
+    }
+}
+
 fn fail_kind_name(kind: FailKind) -> String {
     format!("{kind:?}")
 }
@@ -414,6 +429,7 @@ fn read_stdin_targets_from(
     out: &mut Vec<(String, Option<Value>)>,
 ) -> Result<(), String> {
     let mut line = String::new();
+    let mut total_bytes = 0usize;
     loop {
         line.clear();
         let n = (&mut reader)
@@ -423,10 +439,19 @@ fn read_stdin_targets_from(
         if n == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > MAX_STDIN_TOTAL_BYTES {
+            return Err("stdin input exceeds the 128 MiB cap".into());
+        }
         if line.len() > MAX_STDIN_LINE_BYTES {
             return Err("stdin line exceeds 16 MiB cap".into());
         }
         if let Some(target) = parse_stdin_target(&line)? {
+            if out.len() >= MAX_STDIN_TARGETS {
+                return Err(format!(
+                    "stdin target count exceeds the {MAX_STDIN_TARGETS} cap"
+                ));
+            }
             out.push(target);
         }
     }
@@ -948,6 +973,7 @@ pub async fn run_auto(args: &[String]) {
     let fields = std::sync::Arc::new(opts.fields.clone());
     let sink_cb = std::sync::Arc::clone(&sink);
     let fields_cb = std::sync::Arc::clone(&fields);
+    let secrets_cb = secrets.clone();
 
     thread_local! {
         static WORKER_LINE: std::cell::RefCell<Vec<u8>> =
@@ -955,6 +981,9 @@ pub async fn run_auto(args: &[String]) {
     }
 
     let result = run_auto_batch_parallel(&ctx, targets, &opts, move |report| {
+        // Credentials echoed in error fields must never reach batch JSON lines.
+        let mut report = report;
+        redact_report(&mut report, &secrets_cb);
         // Format JSON on the producing worker core while `report.markdown` is cache-hot.
         WORKER_LINE.with(|cell| {
             let mut line = cell.borrow_mut();
@@ -1048,21 +1077,19 @@ pub async fn run_auto(args: &[String]) {
 
 /// Renders the single-target result; exits the process on every path.
 fn finish_single(
-    report: AutoReport,
+    mut report: AutoReport,
     opts: &AutoOpts,
     out: Option<PathBuf>,
     secrets: &[String],
 ) -> ! {
+    redact_report(&mut report, secrets);
     let json_like = opts.format == OutputFormat::Json || !opts.fields.is_empty();
     let exit = report.exit_code();
     let kind = fail_kind_name(report.error_kind);
-    let message = redact(
-        report
-            .error_message
-            .as_deref()
-            .unwrap_or("extraction failed"),
-        secrets,
-    );
+    let message = report
+        .error_message
+        .clone()
+        .unwrap_or_else(|| "extraction failed".to_string());
 
     if let Some(out_path) = out {
         if report.ok {
@@ -1854,6 +1881,49 @@ mod tests {
         let mut out = Vec::new();
         let err = read_stdin_targets_from(big.as_bytes(), &mut out).unwrap_err();
         assert!(err.contains("16 MiB"), "{err}");
+    }
+
+    #[test]
+    fn stdin_target_count_is_capped() {
+        let mut out = Vec::new();
+        let input = "https://example.com/\n".repeat(MAX_STDIN_TARGETS);
+        read_stdin_targets_from(input.as_bytes(), &mut out).unwrap();
+        assert_eq!(out.len(), MAX_STDIN_TARGETS);
+
+        let mut out = Vec::new();
+        let input = "https://example.com/\n".repeat(MAX_STDIN_TARGETS + 1);
+        let err = read_stdin_targets_from(input.as_bytes(), &mut out).unwrap_err();
+        assert!(err.contains("target count"), "{err}");
+        assert!(out.len() <= MAX_STDIN_TARGETS);
+    }
+
+    #[test]
+    fn batch_and_single_json_output_redact_secrets() {
+        let secret = "socks5://user:hunter2@127.0.0.1:9050".to_string();
+        let mut report = AutoReport {
+            ok: false,
+            url: "https://example.com".into(),
+            error_kind: FailKind::NetworkError,
+            error_message: Some(format!("proxy {secret} refused")),
+            body_excerpt: Some(format!("retry via {secret} failed")),
+            ..AutoReport::default()
+        };
+        redact_report(&mut report, std::slice::from_ref(&secret));
+
+        let mut buf = Vec::new();
+        append_report_line(&mut buf, &report, &[]);
+        let line = String::from_utf8(buf).unwrap();
+        assert!(!line.contains("hunter2"), "{line}");
+        let val: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(val["error_message"], "proxy [redacted] refused");
+        assert_eq!(val["body_excerpt"], "retry via [redacted] failed");
+
+        // Field-filtered JSON output is redacted too.
+        let mut buf = Vec::new();
+        append_report_line(&mut buf, &report, &["error_message".to_string()]);
+        let line = String::from_utf8(buf).unwrap();
+        assert!(!line.contains("hunter2"), "{line}");
+        assert!(line.contains("[redacted]"), "{line}");
     }
 
     #[test]

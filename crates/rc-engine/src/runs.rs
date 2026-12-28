@@ -145,7 +145,9 @@ impl RunStore {
         let mut order = VecDeque::new();
         let mut total_bytes = 0usize;
         if let Some(p) = persist_path.as_deref()
-            && p.exists()
+            && let Ok(meta) = std::fs::metadata(p)
+            && meta.is_file()
+            && meta.len() <= (MAX_STORE_BYTES as u64) * 2
             && let Ok(bytes) = std::fs::read(p)
             && let Ok(snaps) = serde_json::from_slice::<Vec<RunSnapshot>>(&bytes)
         {
@@ -264,7 +266,7 @@ impl RunStore {
         if s.map.len() >= MAX_RUNS {
             return None;
         }
-        let id = gen_id();
+        let id = gen_id()?;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, _) = broadcast::channel(256);
         let entry = Entry {
@@ -524,7 +526,7 @@ fn json_size<T: Serialize + ?Sized>(value: &T) -> usize {
 fn save_runs_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
     let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let file_name = path
         .file_name()
@@ -539,26 +541,25 @@ fn save_runs_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let result = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
 }
 
-fn gen_id() -> String {
+fn gen_id() -> Option<String> {
     let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("OS RNG unavailable");
+    getrandom::fill(&mut b).ok()?;
     let mut s = String::with_capacity(18);
     s.push_str("r_");
     for x in b {
         use std::fmt::Write;
         let _ = write!(&mut s, "{x:02x}");
     }
-    s
+    Some(s)
 }
 
 pub fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
@@ -683,7 +684,7 @@ mod tests {
 
     #[test]
     fn concurrent_completions_restore_items_errors_and_totals() {
-        let path = std::env::temp_dir().join(gen_id());
+        let path = std::env::temp_dir().join(gen_id().unwrap());
         let store = RunStore::with_persist(Some(path.clone()));
         let ids: Vec<_> = (0..16)
             .map(|_| store.try_create(RunKind::Crawl, 2).unwrap().0)
@@ -748,7 +749,7 @@ mod tests {
 
     #[tokio::test]
     async fn pushes_reach_subscribers_and_persisted_file() {
-        let path = std::env::temp_dir().join(format!("rc-runs-{}.json", gen_id()));
+        let path = std::env::temp_dir().join(format!("rc-runs-{}.json", gen_id().unwrap()));
         let store = RunStore::with_persist(Some(path.clone()));
         let (id, _) = store.try_create(RunKind::Batch, 0).unwrap();
         store.push_item(&id, Value::from("before"));
@@ -797,5 +798,15 @@ mod tests {
             store.get_page(&id, 0, 10).map(|page| page.state),
             Some(RunState::Done)
         );
+    }
+
+    #[test]
+    fn oversized_run_file_is_ignored() {
+        let path = std::env::temp_dir().join(gen_id().unwrap());
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_STORE_BYTES as u64 * 2 + 1).unwrap();
+        drop(f);
+        assert!(RunStore::with_persist(Some(path.clone())).list().is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }

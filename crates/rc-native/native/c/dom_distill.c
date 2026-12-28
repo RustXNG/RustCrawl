@@ -320,6 +320,7 @@ static _Thread_local bool tl_attrs_in_use;
 
 static _Thread_local uint8_t *tl_sel_scratch;
 static _Thread_local size_t tl_sel_cap;
+static _Thread_local bool tl_sel_in_use;
 
 static void *grow(void *p, size_t *cap, size_t width) {
   size_t n = *cap ? (*cap <= SIZE_MAX / 2 ? *cap * 2 : 0) : 128;
@@ -1096,11 +1097,14 @@ int rc_dom_select(const uint8_t *html, const uint8_t *decoded, size_t split,
   if (!len || len > SIZE_MAX / 3)
     return -1;
   Source s = {html, decoded, split};
-  bool heap_tmp = len > TL_MAX_SELECT;
+  bool heap_tmp = tl_sel_in_use || len > TL_MAX_SELECT;
   uint8_t *scratch = NULL;
   if (heap_tmp) {
     scratch = calloc(len, 3);
+    if (!scratch)
+      return -1;
   } else {
+    tl_sel_in_use = true;
     size_t need = len * 3;
     if (need > tl_sel_cap) {
       size_t ncap = tl_sel_cap ? tl_sel_cap : 1024 * 3;
@@ -1109,16 +1113,17 @@ int rc_dom_select(const uint8_t *html, const uint8_t *decoded, size_t split,
       if (ncap > TL_MAX_SELECT * 3)
         ncap = TL_MAX_SELECT * 3;
       uint8_t *p = realloc(tl_sel_scratch, ncap);
-      if (!p)
+      if (!p) {
+        tl_sel_in_use = false;
         return -1;
+      }
       tl_sel_scratch = p;
       tl_sel_cap = ncap;
     }
     scratch = tl_sel_scratch;
     memset(scratch, 0, need);
   }
-  if (!scratch)
-    return -1;
+  int result = 0;
   uint8_t *prev = scratch, *now = scratch + len, *reach = now + len;
   for (size_t start = 0; start < count;) {
     size_t end = start + 1;
@@ -1131,9 +1136,8 @@ int rc_dom_select(const uint8_t *html, const uint8_t *decoded, size_t split,
         continue;
       uint32_t base = join == '~' || join == '+' ? n->prev : n->parent;
       if (base >= i) {
-        if (heap_tmp)
-          free(scratch);
-        return -1;
+        result = -1;
+        goto cleanup;
       }
       reach[i] = join == ',' || prev[base] ||
                  ((join == ' ' || join == '~') && reach[base]);
@@ -1162,9 +1166,12 @@ int rc_dom_select(const uint8_t *html, const uint8_t *decoded, size_t split,
     prev = tmp;
     start = end;
   }
+cleanup:
   if (heap_tmp)
     free(scratch);
-  return 0;
+  else
+    tl_sel_in_use = false;
+  return result;
 }
 
 static int classify(const RcSignals *s) {

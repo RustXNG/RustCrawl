@@ -228,28 +228,10 @@ fn is_global_v6(v6: Ipv6Addr) -> bool {
             (s[7] & 0xff) as u8,
         ));
     }
-    // 6to4 `2002::/16`.
-    if s[0] == 0x2002 {
-        return is_global_v4(Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            (s[1] & 0xff) as u8,
-            (s[2] >> 8) as u8,
-            (s[2] & 0xff) as u8,
-        ));
-    }
-    !(v6.is_unspecified()
-        || v6.is_loopback()
-        || v6.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] & 0xffc0) == 0xfec0
-        || (s[0] == 0x0000 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff)
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
-        || (s[0] == 0x2001 && s[1] == 0x0000)
-        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
-        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
-        || s[0] == 0x5f00
-        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0))
+    (s[0] & 0xe000) == 0x2000
+        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        && s[0] != 0x2002
+        && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
 }
 
 /// Returns true for a globally routable unicast address.
@@ -465,7 +447,7 @@ impl FetchClient {
                 ));
             }
             let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| Error::InvalidInput(format!("invalid proxy configuration: {e}")))?
+                .map_err(|_| Error::InvalidInput("invalid proxy configuration".into()))?
                 .no_proxy(reqwest::NoProxy::from_env());
             b = b.proxy(proxy);
         } else if !cfg.allow_private_proxy {
@@ -1108,6 +1090,21 @@ fn sniff_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restricts_ipv6_to_public_unicast() {
+        for ip in [
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1ff::1",
+            "2002:808:808::1",
+            "3fff:fff::1",
+            "4000::1",
+        ] {
+            assert!(!super::is_global_v6(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(super::is_global_v6("2606:4700:4700::1111".parse().unwrap()));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

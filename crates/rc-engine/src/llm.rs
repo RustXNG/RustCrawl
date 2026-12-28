@@ -43,22 +43,9 @@ impl LlmConfig {
     }
 }
 
-/// Returns true when `url`'s host is a name or a globally routable address.
-fn host_is_public(url: &reqwest::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(addr)) => crate::net::is_public_ip(std::net::IpAddr::V4(addr)),
-        Some(url::Host::Ipv6(addr)) => crate::net::is_public_ip(std::net::IpAddr::V6(addr)),
-        Some(url::Host::Domain(host)) => {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            host != "localhost" && !host.ends_with(".localhost")
-        }
-        None => false,
-    }
-}
-
 /// Calls an OpenAI-compatible `/chat/completions` endpoint in JSON mode.
 pub async fn extract_with_llm(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     cfg: &LlmConfig,
     markdown: &str,
     prompt: Option<&str>,
@@ -94,7 +81,24 @@ pub async fn extract_with_llm(
         .map_err(|_| Error::InvalidInput("invalid LLM endpoint URL".into()))?;
     let origin = endpoint_url.origin();
     // A loopback endpoint (local Ollama/vLLM) may only redirect within its origin.
-    let local_endpoint = !host_is_public(&endpoint_url);
+    let local_endpoint = match endpoint_url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
+    };
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if local_endpoint {
+        builder = builder.resolve("localhost", ([127, 0, 0, 1], 0).into());
+    } else {
+        crate::net::validate_public_url(&endpoint)?;
+        builder = builder.dns_resolver(crate::net::public_dns_resolver());
+    }
+    let client = builder
+        .build()
+        .map_err(|_| Error::Network("LLM client setup failed".into()))?;
     let mut send_key = true;
     let mut resp = None;
     for _ in 0..=3 {
@@ -244,9 +248,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_explicit_loopback_can_use_private_addresses() {
+        for base in [
+            "http://169.254.169.254",
+            "http://10.1.2.3",
+            "http://[::ffff:127.0.0.1]",
+        ] {
+            assert!(matches!(
+                run(base.into()).await,
+                Err(Error::BlockedAddress(_))
+            ));
+        }
+        let base = serve(axum::Router::new().route("/chat/completions", post(echo_auth))).await;
+        assert_eq!(
+            run(base.replace("127.0.0.1", "localhost")).await.unwrap(),
+            json!({"auth": true})
+        );
+    }
+
     #[test]
     fn endpoint_host_classification_prefers_public_names() {
-        let public = |raw: &str| host_is_public(&reqwest::Url::parse(raw).expect("url"));
+        let public = |raw: &str| crate::net::validate_public_url(raw).is_ok();
         assert!(public("https://api.openai.com"));
         assert!(public("https://8.8.8.8/v1"));
         assert!(!public("http://127.0.0.1:11434"));

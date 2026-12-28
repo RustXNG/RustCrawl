@@ -100,15 +100,91 @@ pub struct Cache {
     path: PathBuf,
 }
 
+#[cfg(unix)]
+fn secure_cache_files(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let validate = |meta: &std::fs::Metadata| {
+        if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+            return Err(std::io::Error::other("unsafe cache file"));
+        }
+        Ok(meta.mode() & 0o7777 == 0o600)
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        // Closing a second descriptor can release SQLite's process-wide POSIX locks.
+        match std::fs::symlink_metadata(&name) {
+            Ok(meta) if validate(&meta)? => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !suffix.is_empty() {
+                    continue;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(suffix.is_empty())
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(name)
+        {
+            Err(err) if !suffix.is_empty() && err.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            result => result?,
+        };
+        if !validate(&file.metadata()?)? {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 impl Cache {
     /// Opens (creating if needed) the database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
                 .map_err(|err| format!("cache dir {}: {err}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = parent
+                    .symlink_metadata()
+                    .map_err(|err| format!("cache dir: {err}"))?;
+                // SAFETY: geteuid has no preconditions.
+                let uid = unsafe { libc::geteuid() };
+                let sticky = meta.mode() & 0o1000 != 0;
+                if !meta.is_dir()
+                    || (meta.uid() != uid && !(meta.uid() == 0 && sticky))
+                    || (meta.mode() & 0o022 != 0 && !sticky)
+                {
+                    return Err("unsafe cache directory".into());
+                }
+            }
         }
-        let conn = Connection::open(&path).map_err(|err| format!("open cache: {err}"))?;
+        #[cfg(unix)]
+        secure_cache_files(&path).map_err(|err| format!("cache files: {err}"))?;
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&path, flags)
+            .map_err(|err| format!("open cache: {err}"))?;
         // WAL keeps concurrent readers from blocking a writer; NORMAL is safe with WAL.
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| format!("journal_mode: {err}"))?;
@@ -119,6 +195,8 @@ impl Cache {
         conn.execute_batch(SCHEMA)
             .map_err(|err| format!("schema: {err}"))?;
         add_public_only_columns(&conn)?;
+        #[cfg(unix)]
+        secure_cache_files(&path).map_err(|err| format!("cache files: {err}"))?;
         Ok(Self { conn, path })
     }
 
@@ -627,7 +705,12 @@ pub fn default_cache_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(home).join(".cache").join("rustcrawl");
     }
-    std::env::temp_dir().join("rustcrawl-cache")
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions.
+    let name = format!("rustcrawl-cache-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let name = "rustcrawl-cache";
+    std::env::temp_dir().join(name)
 }
 
 fn now_secs() -> i64 {
@@ -741,6 +824,36 @@ mod tests {
             meta_json: "{}".into(),
             fetched_at,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_paths_are_private_and_reject_symlinks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("rc-private-{}", u64::from_ne_bytes(nonce)));
+        let path = dir.join("cache.db");
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        for suffix in ["", "-wal", "-shm"] {
+            assert_eq!(
+                dir.join(format!("cache.db{suffix}"))
+                    .metadata()
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        drop(cache);
+        for suffix in ["", "-wal", "-shm"] {
+            let link = dir.join(format!("other.db{suffix}"));
+            symlink(&path, &link).unwrap();
+            assert!(Cache::open(dir.join("other.db")).is_err());
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

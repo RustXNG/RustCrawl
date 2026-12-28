@@ -58,7 +58,6 @@ async fn system_lookup(host: String, port: u16) -> std::io::Result<Vec<IpAddr>> 
     Ok(addrs.map(|a| a.ip()).collect())
 }
 
-// The renderer resolves names itself, so this cannot stop a later rebind or redirect.
 async fn preflight_dns<F, Fut>(url: &Url, cfg: &FetchConfig, lookup: F) -> Result<()>
 where
     F: FnOnce(String, u16) -> Fut,
@@ -119,15 +118,35 @@ where
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    if let Some(proxy) = cfg
-        .proxy
+    let egress = if !cfg.allow_private_for_tests && !cfg.allow_private_proxy {
+        Some(
+            crate::egress_proxy::EgressProxy::start(true, cfg.proxy.as_deref())
+                .await
+                .map_err(|err| Error::Network(format!("renderer egress: {err}")))?,
+        )
+    } else {
+        None
+    };
+    let pinned = egress.as_ref().map(|proxy| proxy.url());
+    if let Some(proxy) = pinned
         .as_deref()
+        .or(cfg.proxy.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        cmd.env("HTTP_PROXY", proxy)
-            .env("HTTPS_PROXY", proxy)
-            .env("ALL_PROXY", proxy);
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, proxy);
+        }
+        if egress.is_some() {
+            cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
     }
     let mut child = cmd
         .spawn()
@@ -202,6 +221,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("sub-process {pid} survived");
+    }
+
+    #[tokio::test]
+    async fn renderer_receives_only_pinned_proxy_settings() {
+        let (cmd, _) = script(
+            "proxy",
+            r#"
+            test -z "$NO_PROXY$no_proxy" || exit 1
+            for proxy in "$HTTP_PROXY" "$HTTPS_PROXY" "$ALL_PROXY" "$http_proxy" "$https_proxy" "$all_proxy"; do
+                test "$proxy" = "$HTTP_PROXY" || exit 1
+            done
+            printf '%s' "$HTTP_PROXY"
+        "#,
+        );
+        let cfg = FetchConfig {
+            proxy: Some("http://upstream.test:8080".into()),
+            ..Default::default()
+        };
+        let result = render_spa_html_with_config(&cmd, URL, &cfg).await.unwrap();
+        assert!(result.starts_with("http://127.0.0.1:"));
     }
 
     #[tokio::test]
