@@ -428,11 +428,17 @@ fn load_token_header(path: &Path) -> Result<(String, String), String> {
     }
 }
 
+type ClientCell = std::sync::OnceLock<Result<reqwest::Client, String>>;
+
 struct AutoContextInner {
-    http_client: reqwest::Client,
-    proxy_clients: Vec<(String, reqwest::Client)>,
+    effective_public: bool,
+    idle_per_host: usize,
+    cache_dir: Option<PathBuf>,
+    plain_client: ClientCell,
+    http_client: ClientCell,
+    proxy_clients: Vec<(String, ClientCell)>,
     proxy_cooldowns: Mutex<HashMap<String, tokio::time::Instant>>,
-    cache: Option<Mutex<Cache>>,
+    cache: Option<std::sync::OnceLock<Option<Mutex<Cache>>>>,
     host_politeness: Mutex<HashMap<String, tokio::time::Instant>>,
     shared_chrome: Arc<tokio::sync::Mutex<Option<ChromeInstance>>>,
 }
@@ -440,6 +446,7 @@ struct AutoContextInner {
 /// Reusable runtime context holding pooled HTTP clients, SQLite cache, and shared Chrome.
 #[derive(Clone)]
 pub struct AutoContext {
+    local_fingerprints: bool,
     inner: Arc<AutoContextInner>,
 }
 
@@ -448,22 +455,21 @@ impl AutoContext {
     pub fn new(opts: &AutoOpts) -> Result<Self, String> {
         let effective_public = opts.public_only && !opts.allow_private;
         let idle_per_host = opts.concurrency.max(8);
-        let http_client = build_http_client(effective_public, None, idle_per_host)?;
         let mut proxy_clients = Vec::with_capacity(opts.proxies.len());
         for proxy in &opts.proxies {
-            let client = build_http_client(effective_public, Some(proxy.trim()), idle_per_host)?;
-            proxy_clients.push((proxy.trim().to_string(), client));
+            let url = proxy.trim();
+            reqwest::Proxy::all(url).map_err(|_| "invalid proxy configuration".to_string())?;
+            proxy_clients.push((url.to_owned(), ClientCell::new()));
         }
-        let cache = if opts.cache_policy == CachePolicy::Disabled {
-            None
-        } else {
-            Cache::open_default(opts.cache_dir.as_deref())
-                .ok()
-                .map(Mutex::new)
-        };
+        let cache = (opts.cache_policy != CachePolicy::Disabled).then(std::sync::OnceLock::new);
         Ok(Self {
+            local_fingerprints: true,
             inner: Arc::new(AutoContextInner {
-                http_client,
+                effective_public,
+                idle_per_host,
+                cache_dir: opts.cache_dir.clone(),
+                plain_client: ClientCell::new(),
+                http_client: ClientCell::new(),
                 proxy_clients,
                 proxy_cooldowns: Mutex::new(HashMap::new()),
                 cache,
@@ -471,6 +477,12 @@ impl AutoContext {
                 shared_chrome: Arc::new(tokio::sync::Mutex::new(None)),
             }),
         })
+    }
+
+    /// Skips fingerprints for local files when only rendered content is needed.
+    pub fn without_local_fingerprints(mut self) -> Self {
+        self.local_fingerprints = false;
+        self
     }
 
     /// Shuts down any lazily spawned shared browser instance.
@@ -505,9 +517,57 @@ impl AutoContext {
         }
     }
 
-    fn pick_client(&self) -> (Option<String>, reqwest::Client) {
+    fn cache(&self) -> Option<&Mutex<Cache>> {
+        self.inner
+            .cache
+            .as_ref()?
+            .get_or_init(|| {
+                Cache::open_default(self.inner.cache_dir.as_deref())
+                    .ok()
+                    .map(Mutex::new)
+            })
+            .as_ref()
+    }
+
+    fn client(&self, cell: &ClientCell, proxy: Option<&str>) -> Result<reqwest::Client, String> {
+        cell.get_or_init(|| {
+            build_http_client(
+                self.inner.effective_public,
+                proxy,
+                self.inner.idle_per_host,
+                true,
+            )
+        })
+        .clone()
+    }
+
+    fn direct_client(&self) -> Result<reqwest::Client, String> {
+        self.client(&self.inner.http_client, None)
+    }
+
+    fn client_for_hop(&self, url: &Url) -> Result<(Option<String>, reqwest::Client), String> {
+        // Redirects are manual. Recheck the scheme before each connection.
+        if url.scheme() == "http" && self.inner.proxy_clients.is_empty() {
+            let client = self
+                .inner
+                .plain_client
+                .get_or_init(|| {
+                    build_http_client(
+                        self.inner.effective_public,
+                        None,
+                        self.inner.idle_per_host,
+                        false,
+                    )
+                })
+                .clone()?;
+            return Ok((None, client));
+        }
+        self.pick_client()
+    }
+
+    fn pick_client(&self) -> Result<(Option<String>, reqwest::Client), String> {
         if self.inner.proxy_clients.is_empty() {
-            return (None, self.inner.http_client.clone());
+            return Ok((None, self.direct_client()?));
         }
         let now = tokio::time::Instant::now();
         let cooldowns = self
@@ -517,7 +577,8 @@ impl AutoContext {
             .unwrap_or_else(|e| e.into_inner());
         for (url, client) in &self.inner.proxy_clients {
             if cooldowns.get(url).is_none_or(|&until| until <= now) {
-                return (Some(url.clone()), client.clone());
+                drop(cooldowns);
+                return Ok((Some(url.clone()), self.client(client, Some(url))?));
             }
         }
         // All proxies cooled down: pick the one closest to expiry.
@@ -527,7 +588,8 @@ impl AutoContext {
             .iter()
             .min_by_key(|(url, _)| cooldowns.get(url).copied().unwrap_or(now))
             .expect("proxy_clients non-empty");
-        (Some(best.0.clone()), best.1.clone())
+        drop(cooldowns);
+        Ok((Some(best.0.clone()), self.client(&best.1, Some(&best.0))?))
     }
 
     fn mark_proxy_cooldown(&self, proxy_url: &str) {
@@ -547,8 +609,10 @@ fn build_http_client(
     effective_public: bool,
     proxy_url: Option<&str>,
     idle_per_host: usize,
+    load_native_roots: bool,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
+        .tls_built_in_native_certs(load_native_roots)
         .redirect(Policy::none())
         .http2_adaptive_window(true)
         .tcp_nodelay(true)
@@ -673,7 +737,7 @@ async fn run_validated(
     // 1. Local file path fast path.
     if !target.contains("://") && Path::new(target).is_file() {
         let mut report = run_local_file(target, opts, started, search_meta).await;
-        finalize_report(&mut report, opts, started);
+        finish_report(&mut report, opts, started, ctx.local_fingerprints);
         return report;
     }
 
@@ -728,7 +792,7 @@ async fn run_validated(
     if cache_eligible
         && opts.cache_policy.reads()
         && let Some(max_age) = opts.cache_policy.max_age_secs()
-        && let Some(ref cache_mutex) = ctx.inner.cache
+        && let Some(cache_mutex) = ctx.cache()
     {
         let hit = {
             let guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,7 +826,7 @@ async fn run_validated(
     // 4. Learned public JSON API shortcut (cache enabled & tier == Auto).
     if cache_eligible
         && opts.tier == AutoTier::Auto
-        && let Some(ref cache_mutex) = ctx.inner.cache
+        && let Some(cache_mutex) = ctx.cache()
     {
         let shortcut = {
             let guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -809,7 +873,16 @@ async fn run_validated(
             }
             SiteRoute::Reader(_) => {
                 let t1 = Instant::now();
-                match read_site(&ctx.inner.http_client, url_str, opts.timeout_ms).await {
+                let Ok(client) = ctx.direct_client() else {
+                    return fail_report(
+                        target,
+                        started,
+                        FailKind::NetworkError,
+                        "HTTP client init failed",
+                        report.search,
+                    );
+                };
+                match read_site(&client, url_str, opts.timeout_ms).await {
                     Some(Ok(res)) => {
                         report.attempts.push(AttemptRecord {
                             tier: "api".into(),
@@ -990,9 +1063,9 @@ async fn run_validated(
                 | FailKind::Blocked
                 | FailKind::RateLimited
         )
+        && let Ok(client) = ctx.direct_client()
         && let Some(arch) =
-            fetch_archive_fallback(&ctx.inner.http_client, url_str, opts.timeout_ms.min(12_000))
-                .await
+            fetch_archive_fallback(&client, url_str, opts.timeout_ms.min(12_000)).await
     {
         apply_archive_result(&mut report, arch, opts).await;
         finalize_report(&mut report, opts, started);
@@ -1457,7 +1530,7 @@ fn save_live_cache(
     {
         return;
     }
-    let Some(ref cache_mutex) = ctx.inner.cache else {
+    let Some(cache_mutex) = ctx.cache() else {
         return;
     };
     let meta = CachedMeta {
@@ -1515,7 +1588,7 @@ async fn try_api_shortcut(
     if let Some(host) = parsed.host_str() {
         ctx.wait_politeness(host).await;
     }
-    let (_, client) = ctx.pick_client();
+    let (_, client) = ctx.pick_client().ok()?;
     let timeout = Duration::from_millis(opts.timeout_ms.clamp(1000, 15_000));
     let resp = client
         .get(parsed)
@@ -1607,7 +1680,7 @@ async fn run_tier2_http<'a>(
     permit: &mut Option<SemaphorePermit<'a>>,
 ) -> Tier2Outcome {
     let host = initial_url.host_str().unwrap_or_default();
-    let cached_identity = ctx.inner.cache.as_ref().and_then(|c| {
+    let cached_identity = ctx.cache().and_then(|c| {
         let guard = c.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get_host_identity(host, effective_public)
@@ -1616,7 +1689,7 @@ async fn run_tier2_http<'a>(
             .and_then(|s| BrowserIdentity::from_str_opt(&s))
     });
     let cached_waf_cookie = if opts.cookie.is_none() && opts.state_file.is_none() {
-        ctx.inner.cache.as_ref().and_then(|c| {
+        ctx.cache().and_then(|c| {
             let guard = c.lock().unwrap_or_else(|e| e.into_inner());
             guard.get_waf_cookie(host, effective_public).ok().flatten()
         })
@@ -1745,7 +1818,7 @@ async fn run_tier2_http<'a>(
             can_retry: idx + 1 < identities.len(),
         };
         let outcome = if let Some(stage) = stage {
-            // Release the fetch slot before inline extraction so another request can overlap.
+            // Release the fetch slot before extraction so another request can overlap.
             drop(permit.take());
             let outcome =
                 process_http_payload(ctx, opts, report, attempt, Some(&stage.fetch)).await;
@@ -2132,7 +2205,7 @@ async fn process_http_payload(
 
     let browser_verified_same = (distilled_val.visible_chars < 350
         || distilled_val.visible_weight < 72)
-        && ctx.inner.cache.as_ref().is_some_and(|cache| {
+        && ctx.cache().is_some_and(|cache| {
             let hash = format!(
                 "{:016x}",
                 rc_native::xxh64(distilled_val.parsed.markdown.as_bytes(), 0)
@@ -2201,7 +2274,7 @@ async fn process_http_payload(
         report.error_message = None;
         if rotated
             && let Ok(url) = Url::parse(&report.url)
-            && let Some(ref cache_mutex) = ctx.inner.cache
+            && let Some(cache_mutex) = ctx.cache()
         {
             let guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let _ = guard.put_host_identity(
@@ -2262,7 +2335,9 @@ async fn fetch_http_with_retries(
             if let Some(host) = current.host_str() {
                 ctx.wait_politeness(host).await;
             }
-            let (proxy_used, client) = ctx.pick_client();
+            let (proxy_used, client) = ctx
+                .client_for_hop(&current)
+                .map_err(HttpFetchErr::Network)?;
             let req = build_http_request(
                 &client,
                 &current,
@@ -2398,13 +2473,27 @@ fn build_http_request(
     };
     req = req.timeout(timeout);
 
-    let headers = identity.headers();
-    let mut map = HeaderMap::with_capacity(headers.len());
-    for (k, v) in headers {
-        if let Ok(name) = HeaderName::from_bytes(k.as_bytes()) {
-            map.insert(name, HeaderValue::from_static(v));
-        }
-    }
+    static CHROME: std::sync::OnceLock<HeaderMap> = std::sync::OnceLock::new();
+    static FIREFOX: std::sync::OnceLock<HeaderMap> = std::sync::OnceLock::new();
+    static SAFARI: std::sync::OnceLock<HeaderMap> = std::sync::OnceLock::new();
+    let template = match identity {
+        BrowserIdentity::Chrome => &CHROME,
+        BrowserIdentity::Firefox => &FIREFOX,
+        BrowserIdentity::SafariIos => &SAFARI,
+    };
+    // Only browser defaults are shared. Credentials stay request-local.
+    let mut map = template
+        .get_or_init(|| {
+            let headers = identity.headers();
+            let mut map = HeaderMap::with_capacity(headers.len());
+            for (k, v) in headers {
+                if let Ok(name) = HeaderName::from_bytes(k.as_bytes()) {
+                    map.insert(name, HeaderValue::from_static(v));
+                }
+            }
+            map
+        })
+        .clone();
     if opts.prefer_markdown {
         map.insert(
             reqwest::header::ACCEPT,
@@ -2810,7 +2899,7 @@ async fn try_embedded_and_frames_recovery(
                 ),
                 None => None,
             };
-            let (_, client) = ctx.pick_client();
+            let (_, client) = ctx.pick_client().ok()?;
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if let Ok(resp) = client.get(parsed_frame).timeout(rem).send().await
                 && resp.status().is_success()
@@ -2859,7 +2948,7 @@ async fn try_embedded_and_frames_recovery(
                 ),
                 None => None,
             };
-            let (_, client) = ctx.pick_client();
+            let (_, client) = ctx.pick_client().ok()?;
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             let Ok(resp) = client.get(parsed_probe).timeout(rem).send().await else {
                 continue;
@@ -3174,7 +3263,9 @@ async fn execute_js_subrequest(
     if let Some(host) = target.host_str() {
         ctx.wait_politeness(host).await;
     }
-    let (_, client) = ctx.pick_client();
+    let Ok((_, client)) = ctx.pick_client() else {
+        return rc_native::JsFetchOutcome::Skipped;
+    };
     let req = client
         .request(req_method, target.clone())
         .timeout(Duration::from_millis(2000));
@@ -3261,7 +3352,7 @@ async fn run_tier4_browser(
     };
 
     let cached_waf = if opts.cookie.is_none() && opts.state_file.is_none() {
-        ctx.inner.cache.as_ref().and_then(|c| {
+        ctx.cache().and_then(|c| {
             let g = c.lock().unwrap_or_else(|e| e.into_inner());
             g.get_waf_cookie(host, effective_public).ok().flatten()
         })
@@ -3526,7 +3617,7 @@ fn persist_browser_learnings(
     cache_eligible: bool,
     effective_public: bool,
 ) {
-    let Some(ref cache_mutex) = ctx.inner.cache else {
+    let Some(cache_mutex) = ctx.cache() else {
         return;
     };
     let guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -3808,9 +3899,11 @@ fn cookie_header_for_url(state: &StorageState, url: &Url) -> Option<String> {
 async fn distill_http_html(
     html: String,
     opts: rc_native::DistillOpts,
-    on_worker: bool,
+    batch: bool,
 ) -> (String, Result<rc_native::DistilledHtml, &'static str>) {
-    if on_worker || html.len() <= INLINE_HTML_LIMIT {
+    // Keep network workers available while larger batch pages are distilled.
+    let limit = if batch { 16 * 1024 } else { INLINE_HTML_LIMIT };
+    if html.len() <= limit {
         let distilled = rc_native::distill_html(&html, &opts);
         return (html, distilled);
     }
@@ -3854,6 +3947,10 @@ async fn select_html_fast(
 }
 
 fn finalize_report(report: &mut AutoReport, opts: &AutoOpts, started: Instant) {
+    finish_report(report, opts, started, true);
+}
+
+fn finish_report(report: &mut AutoReport, opts: &AutoOpts, started: Instant, fingerprints: bool) {
     if report.ok {
         match &opts.view {
             SliceView::Outline => {
@@ -3944,13 +4041,13 @@ fn finalize_report(report: &mut AutoReport, opts: &AutoOpts, started: Instant) {
         if opts.format != OutputFormat::Html {
             report.html = None;
         }
-        if report.xxh64.is_none() {
+        if fingerprints && report.xxh64.is_none() {
             report.xxh64 = Some(format!(
                 "{:016x}",
                 rc_native::xxh64(report.markdown.as_bytes(), 0)
             ));
         }
-        if !opts.is_batch && report.simhash64.is_none() {
+        if fingerprints && !opts.is_batch && report.simhash64.is_none() {
             report.simhash64 = Some(format!(
                 "{:016x}",
                 rc_native::simhash64(report.markdown.as_bytes())
@@ -4371,6 +4468,9 @@ mod tests {
         assert_eq!(r_docx.source.as_deref(), Some("local"));
         assert!(r_docx.markdown.contains("Docx Heading"));
         assert!(r_docx.markdown.contains("Docx Body Paragraph"));
+        assert!(ctx.inner.plain_client.get().is_none());
+        assert!(ctx.inner.http_client.get().is_none());
+        assert!(ctx.inner.cache.as_ref().unwrap().get().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

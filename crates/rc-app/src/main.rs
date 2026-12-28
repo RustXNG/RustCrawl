@@ -59,10 +59,15 @@ ENV:\n\
     );
 }
 
-fn build_runtime() -> tokio::runtime::Runtime {
-    let cpus = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(2);
+fn build_runtime(limit: usize) -> tokio::runtime::Runtime {
+    let cpus = if limit == 1 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .min(limit)
+    };
     if cpus <= 1 {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -70,6 +75,7 @@ fn build_runtime() -> tokio::runtime::Runtime {
             .expect("tokio runtime init failed")
     } else {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(cpus)
             .enable_all()
             .build()
             .expect("tokio runtime init failed")
@@ -86,6 +92,15 @@ fn init_tracing(cmd: &str) {
     } else {
         "info"
     };
+    if std::env::var_os("RUST_LOG").is_none() {
+        let level = if default_filter == "error" {
+            tracing::Level::ERROR
+        } else {
+            tracing::Level::INFO
+        };
+        tracing_subscriber::fmt().with_max_level(level).init();
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
@@ -97,7 +112,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Route the daemon worker before tracing init so the socket path stays stable.
     if args.first().map(String::as_str) == Some(rc_engine::daemon::worker_arg()) {
-        build_runtime().block_on(auto_cli::run_worker(&args));
+        build_runtime(usize::MAX).block_on(auto_cli::run_worker(&args));
     }
     let Some(cmd) = args.first().map(String::as_str) else {
         usage();
@@ -110,9 +125,15 @@ fn main() {
         | "update" => {
             init_tracing(cmd);
             let rest = &args[1..];
-            build_runtime().block_on(async {
+            if cmd == "auto" {
+                return auto_cli::run_auto(rest);
+            }
+            let limit = match cmd {
+                "serve" | "mcp" | "crawl" | "daemon" => usize::MAX,
+                _ => 1,
+            };
+            build_runtime(limit).block_on(async {
                 match cmd {
-                    "auto" => auto_cli::run_auto(rest).await,
                     "map" => auto_cli::run_map(rest).await,
                     "daemon" => auto_cli::run_daemon(rest).await,
                     "serve" => cmd_serve(rest).await,

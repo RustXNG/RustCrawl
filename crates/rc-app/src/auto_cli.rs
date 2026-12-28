@@ -889,7 +889,7 @@ fn pipeline_format(opts: &AutoOpts) -> OutputFormat {
     }
 }
 
-pub async fn run_auto(args: &[String]) {
+pub fn run_auto(args: &[String]) {
     let parsed = match parse_auto(args) {
         Ok(p) => p,
         Err(e) => {
@@ -897,6 +897,15 @@ pub async fn run_auto(args: &[String]) {
             std::process::exit(2);
         }
     };
+    let limit = if parsed.stdin || parsed.targets.len() > 1 {
+        parsed.opts.concurrency
+    } else {
+        1
+    };
+    crate::build_runtime(limit).block_on(run_parsed_auto(parsed));
+}
+
+async fn run_parsed_auto(parsed: AutoArgs) {
     let AutoArgs {
         targets,
         mut opts,
@@ -933,6 +942,11 @@ pub async fn run_auto(args: &[String]) {
     };
 
     if !batch {
+        let ctx = if opts.format != OutputFormat::Json && opts.fields.is_empty() {
+            ctx.without_local_fingerprints()
+        } else {
+            ctx
+        };
         opts.is_batch = false;
         let (target, meta) = targets.into_iter().next().expect("checked non-empty");
         let report = run_auto_one(&ctx, &target, meta, &opts).await;
